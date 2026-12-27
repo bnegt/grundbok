@@ -14,6 +14,7 @@ use crate::kontoplan;
 use crate::reskontra;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader, INTERN};
 use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
+use crate::underlag::Underlag;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Dokumentation {

@@ -1,5 +1,6 @@
-import { hamta, provkor, utfor } from "./api.js";
-import { el, falt, formular, idag, kr, tillOre } from "./dom.js";
+import { hamta } from "./api.js";
+import { el, falt, idag, kr, tillOre } from "./dom.js";
+import { forhandsvisning, kontotabell, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 
 const PER_SIDA = 100;
@@ -58,19 +59,6 @@ async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
         kropp)),
     fel, fler,
   ];
-}
-
-/** Kontorader med debet och kredit. Raderna är { konto, kontonamn, ore }. */
-function kontotabell(rubrik, rader) {
-  const summa = (tecken) => rader.reduce((s, r) => s + Math.max(0, tecken * r.ore), 0);
-  const tal = (ore) => el("td", { class: "tal" }, ore > 0 ? kr(ore) : "");
-  return el("div", { class: "rulla" }, el("table", {},
-    rubrik && el("caption", {}, rubrik),
-    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Konto"), el("th", { scope: "col", class: "tal" }, "Debet"),
-      el("th", { scope: "col", class: "tal" }, "Kredit"))),
-    el("tbody", {}, rader.map((r) => el("tr", {}, el("th", { scope: "row" }, `${r.konto} ${r.kontonamn}`),
-      tal(r.ore), tal(-r.ore)))),
-    el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, "Summa"), tal(summa(1)), tal(summa(-1))))));
 }
 
 const medKonto = (rader) => rader.map((r) => ({ konto: r.konto_id, kontonamn: r.kontonamn, ore: r.ore }));
@@ -152,31 +140,6 @@ function radredigerare(konton, rader) {
     status);
   return { ruta, las };
 }
-
-/** Formulär i två steg: servern provkör, användaren ser resultatet och bokför sedan exakt samma uppgifter. */
-function medGranskning({ foretag, kommando, faltlista, uppgifter, visa, klar }) {
-  const granskning = el("section", { hidden: true, "aria-label": "Granska" });
-  const form = formular("Granska", faltlista, async (data) => {
-    const payload = uppgifter(data);
-    const resultat = await provkor(foretag.id, kommando, payload);
-    const nyckel = crypto.randomUUID();
-    const bokfor = formular("Bokför", [], async () => klar(await utfor(foretag.id, kommando, payload, nyckel)));
-    granskning.replaceChildren(el("h2", {}, "Så här bokförs det"), ...visa(resultat), bokfor,
-      el("button", { type: "button", class: "lank", onclick: () => {
-        granskning.hidden = true;
-        form.hidden = false;
-      } }, "Ändra"));
-    form.hidden = true;
-    granskning.hidden = false;
-    bokfor.querySelector("button").focus();
-  });
-  return [form, granskning];
-}
-
-const forhandsvisning = (rubrik, p) => [
-  el("p", {}, [rubrik, p.datum, p.text, p.motpart].filter(Boolean).join(" · ")),
-  kontotabell(null, p.rader),
-];
 
 async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
   if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");

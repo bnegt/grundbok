@@ -16,8 +16,8 @@ export function arsval(ar, valt, nar) {
       `${a.start} – ${a.slut}${a.stangt ? " (avslutat)" : ""}`)));
 }
 
-function kort(etikett, varde) {
-  return el("div", { class: "kort" }, el("span", {}, etikett), el("strong", {}, varde));
+function kort(etikett, varde, adress) {
+  return el(adress ? "a" : "div", { class: "kort", href: adress }, el("span", {}, etikett), el("strong", {}, varde));
 }
 
 export async function oversikt({ foretag, fraga, adress, gaTill }) {
@@ -37,7 +37,7 @@ export async function oversikt({ foretag, fraga, adress, gaTill }) {
         ? kort("Årets moms att få tillbaka", `${kr(-k.moms_att_betala_ore)} kr`)
         : kort("Årets moms att betala", `${kr(k.moms_att_betala_ore)} kr`)),
       kort("Bankrader att bokföra", k.obokforda_bankrader),
-      kort("Kvitton att godkänna", k.kvitton_att_godkanna),
+      kort("Kvitton att godkänna", k.kvitton_att_godkanna, `#/${foretag.id}/underlag`),
       kort("Förslag att ta ställning till", k.vantande_forslag)),
     el("table", {},
       el("caption", {}, "Bokförda inkomster och utgifter, inklusive moms (kr)"),

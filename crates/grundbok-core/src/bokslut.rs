@@ -7,11 +7,13 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
+use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
 use crate::filstore::FileStore;
 use crate::foretag::{hamta_foretag, Delagare, Rakenskapsar};
 use crate::kontoplan;
-use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
-use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
+use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader, INTERN};
+use crate::types::{avrunda_kvot, Bolagsform, Fel, Metod, Ore, Result};
+use crate::underlag::Underlag;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Dokumentation {
@@ -67,6 +69,336 @@ pub fn fordela_hb(delagare: &[Delagare], belopp: Ore) -> BTreeMap<u8, Ore> {
     resultat
 }
 
+enum BokslutsPost {
+    Kund { faktura_id: i64, ver: NyVerifikation },
+    Lev { underlag_id: i64, ver: NyVerifikation },
+}
+
+async fn samla_obokforda_kontant_poster(
+    conn: &mut sqlx::SqliteConnection,
+    foretag_id: i64,
+    ar: &Rakenskapsar,
+) -> Result<Vec<BokslutsPost>> {
+    let ar_slut = ar.slut_date()?;
+    let mut poster = Vec::new();
+
+    // 1. Obetalda utfärdade kundfakturor som inte ännu bokförts på 1510
+    let fakturor: Vec<Faktura> = sqlx::query_as(
+        "SELECT * FROM faktura \
+         WHERE foretag_id = ? AND nummer IS NOT NULL AND krediterar_id IS NULL AND datum <= ? \
+         ORDER BY datum, id",
+    )
+    .bind(foretag_id)
+    .bind(&ar.slut)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    for f in fakturor {
+        let (har_1510,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
+        )
+        .bind(f.id)
+        .bind(i64::from(kontoplan::KUNDFORDRAN))
+        .bind(&ar.slut)
+        .fetch_one(&mut *conn)
+        .await?;
+        if har_1510 > 0 {
+            continue;
+        }
+
+        let rader: Vec<FakturaRad> = sqlx::query_as(
+            "SELECT r.* FROM fakturarad r \
+             JOIN faktura fk ON fk.id = r.faktura_id \
+             WHERE (fk.id = ? OR (fk.krediterar_id = ? AND fk.nummer IS NOT NULL AND fk.datum <= ?)) \
+             ORDER BY fk.id, r.id",
+        )
+        .bind(f.id)
+        .bind(f.id)
+        .bind(&ar.slut)
+        .fetch_all(&mut *conn)
+        .await?;
+        let summor = fakturasummor(&rader);
+        if summor.total.raw() <= 0 {
+            continue;
+        }
+
+        let (betalt_bank,): (Option<i64>,) = sqlx::query_as(
+            "SELECT SUM(r.ore) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
+        )
+        .bind(f.id)
+        .bind(&ar.slut)
+        .fetch_one(&mut *conn)
+        .await?;
+        let (kursskillnad,): (Option<i64>,) = sqlx::query_as(
+            "SELECT SUM(r.ore) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id IN (?, ?) AND v.datum <= ?",
+        )
+        .bind(f.id)
+        .bind(i64::from(kontoplan::KURSVINST))
+        .bind(i64::from(kontoplan::KURSFORLUST))
+        .bind(&ar.slut)
+        .fetch_one(&mut *conn)
+        .await?;
+        let kvar = summor.total - Ore(betalt_bank.unwrap_or(0) + kursskillnad.unwrap_or(0));
+        if kvar.raw() <= 0 {
+            continue;
+        }
+
+        let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+            .bind(f.kund_id)
+            .fetch_one(&mut *conn)
+            .await?;
+
+        let mut vrader = vec![NyRad {
+            konto: kontoplan::KUNDFORDRAN,
+            ore: kvar,
+        }];
+        let total_raw = i128::from(summor.total.raw()).max(1);
+        let mut fordelat = 0i64;
+        let antal_satser = summor.satser.len();
+        for (idx, (sats, netto, moms)) in summor.satser.iter().enumerate() {
+            let (fk, mk) = kontoplan::forsaljningskonton(*sats).unwrap_or((3004, 2611));
+            let del_moms = if moms.is_zero() {
+                0
+            } else {
+                avrunda_kvot(i128::from(moms.raw()) * i128::from(kvar.raw()), total_raw)
+            };
+            let del_netto = if idx + 1 == antal_satser {
+                kvar.raw() - fordelat - del_moms
+            } else {
+                avrunda_kvot(i128::from(netto.raw()) * i128::from(kvar.raw()), total_raw)
+            };
+            fordelat += del_netto + del_moms;
+            if del_netto != 0 {
+                vrader.push(NyRad {
+                    konto: fk,
+                    ore: Ore(-del_netto),
+                });
+            }
+            if del_moms != 0 {
+                vrader.push(NyRad {
+                    konto: mk,
+                    ore: Ore(-del_moms),
+                });
+            }
+        }
+        let nr = f.nummer.unwrap_or(0);
+        poster.push(BokslutsPost::Kund {
+            faktura_id: f.id,
+            ver: NyVerifikation {
+                datum: ar_slut,
+                text: format!("Kundfordran vid bokslut, faktura {nr} ({})", kund.namn),
+                motpart: kund.namn,
+                hanvisning: format!("Faktura {nr}"),
+                kalla: "bokslut".to_string(),
+                rader: vrader,
+                rattar_id: None,
+                i_last_period: false,
+            },
+        });
+    }
+
+    // 2. Obetalda leverantörsfakturor (`status = 'obetald'`) som inte ännu bokförts på 2440
+    let lev_underlag: Vec<Underlag> = sqlx::query_as(
+        "SELECT * FROM underlag \
+         WHERE foretag_id = ? AND status = 'obetald' AND (datum IS NULL OR datum <= ?) \
+         ORDER BY datum, id",
+    )
+    .bind(foretag_id)
+    .bind(&ar.slut)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    for u in lev_underlag {
+        let (har_2440,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
+        )
+        .bind(u.id)
+        .bind(i64::from(kontoplan::LEVSKULD))
+        .bind(&ar.slut)
+        .fetch_one(&mut *conn)
+        .await?;
+        if har_2440 > 0 {
+            continue;
+        }
+        let total = Ore(u.total_ore.unwrap_or(0));
+        if total.raw() <= 0 {
+            continue;
+        }
+        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(
+            "SELECT SUM(-r.ore) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
+        )
+        .bind(u.id)
+        .bind(&ar.slut)
+        .fetch_one(&mut *conn)
+        .await?;
+        let kvar = total - Ore(redan_betalt.unwrap_or(0));
+        if kvar.raw() <= 0 {
+            continue;
+        }
+        let kk = u.konto_id.map(|k| k as u16).ok_or_else(|| {
+            Fel::regel(format!(
+                "Obetald leverantörsfaktura '{}' (#{}) saknar kostnadskonto",
+                u.filnamn, u.id
+            ))
+        })?;
+        let moms_del = if u.moms_ore > 0 {
+            avrunda_kvot(
+                i128::from(u.moms_ore) * i128::from(kvar.raw()),
+                i128::from(total.raw()),
+            )
+        } else {
+            0
+        };
+        let netto_del = kvar.raw() - moms_del;
+        let mut vrader = vec![NyRad {
+            konto: kk,
+            ore: Ore(netto_del),
+        }];
+        if moms_del > 0 {
+            vrader.push(NyRad {
+                konto: kontoplan::INGAENDE_MOMS,
+                ore: Ore(moms_del),
+            });
+        }
+        vrader.push(NyRad {
+            konto: kontoplan::LEVSKULD,
+            ore: -kvar,
+        });
+        let motpart = if u.leverantor.trim().is_empty() {
+            u.filnamn.clone()
+        } else {
+            u.leverantor.clone()
+        };
+        poster.push(BokslutsPost::Lev {
+            underlag_id: u.id,
+            ver: NyVerifikation {
+                datum: ar_slut,
+                text: format!("Leverantörsskuld vid bokslut ({motpart})"),
+                motpart,
+                hanvisning: u.filnamn,
+                kalla: "bokslut".to_string(),
+                rader: vrader,
+                rattar_id: None,
+                i_last_period: false,
+            },
+        });
+    }
+
+    Ok(poster)
+}
+
+/// Provkör bokföring av obetalda kund- och leverantörsfakturor vid bokslut (kontantmetoden, 5 kap. 2 § BFL).
+pub async fn provkor_bokslutsfordringar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+) -> Result<Vec<ProvkorResultat>> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    if foretag.bokforingsmetod() != Metod::Kontant {
+        return Err(Fel::regel(
+            "Bokslutsfordringar används bara vid kontantmetoden",
+        ));
+    }
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+            .bind(ar_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if ar.stangt {
+        return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
+    }
+    let mut conn = db.pool().acquire().await?;
+    let poster = samla_obokforda_kontant_poster(&mut conn, ctx.id(), &ar).await?;
+    drop(conn);
+
+    let mut ut = Vec::with_capacity(poster.len());
+    for p in poster {
+        let ver = match p {
+            BokslutsPost::Kund { ver, .. } | BokslutsPost::Lev { ver, .. } => ver,
+        };
+        ut.push(tjanst::provkor(db, ctx, &ver).await?);
+    }
+    Ok(ut)
+}
+
+/// Bokför obetalda kund- och leverantörsfakturor mot 1510 och 2440 på bokslutsdagen (kontantmetoden, 5 kap. 2 § BFL).
+pub async fn bokfor_bokslutsfordringar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+) -> Result<Vec<VerifikationMedRader>> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    if foretag.bokforingsmetod() != Metod::Kontant {
+        return Err(Fel::regel(
+            "Bokslutsfordringar används bara vid kontantmetoden",
+        ));
+    }
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+            .bind(ar_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if ar.stangt {
+        return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
+    }
+
+    let poster = samla_obokforda_kontant_poster(&mut tx, ctx.id(), &ar).await?;
+    let mut sparade = Vec::with_capacity(poster.len());
+    for p in poster {
+        match p {
+            BokslutsPost::Kund { faktura_id, ver } => {
+                let v = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?;
+                sqlx::query(
+                    "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
+                )
+                .bind(v.verifikation.id)
+                .bind(faktura_id)
+                .bind(ctx.actor.user_id)
+                .execute(&mut *tx)
+                .await?;
+                sparade.push(v);
+            }
+            BokslutsPost::Lev { underlag_id, ver } => {
+                let v = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?;
+                sqlx::query(
+                    "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
+                )
+                .bind(v.verifikation.id)
+                .bind(underlag_id)
+                .bind(ctx.actor.user_id)
+                .execute(&mut *tx)
+                .await?;
+                sparade.push(v);
+            }
+        }
+    }
+
+    tx.commit().await?;
+    Ok(sparade)
+}
+
 /// Avslutar räkenskapsåret: bokför årets resultat mot 8999 → 2019 (EF), 2019/2029... (HB) eller 2099 (AB) och stänger året.
 pub async fn arsavslut(
     db: &Db,
@@ -86,6 +418,16 @@ pub async fn arsavslut(
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
+    }
+
+    if foretag.bokforingsmetod() == Metod::Kontant {
+        let obokforda = samla_obokforda_kontant_poster(&mut tx, ctx.id(), &ar).await?;
+        if !obokforda.is_empty() {
+            return Err(Fel::regel(format!(
+                "Vid kontantmetoden måste {} obetalda kund-/leverantörsfakturor tas upp på 1510/2440 per bokslutsdagen (5 kap. 2 § BFL) innan årsavslut.",
+                obokforda.len()
+            )));
+        }
     }
 
     let res = tjanst::resultat_tx(&mut tx, ar.id).await?;

@@ -1484,3 +1484,134 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     .unwrap();
     assert!(bank::foresla_fran_regler(&db, ctx.id()).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn kontantmetoden_bokslutsfordringar_hinder_och_betalning_aret_efter() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Enskild, Metod::Kontant).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    // Skapa räkenskapsår 2025 via en liten startverifikation
+    let start_v = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 1, 15).unwrap(),
+            text: "Egen insättning".into(),
+            motpart: "Ägare".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(100_000) },
+                NyRad { konto: 2018, ore: Ore(-100_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ar_id = start_v.verifikation.ar_id;
+
+    // 1. Obetald kundfaktura på 1 250 kr utfärdad i mars 2025
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Konsult".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000,
+            momssats: 25,
+            extern_artikel_ref: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    let f = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2025, 3, 10).unwrap())
+        .await
+        .unwrap();
+
+    // 2. Obetald leverantörsfaktura på 500 kr (inkl 100 kr moms) i november 2025
+    let lev_u = underlag::spara(&db, &store, &ctx, "lev_kontant.pdf", "application/pdf", b"%PDF-1.4 k")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE underlag SET status = 'obetald', leverantor = 'Lev AB', datum = '2025-11-20', \
+         total_ore = 50000, moms_ore = 10000, konto_id = 5410 WHERE id = ?",
+    )
+    .bind(lev_u.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // 3. Årsavslut måste nekas innan obetalda fakturor tagits upp på 1510/2440
+    assert!(
+        bokslut::arsavslut(&db, &ctx, ar_id).await.is_err(),
+        "årsavslut ska nekas när obetalda fakturor saknar bokslutsbokning"
+    );
+
+    // 4. Provkör bokfor_bokslutsfordringar (?dry_run=true) -> sparar inget
+    let prov = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforBokslutsfordringar { ar_id },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prov.dry_run);
+    assert_eq!(prov.result.as_array().unwrap().len(), 2);
+
+    // 5. Bokför bokslutsfordringar på 2025-12-31
+    let bokf = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforBokslutsfordringar { ar_id },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bokf.result.as_array().unwrap().len(), 2);
+
+    // Nu ska årsavslut lyckas
+    bokslut::arsavslut(&db, &ctx, ar_id).await.unwrap();
+
+    // 6. Betalning i januari 2026 ska reglera 1510 och 2440 (inte dubbelbokföra intäkt/kostnad)
+    let bet_kund = grundbok_core::betalning::betala_kundfaktura(
+        &db,
+        &ctx,
+        f.id,
+        NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+        Ore(125_000),
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(bet_kund.rader.iter().any(|r| r.konto_id == 1510 && r.ore == -125_000));
+    assert!(!bet_kund.rader.iter().any(|r| r.konto_id == 3001));
+
+    let bet_lev = grundbok_core::betalning::betala_leverantorsfaktura(
+        &db,
+        &ctx,
+        lev_u.id,
+        NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(),
+        Ore(50_000),
+        None,
+        None,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(bet_lev.rader.iter().any(|r| r.konto_id == 2440 && r.ore == 50_000));
+    assert!(!bet_lev.rader.iter().any(|r| r.konto_id == 5410));
+}

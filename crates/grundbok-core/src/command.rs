@@ -200,6 +200,9 @@ pub enum Command {
     Arsavslut {
         ar_id: i64,
     },
+    BokforBokslutsfordringar {
+        ar_id: i64,
+    },
     BokforMomsperiod {
         start: NaiveDate,
         slut: NaiveDate,
@@ -350,6 +353,7 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::BokforBokslutsfordringar { .. } => "bokfor_bokslutsfordringar",
             Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
             Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
             Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
@@ -408,6 +412,7 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
@@ -735,6 +740,13 @@ pub async fn execute(
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::BokforBokslutsfordringar { ar_id } => {
+            if dry_run {
+                serde_json::to_value(bokslut::provkor_bokslutsfordringar(db, ctx, ar_id).await?)?
+            } else {
+                serde_json::to_value(bokslut::bokfor_bokslutsfordringar(db, ctx, ar_id).await?)?
+            }
         }
         Command::BokforMomsperiod { start, slut } => {
             if dry_run {

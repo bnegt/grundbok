@@ -300,6 +300,30 @@ async fn samtidiga_avlasningar_och_bokforing_under_tiden() {
 }
 
 #[tokio::test]
+async fn uppgifter_som_sparas_under_tiden_skrivs_inte_over() {
+    let m = miljo(true).await;
+    let (url, anrop) = server(200, ollama(&kvitto(json!({ "leverantor": "Fel AB" }))), Duration::from_millis(600));
+    let a = anslutning(Protokoll::Ollama, url);
+    let id = m.ladda_upp(&bild(20, 20)).await;
+    let (last, sparat) = tokio::join!(m.las(id, &a), async {
+        for _ in 0..1000 {
+            if !anrop.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mitt = underlag::UnderlagUppgifter { leverantor: Some("Rätt AB".into()), ..Default::default() };
+        underlag::spara_uppgifter(&m.db, &m.ctx, id, &mitt).await
+    });
+    sparat.unwrap();
+    assert!(!last.unwrap().anvand);
+    assert_eq!(m.underlag(id).await.leverantor, "Rätt AB");
+
+    underlag::markera_bilaga(&m.db, &m.ctx, id, None).await.unwrap();
+    assert!(matches!(m.las(id, &a).await, Err(Fel::Konflikt(_))), "en bilaga läses inte av av misstag");
+}
+
+#[tokio::test]
 async fn avbruten_avlasning_sparrar_inte_for_alltid() {
     let m = miljo(true).await;
     let (url, _) = server(200, ollama(&kvitto(json!({}))), DIREKT);

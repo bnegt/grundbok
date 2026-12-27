@@ -177,6 +177,16 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 3. Läs av den (kräver `skriv`): `{"command": "las_av_underlag", "payload": {"underlag_id": 1}}`
 4. Granska förslaget och bokför med `bokfor_underlag`. Avläsningen bokför aldrig något själv.
 
+### Kvitton utan att bokföra direkt
+
+| Kommando | Gör |
+|---|---|
+| `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto` och `beskrivning`. Utelämnade fält ändras inte. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
+| `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
+| `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |
+
+`komplettera_kvitto` kräver att kvittots belopp är detsamma som gick från banken. Det går även när kvittot redan kopplats med `koppla_underlag`. Är momsperioden låst bokförs momsen i dag, om du inte anger `datum`.
+
 | Leverantör | Läser | Inställning |
 |---|---|---|
 | `ollama` | Bilder | `OLLAMA_HOST` (förval `http://127.0.0.1:11434`) |

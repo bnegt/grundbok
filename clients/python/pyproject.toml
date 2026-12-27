@@ -7,6 +7,7 @@ name = "grundbok-client"
 version = "0.1.0"
 description = "Beroendefri HTTP-klient för Grundbok"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 
 [tool.setuptools]
 py-modules = ["grundbok_client"]

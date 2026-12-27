@@ -110,3 +110,9 @@ cargo run -p grundbok-server -- --local --data-dir ./data
 Inget skickas in automatiskt till Skatteverket eller Bolagsverket. Grundbok är ett verktyg – den som är bokföringsskyldig ansvarar själv för att bokföringen är riktig.
 
 Lägg aldrig in riktig bokföring, kvitton, databaser, lösenord eller nycklar i repot. Tester använder påhittade företag.
+
+## Licens och ansvar
+
+Grundbok har [MIT-licens](LICENSE). Du får använda, ändra och sprida programmet fritt.
+
+Grundbok är ett hjälpmedel och lämnas utan garantier. Du ansvarar själv för att bokföring och deklarationer blir rätt.

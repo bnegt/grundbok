@@ -588,3 +588,601 @@ pub async fn lagg_till_kb_delagare(
         .await?;
     Ok(uppd)
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UppdateraForetag {
+    pub namn: Option<String>,
+    pub orgnr: Option<String>,
+    pub momsregnr: Option<String>,
+    pub adress: Option<String>,
+    pub postnr: Option<String>,
+    pub ort: Option<String>,
+    pub sate: Option<String>,
+    pub i_likvidation: Option<bool>,
+    pub epost: Option<String>,
+    pub telefon: Option<String>,
+    pub bankgiro: Option<String>,
+    pub plusgiro: Option<String>,
+    pub swish: Option<String>,
+    pub iban: Option<String>,
+    pub f_skatt: Option<bool>,
+    pub momsregistrerad: Option<bool>,
+    pub betalningsvillkor: Option<i64>,
+    pub verksamhet: Option<String>,
+    pub arkivplats: Option<String>,
+    pub ovriga_bokforingar: Option<String>,
+}
+
+/// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
+pub async fn uppdatera_foretag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    andring: &UppdateraForetag,
+) -> Result<Foretag> {
+    if let Some(v) = andring.betalningsvillkor {
+        if v < 0 {
+            return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
+        }
+    }
+    if let Some(ref n) = andring.namn {
+        if n.trim().is_empty() {
+            return Err(Fel::regel("Företagsnamn får inte vara tomt"));
+        }
+    }
+
+    let mut tx = db.begin_write().await?;
+    let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
+
+    let namn = andring.namn.as_deref().map(str::trim).unwrap_or(&fore.namn);
+    let orgnr = andring.orgnr.as_deref().map(str::trim).unwrap_or(&fore.orgnr);
+    let momsregnr = andring.momsregnr.as_deref().map(str::trim).unwrap_or(&fore.momsregnr);
+    let adress = andring.adress.as_deref().map(str::trim).unwrap_or(&fore.adress);
+    let postnr = andring.postnr.as_deref().map(str::trim).unwrap_or(&fore.postnr);
+    let ort = andring.ort.as_deref().map(str::trim).unwrap_or(&fore.ort);
+    let sate = andring.sate.as_deref().map(str::trim).unwrap_or(&fore.sate);
+    let i_likvidation = andring.i_likvidation.unwrap_or(fore.i_likvidation);
+    let epost = andring.epost.as_deref().map(str::trim).unwrap_or(&fore.epost);
+    let telefon = andring.telefon.as_deref().map(str::trim).unwrap_or(&fore.telefon);
+    let bankgiro = andring.bankgiro.as_deref().map(str::trim).unwrap_or(&fore.bankgiro);
+    let plusgiro = andring.plusgiro.as_deref().map(str::trim).unwrap_or(&fore.plusgiro);
+    let swish = andring.swish.as_deref().map(str::trim).unwrap_or(&fore.swish);
+    let iban = andring.iban.as_deref().map(str::trim).unwrap_or(&fore.iban);
+    let f_skatt = andring.f_skatt.unwrap_or(fore.f_skatt);
+    let momsregistrerad = andring.momsregistrerad.unwrap_or(fore.momsregistrerad);
+    let betalningsvillkor = andring.betalningsvillkor.unwrap_or(fore.betalningsvillkor);
+    let verksamhet = andring.verksamhet.as_deref().map(str::trim).unwrap_or(&fore.verksamhet);
+    let arkivplats = andring.arkivplats.as_deref().map(str::trim).unwrap_or(&fore.arkivplats);
+    let ovriga_bokforingar = andring
+        .ovriga_bokforingar
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&fore.ovriga_bokforingar);
+
+    sqlx::query(
+        "UPDATE foretag SET \
+         namn = ?, orgnr = ?, momsregnr = ?, adress = ?, postnr = ?, ort = ?, sate = ?, \
+         i_likvidation = ?, epost = ?, telefon = ?, bankgiro = ?, plusgiro = ?, swish = ?, \
+         iban = ?, f_skatt = ?, momsregistrerad = ?, betalningsvillkor = ?, verksamhet = ?, \
+         arkivplats = ?, ovriga_bokforingar = ? \
+         WHERE id = ?",
+    )
+    .bind(namn)
+    .bind(orgnr)
+    .bind(momsregnr)
+    .bind(adress)
+    .bind(postnr)
+    .bind(ort)
+    .bind(sate)
+    .bind(i_likvidation)
+    .bind(epost)
+    .bind(telefon)
+    .bind(bankgiro)
+    .bind(plusgiro)
+    .bind(swish)
+    .bind(iban)
+    .bind(f_skatt)
+    .bind(momsregistrerad)
+    .bind(betalningsvillkor)
+    .bind(verksamhet)
+    .bind(arkivplats)
+    .bind(ovriga_bokforingar)
+    .bind(ctx.id())
+    .execute(&mut *tx)
+    .await?;
+
+    let uppd: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let diff = serde_json::to_value(andring).unwrap_or_default();
+    Db::logga_andring(&mut tx, ctx, "Foretag", ctx.id(), "andrad", &uppd.namn, &diff).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Byter bokföringsmetod (`kontant` <-> `faktura`).
+/// Tillåts inte om något öppet räkenskapsår redan har bokförda verifikationer.
+pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> Result<Foretag> {
+    let mut tx = db.begin_write().await?;
+    let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
+
+    let ny_str = ny_metod.as_str();
+    if fore.metod == ny_str {
+        return Ok(fore);
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verifikation v \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE a.foretag_id = ? AND a.stangt = 0",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if antal_ver > 0 {
+        return Err(Fel::regel(
+            "Bokföringsmetod kan inte ändras mitt i ett öppet räkenskapsår som redan har verifikationer. Avsluta året först.",
+        ));
+    }
+
+    sqlx::query("UPDATE foretag SET metod = ? WHERE id = ?")
+        .bind(ny_str)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE rakenskapsar SET metod = ? WHERE foretag_id = ? AND stangt = 0")
+        .bind(ny_str)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+
+    let uppd: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Foretag",
+        ctx.id(),
+        "andrad",
+        &uppd.namn,
+        &serde_json::json!({ "metod": [fore.metod, ny_str] }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Byter momsperiod (`ar`, `kvartal`, `manad`).
+/// Tillåts inte om ett öppet räkenskapsår redan har låsta momsperioder.
+pub async fn byt_momsperiod(db: &Db, ctx: &ForetagCtx, ny_period: &str) -> Result<Foretag> {
+    if !matches!(ny_period, "ar" | "kvartal" | "manad") {
+        return Err(Fel::regel("Ogiltig momsperiod. Välj ar, kvartal eller manad."));
+    }
+
+    let mut tx = db.begin_write().await?;
+    let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
+
+    if fore.momsperiod == ny_period {
+        return Ok(fore);
+    }
+
+    let (antal_lasta,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM momsperiod m \
+         JOIN rakenskapsar a ON a.foretag_id = m.foretag_id \
+         WHERE m.foretag_id = ? AND m.aterkallad = 0 AND a.stangt = 0 AND m.slut >= a.start AND m.start <= a.slut",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if antal_lasta > 0 {
+        return Err(Fel::regel(
+            "Momsperiod kan inte ändras mitt i ett räkenskapsår som redan har låsta momsperioder. Återkalla perioden eller byt vid nytt räkenskapsår.",
+        ));
+    }
+
+    sqlx::query("UPDATE foretag SET momsperiod = ? WHERE id = ?")
+        .bind(ny_period)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+
+    let uppd: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Foretag",
+        ctx.id(),
+        "andrad",
+        &uppd.namn,
+        &serde_json::json!({ "momsperiod": [fore.momsperiod, ny_period] }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Lägger till ett eget konto eller ändrar företagets namn/momskod/aktiv-status på ett konto (`kontoval`).
+pub async fn spara_kontoval(
+    db: &Db,
+    ctx: &ForetagCtx,
+    konto: u16,
+    namn: &str,
+    kategori: Option<&str>,
+    momskod: Option<&str>,
+    aktiv: Option<bool>,
+) -> Result<Konto> {
+    if !(1000..=8999).contains(&konto) {
+        return Err(Fel::regel("Kontonummer måste ligga mellan 1000 och 8999"));
+    }
+    let namn = namn.trim();
+    if namn.is_empty() {
+        return Err(Fel::regel("Kontonamn får inte vara tomt"));
+    }
+    if let Some(mk) = momskod {
+        let mk = mk.trim();
+        if !mk.is_empty() && !kontoplan::RUTOR.iter().any(|&(kod, _)| kod == mk) {
+            return Err(Fel::regel(format!("Okänd momskod '{mk}'")));
+        }
+    }
+
+    let mut tx = db.begin_write().await?;
+    let befintligt: Option<Konto> = sqlx::query_as("SELECT * FROM konto WHERE nummer = ?")
+        .bind(i64::from(konto))
+        .fetch_optional(&mut *tx)
+        .await?;
+
+    let handling = if befintligt.is_none() {
+        let kat = kategori.map(str::trim).unwrap_or("");
+        let mk = momskod.map(str::trim).unwrap_or("");
+        sqlx::query(
+            "INSERT INTO konto (nummer, namn, momskod, kategori, aktiv, egen) \
+             VALUES (?, ?, ?, ?, 1, 1)",
+        )
+        .bind(i64::from(konto))
+        .bind(namn)
+        .bind(mk)
+        .bind(kat)
+        .execute(&mut *tx)
+        .await?;
+        "ny"
+    } else {
+        "andrad"
+    };
+
+    let bas = befintligt.unwrap_or(Konto {
+        nummer: i64::from(konto),
+        namn: namn.to_string(),
+        momskod: momskod.map(str::trim).unwrap_or("").to_string(),
+        kategori: kategori.map(str::trim).unwrap_or("").to_string(),
+        aktiv: true,
+        egen: true,
+    });
+    let kat = kategori.map(str::trim).unwrap_or(&bas.kategori);
+    let mk = momskod.map(str::trim).unwrap_or(&bas.momskod);
+    let akt = aktiv.unwrap_or(bas.aktiv);
+
+    sqlx::query(
+        "INSERT INTO kontoval (foretag_id, konto_id, namn, kategori, momskod, aktiv) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(foretag_id, konto_id) DO UPDATE SET \
+         namn = excluded.namn, kategori = excluded.kategori, momskod = excluded.momskod, aktiv = excluded.aktiv",
+    )
+    .bind(ctx.id())
+    .bind(i64::from(konto))
+    .bind(namn)
+    .bind(kat)
+    .bind(mk)
+    .bind(akt)
+    .execute(&mut *tx)
+    .await?;
+
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Konto",
+        i64::from(konto),
+        handling,
+        namn,
+        &serde_json::json!({ "konto": konto, "namn": namn, "kategori": kat, "momskod": mk, "aktiv": akt }),
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(Konto {
+        nummer: i64::from(konto),
+        namn: namn.to_string(),
+        momskod: mk.to_string(),
+        kategori: kat.to_string(),
+        aktiv: akt,
+        egen: bas.egen,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Bankkonto {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub konto_id: i64,
+    pub kontonr: String,
+}
+
+/// Listar företagets bankkonton.
+pub async fn lista_bankkonton(db: &Db, foretag_id: i64) -> Result<Vec<Bankkonto>> {
+    let rows: Vec<Bankkonto> =
+        sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? ORDER BY konto_id")
+            .bind(foretag_id)
+            .fetch_all(db.pool())
+            .await?;
+    Ok(rows)
+}
+
+/// Lägger till eller uppdaterar ett bankkonto (1900–1999) för företaget.
+pub async fn lagg_till_bankkonto(
+    db: &Db,
+    ctx: &ForetagCtx,
+    konto: u16,
+    kontonr: &str,
+) -> Result<Bankkonto> {
+    if !(1900..=1999).contains(&konto) {
+        return Err(Fel::regel("Bankkonto måste vara ett konto i 1900-serien"));
+    }
+    let kontonr = kontonr.trim();
+
+    let mut tx = db.begin_write().await?;
+    let finns: Option<(i64,)> = sqlx::query_as("SELECT nummer FROM konto WHERE nummer = ?")
+        .bind(i64::from(konto))
+        .fetch_optional(&mut *tx)
+        .await?;
+    if finns.is_none() {
+        return Err(Fel::regel(format!(
+            "Konto {konto} finns inte i kontoplanen. Lägg till kontot först."
+        )));
+    }
+
+    let befintligt: Option<Bankkonto> =
+        sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? AND konto_id = ?")
+            .bind(ctx.id())
+            .bind(i64::from(konto))
+            .fetch_optional(&mut *tx)
+            .await?;
+    let handling = if befintligt.is_some() { "andrad" } else { "ny" };
+
+    sqlx::query(
+        "INSERT INTO bankkonto (foretag_id, konto_id, kontonr) VALUES (?, ?, ?) \
+         ON CONFLICT(foretag_id, konto_id) DO UPDATE SET kontonr = excluded.kontonr",
+    )
+    .bind(ctx.id())
+    .bind(i64::from(konto))
+    .bind(kontonr)
+    .execute(&mut *tx)
+    .await?;
+
+    let bk: Bankkonto =
+        sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? AND konto_id = ?")
+            .bind(ctx.id())
+            .bind(i64::from(konto))
+            .fetch_one(&mut *tx)
+            .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Bankkonto",
+        bk.id,
+        handling,
+        format!("{konto} {kontonr}").trim(),
+        &serde_json::json!({ "konto": konto, "kontonr": kontonr }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(bk)
+}
+
+/// Tar bort ett bankkonto från företagets lista över bankkonton.
+pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<()> {
+    let mut tx = db.begin_write().await?;
+    let bk: Bankkonto =
+        sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? AND konto_id = ?")
+            .bind(ctx.id())
+            .bind(i64::from(konto))
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas(format!("Bankkonto {konto} finns inte")))?;
+
+    sqlx::query("DELETE FROM bankkonto WHERE id = ?")
+        .bind(bk.id)
+        .execute(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Bankkonto",
+        bk.id,
+        "bort",
+        &format!("{konto}"),
+        &serde_json::json!({ "konto": konto }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Mall {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub logotyp: String,
+    pub logotyp_bredd: i64,
+    pub farg: String,
+    pub typsnitt: String,
+    pub fylld_tabell: bool,
+    pub brevpapper: String,
+    pub topp: i64,
+    pub visa_fot: bool,
+    pub var_referens: String,
+    pub fot_text: String,
+    pub faktura_inledning: String,
+    pub faktura_avslut: String,
+    pub offert_rubrik: String,
+    pub offert_inledning: String,
+    pub offert_avslut: String,
+    pub offert_dagar: i64,
+    pub offert_underskrift: bool,
+    pub foljesedel_rubrik: String,
+    pub foljesedel_inledning: String,
+    pub foljesedel_avslut: String,
+    pub foljesedel_underskrift: bool,
+    pub bestallning_rubrik: String,
+    pub bestallning_inledning: String,
+    pub bestallning_avslut: String,
+    pub bestallning_underskrift: bool,
+    pub faktura_logotyp: String,
+    pub offert_logotyp: String,
+    pub foljesedel_logotyp: String,
+    pub bestallning_logotyp: String,
+    pub val: String,
+    pub nasta_offert: i64,
+    pub nasta_foljesedel: i64,
+    pub visa_qr: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UppdateraMall {
+    pub farg: Option<String>,
+    pub typsnitt: Option<String>,
+    pub fylld_tabell: Option<bool>,
+    pub topp: Option<i64>,
+    pub visa_fot: Option<bool>,
+    pub var_referens: Option<String>,
+    pub fot_text: Option<String>,
+    pub faktura_inledning: Option<String>,
+    pub faktura_avslut: Option<String>,
+    pub offert_rubrik: Option<String>,
+    pub offert_inledning: Option<String>,
+    pub offert_avslut: Option<String>,
+    pub offert_dagar: Option<i64>,
+    pub offert_underskrift: Option<bool>,
+    pub foljesedel_rubrik: Option<String>,
+    pub foljesedel_inledning: Option<String>,
+    pub foljesedel_avslut: Option<String>,
+    pub foljesedel_underskrift: Option<bool>,
+    pub visa_qr: Option<bool>,
+}
+
+/// Hämtar företagets faktura- och dokumentmall (skapar standardrad vid behov).
+pub async fn hamta_mall(db: &Db, foretag_id: i64) -> Result<Mall> {
+    sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)")
+        .bind(foretag_id)
+        .execute(db.pool())
+        .await?;
+    let mall: Mall = sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?")
+        .bind(foretag_id)
+        .fetch_one(db.pool())
+        .await?;
+    Ok(mall)
+}
+
+/// Uppdaterar företagets faktura- och dokumentmall och loggar ändringen.
+pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) -> Result<Mall> {
+    let mut tx = db.begin_write().await?;
+    sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)")
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    let fore: Mall = sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let farg = andring.farg.as_deref().unwrap_or(&fore.farg);
+    let typsnitt = andring.typsnitt.as_deref().unwrap_or(&fore.typsnitt);
+    let fylld_tabell = andring.fylld_tabell.unwrap_or(fore.fylld_tabell);
+    let topp = andring.topp.unwrap_or(fore.topp);
+    let visa_fot = andring.visa_fot.unwrap_or(fore.visa_fot);
+    let var_referens = andring.var_referens.as_deref().unwrap_or(&fore.var_referens);
+    let fot_text = andring.fot_text.as_deref().unwrap_or(&fore.fot_text);
+    let faktura_inledning = andring
+        .faktura_inledning
+        .as_deref()
+        .unwrap_or(&fore.faktura_inledning);
+    let faktura_avslut = andring.faktura_avslut.as_deref().unwrap_or(&fore.faktura_avslut);
+    let offert_rubrik = andring.offert_rubrik.as_deref().unwrap_or(&fore.offert_rubrik);
+    let offert_inledning = andring.offert_inledning.as_deref().unwrap_or(&fore.offert_inledning);
+    let offert_avslut = andring.offert_avslut.as_deref().unwrap_or(&fore.offert_avslut);
+    let offert_dagar = andring.offert_dagar.unwrap_or(fore.offert_dagar);
+    let offert_underskrift = andring.offert_underskrift.unwrap_or(fore.offert_underskrift);
+    let foljesedel_rubrik = andring
+        .foljesedel_rubrik
+        .as_deref()
+        .unwrap_or(&fore.foljesedel_rubrik);
+    let foljesedel_inledning = andring
+        .foljesedel_inledning
+        .as_deref()
+        .unwrap_or(&fore.foljesedel_inledning);
+    let foljesedel_avslut = andring
+        .foljesedel_avslut
+        .as_deref()
+        .unwrap_or(&fore.foljesedel_avslut);
+    let foljesedel_underskrift = andring
+        .foljesedel_underskrift
+        .unwrap_or(fore.foljesedel_underskrift);
+    let visa_qr = andring.visa_qr.unwrap_or(fore.visa_qr);
+
+    sqlx::query(
+        "UPDATE mall SET \
+         farg = ?, typsnitt = ?, fylld_tabell = ?, topp = ?, visa_fot = ?, \
+         var_referens = ?, fot_text = ?, faktura_inledning = ?, faktura_avslut = ?, \
+         offert_rubrik = ?, offert_inledning = ?, offert_avslut = ?, offert_dagar = ?, \
+         offert_underskrift = ?, foljesedel_rubrik = ?, foljesedel_inledning = ?, \
+         foljesedel_avslut = ?, foljesedel_underskrift = ?, visa_qr = ? \
+         WHERE id = ?",
+    )
+    .bind(farg)
+    .bind(typsnitt)
+    .bind(fylld_tabell)
+    .bind(topp)
+    .bind(visa_fot)
+    .bind(var_referens)
+    .bind(fot_text)
+    .bind(faktura_inledning)
+    .bind(faktura_avslut)
+    .bind(offert_rubrik)
+    .bind(offert_inledning)
+    .bind(offert_avslut)
+    .bind(offert_dagar)
+    .bind(offert_underskrift)
+    .bind(foljesedel_rubrik)
+    .bind(foljesedel_inledning)
+    .bind(foljesedel_avslut)
+    .bind(foljesedel_underskrift)
+    .bind(visa_qr)
+    .bind(fore.id)
+    .execute(&mut *tx)
+    .await?;
+
+    let uppd: Mall = sqlx::query_as("SELECT * FROM mall WHERE id = ?")
+        .bind(fore.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let diff = serde_json::to_value(andring).unwrap_or_default();
+    Db::logga_andring(&mut tx, ctx, "Mall", uppd.id, "andrad", "Mall", &diff).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}

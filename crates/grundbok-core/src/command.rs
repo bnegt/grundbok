@@ -328,6 +328,38 @@ pub enum Command {
         leverantor: String,
         modell: String,
     },
+    UppdateraForetag {
+        #[serde(flatten)]
+        andring: foretag::UppdateraForetag,
+    },
+    BytBokforingsmetod {
+        metod: String,
+    },
+    BytMomsperiod {
+        momsperiod: String,
+    },
+    SparaKontoval {
+        konto: u16,
+        namn: String,
+        #[serde(default)]
+        kategori: Option<String>,
+        #[serde(default)]
+        momskod: Option<String>,
+        #[serde(default)]
+        aktiv: Option<bool>,
+    },
+    LaggTillBankkonto {
+        konto: u16,
+        #[serde(default)]
+        kontonr: String,
+    },
+    TaBortBankkonto {
+        konto: u16,
+    },
+    UppdateraMall {
+        #[serde(flatten)]
+        andring: foretag::UppdateraMall,
+    },
 }
 
 fn default_manuell() -> String {
@@ -402,6 +434,13 @@ impl Command {
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
+            Self::UppdateraForetag { .. } => "uppdatera_foretag",
+            Self::BytBokforingsmetod { .. } => "byt_bokforingsmetod",
+            Self::BytMomsperiod { .. } => "byt_momsperiod",
+            Self::SparaKontoval { .. } => "spara_kontoval",
+            Self::LaggTillBankkonto { .. } => "lagg_till_bankkonto",
+            Self::TaBortBankkonto { .. } => "ta_bort_bankkonto",
+            Self::UppdateraMall { .. } => "uppdatera_mall",
         }
     }
 
@@ -414,7 +453,14 @@ impl Command {
             Self::ForeslaVerifikation { .. } => "forslag",
             Self::RegistreraWebhook { .. }
             | Self::RegistreraExternModul { .. }
-            | Self::ValjAiLeverantor { .. } => "admin",
+            | Self::ValjAiLeverantor { .. }
+            | Self::UppdateraForetag { .. }
+            | Self::BytBokforingsmetod { .. }
+            | Self::BytMomsperiod { .. }
+            | Self::SparaKontoval { .. }
+            | Self::LaggTillBankkonto { .. }
+            | Self::TaBortBankkonto { .. }
+            | Self::UppdateraMall { .. } => "admin",
             _ => "skriv",
         }
     }
@@ -465,6 +511,13 @@ impl Command {
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
+            CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
+            CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
+            CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
+            CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
+            CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
+            CommandSpec { command: "ta_bort_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ta bort ett bankkonto från företagets bankkontolista" },
+            CommandSpec { command: "uppdatera_mall", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets faktura-, offert- och följesedelsmall" },
         ]
     }
 }
@@ -921,6 +974,40 @@ pub async fn execute_med_filer(
         Command::ValjAiLeverantor { leverantor, modell } => {
             ai_providers::valj_leverantor(db, ctx, &leverantor, &modell).await?;
             json!({ "leverantor": leverantor, "modell": modell })
+        }
+        Command::UppdateraForetag { andring } => {
+            serde_json::to_value(foretag::uppdatera_foretag(db, ctx, &andring).await?)?
+        }
+        Command::BytBokforingsmetod { metod } => {
+            let m = crate::types::Metod::parse(&metod)?;
+            serde_json::to_value(foretag::byt_bokforingsmetod(db, ctx, m).await?)?
+        }
+        Command::BytMomsperiod { momsperiod } => {
+            serde_json::to_value(foretag::byt_momsperiod(db, ctx, &momsperiod).await?)?
+        }
+        Command::SparaKontoval { konto, namn, kategori, momskod, aktiv } => {
+            serde_json::to_value(
+                foretag::spara_kontoval(
+                    db,
+                    ctx,
+                    konto,
+                    &namn,
+                    kategori.as_deref(),
+                    momskod.as_deref(),
+                    aktiv,
+                )
+                .await?,
+            )?
+        }
+        Command::LaggTillBankkonto { konto, kontonr } => {
+            serde_json::to_value(foretag::lagg_till_bankkonto(db, ctx, konto, &kontonr).await?)?
+        }
+        Command::TaBortBankkonto { konto } => {
+            foretag::ta_bort_bankkonto(db, ctx, konto).await?;
+            json!({ "borttagen": konto })
+        }
+        Command::UppdateraMall { andring } => {
+            serde_json::to_value(foretag::uppdatera_mall(db, ctx, &andring).await?)?
         }
     };
 

@@ -78,7 +78,7 @@ Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPriv
 
 ## 3. Säkerhet
 
-- **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och blockerar webbläsaranrop från främmande domäner (`Origin`-kontroll → HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
+- **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
 - **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
 - **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma.
 - **AI-nycklar:** Anthropic-nyckeln hanteras via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
@@ -88,23 +88,30 @@ Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPriv
 
 ## 4. Kom igång med HTTP-API:et
 
-Alla anrop mot `/api/v1/companies/{company_id}/...` kräver headern:
+Alla adresser utom `/health`, `/docs`, `/openapi.json` och `GET /api/v1/commands` kräver headern:
 ```http
 Authorization: Bearer <din-token-eller-api-nyckel>
 ```
 
 ### Steg 1: Skapa användare och företag
 ```bash
-# Skapa användare
+# Skapa den första användaren med tjänstetoken. Därefter krävs även X-Actor-Id: den användare som utför det.
 curl -s -X POST http://127.0.0.1:8100/api/v1/auth/users \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"anvandarnamn":"anna","namn":"Anna Andersson","epost":"anna@example.se","losenord":"ett-starkt-losenord"}'
 
 # Skapa företag (form: enskild | hb | ab, metod: kontant | faktura)
 curl -s -X POST http://127.0.0.1:8100/api/v1/companies \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Actor-Id: 1" \
   -H "Content-Type: application/json" \
   -d '{"user_id":1,"namn":"Exempel AB","orgnr":"559123-4567","form":"enskild","metod":"kontant","momsregistrerad":true,"momsperiod":"ar"}'
 ```
+
+En API-nyckel med rättigheten `admin` fungerar också. Den kan bara skapa företag åt sin egen användare.
+
+Bakom en omvänd proxy måste proxyn skicka `Host: 127.0.0.1:8100` vidare, annars svarar servern `403`.
 
 ### Steg 2: Provkör och bokför en verifikation
 ```bash

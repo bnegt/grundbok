@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
 
 use crate::auth::{generate_api_key, hash_password};
-use crate::ctx::ForetagCtx;
+use crate::ctx::{Actor, ForetagCtx};
 use crate::db::Db;
 use crate::kontoplan;
 use crate::types::{Bolagsform, Fel, Metod, Ore, Result};
@@ -159,6 +159,11 @@ pub async fn skapa_anvandare(
 
 /// Skapar ett nytt företag och gör skaparen till företagsadministratör.
 pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<Foretag> {
+    skapa_foretag_som(db, &Actor::new(user_id, "", ""), user_id, data).await
+}
+
+/// Som [`skapa_foretag`], men `actor` är den som utför det och `user_id` den som blir administratör.
+pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttForetag) -> Result<Foretag> {
     let ar_borjar = data.ar_borjar.unwrap_or(1);
     if !(1..=12).contains(&ar_borjar) {
         return Err(Fel::regel("Välj månad 1–12 för räkenskapsårets start"));
@@ -172,6 +177,13 @@ pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<F
     }
 
     let mut tx = db.begin_write().await?;
+    let (finns,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM anvandare WHERE id = ? AND aktiv = 1)")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !finns {
+        return Err(Fel::regel(format!("Användare {user_id} finns inte eller är inaktiv")));
+    }
     let res = sqlx::query(
         "INSERT INTO foretag (form, metod, ar_borjar, namn, orgnr, momsregistrerad, momsperiod) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -206,6 +218,9 @@ pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<F
         .bind(fid)
         .fetch_one(&mut *tx)
         .await?;
+    let ctx = ForetagCtx::new(fid, actor.clone());
+    let falt = serde_json::json!({ "orgnr": foretag.orgnr, "administrator": user_id });
+    Db::logga_andring(&mut tx, &ctx, "Foretag", fid, "ny", &foretag.namn, &falt).await?;
     tx.commit().await?;
     Ok(foretag)
 }
@@ -244,6 +259,9 @@ pub async fn hamta_foretag(db: &Db, foretag_id: i64) -> Result<Foretag> {
 }
 
 /// Hämtar kontoplanen med företagets egna namn/val (`kontoval`) pålagda.
+///
+/// Tabellen `konto` delas av alla företag på servern. Egna konton tas bara med för företag som har lagt till
+/// eller använt dem.
 pub async fn alla_konton(db: &Db, foretag_id: i64) -> Result<BTreeMap<u16, Konto>> {
     let bas: Vec<Konto> = sqlx::query_as("SELECT * FROM konto ORDER BY nummer")
         .fetch_all(db.pool())
@@ -255,10 +273,35 @@ pub async fn alla_konton(db: &Db, foretag_id: i64) -> Result<BTreeMap<u16, Konto
     .fetch_all(db.pool())
     .await?;
 
-    let mut map: BTreeMap<u16, Konto> = bas
-        .into_iter()
-        .map(|k| (k.nummer as u16, k))
-        .collect();
+    let mut map = BTreeMap::new();
+    let mut dolda = Vec::new();
+    for k in bas {
+        let nr = k.nummer as u16;
+        match gemensamt_konto(k) {
+            Some(k) => {
+                map.insert(nr, k);
+            }
+            None => dolda.push(nr),
+        }
+    }
+    if !dolda.is_empty() {
+        let anvanda: Vec<(i64,)> = sqlx::query_as(
+            "SELECT k.nummer FROM konto k WHERE k.egen = 1 AND ( \
+               EXISTS (SELECT 1 FROM kontoval v WHERE v.foretag_id = ?1 AND v.konto_id = k.nummer) \
+               OR EXISTS (SELECT 1 FROM bankkonto b WHERE b.foretag_id = ?1 AND b.konto_id = k.nummer) \
+               OR EXISTS (SELECT 1 FROM ingaendebalans i JOIN rakenskapsar a ON a.id = i.ar_id \
+                          WHERE a.foretag_id = ?1 AND i.konto_id = k.nummer) \
+               OR EXISTS (SELECT 1 FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id \
+                          JOIN rakenskapsar a ON a.id = v.ar_id WHERE a.foretag_id = ?1 AND r.konto_id = k.nummer))",
+        )
+        .bind(foretag_id)
+        .fetch_all(db.pool())
+        .await?;
+        for nr in anvanda.into_iter().map(|(n,)| n as u16).filter(|n| dolda.contains(n)) {
+            // Namnet i tabellen kan vara ett annat företags. Det egna hämtas ur kontoval nedan.
+            map.insert(nr, neutralt_konto(nr));
+        }
+    }
     for (konto_id, namn, kategori, momskod, aktiv) in val {
         if let Some(k) = map.get_mut(&(konto_id as u16)) {
             k.namn = namn;
@@ -268,6 +311,33 @@ pub async fn alla_konton(db: &Db, foretag_id: i64) -> Result<BTreeMap<u16, Konto
         }
     }
     Ok(map)
+}
+
+/// Kontot som alla företag får se det, eller `None` om det är något företags eget.
+fn gemensamt_konto(k: Konto) -> Option<Konto> {
+    if !k.egen {
+        return Some(k);
+    }
+    let def = kontoplan::KONTON.iter().find(|d| i64::from(d.nummer) == k.nummer)?;
+    Some(Konto {
+        nummer: k.nummer,
+        namn: def.namn.to_string(),
+        momskod: def.momskod.to_string(),
+        kategori: def.kategori.to_string(),
+        aktiv: true,
+        egen: true,
+    })
+}
+
+fn neutralt_konto(nummer: u16) -> Konto {
+    Konto {
+        nummer: i64::from(nummer),
+        namn: format!("Eget konto {nummer}"),
+        momskod: String::new(),
+        kategori: String::new(),
+        aktiv: true,
+        egen: true,
+    }
 }
 
 /// Den första i månaden, `antal` månader efter `d`.
@@ -912,11 +982,12 @@ pub async fn spara_kontoval(
     if befintligt.is_none() {
         sqlx::query("INSERT INTO konto (nummer, namn, aktiv, egen) VALUES (?, ?, 0, 1)")
             .bind(i64::from(konto))
-            .bind(format!("Eget konto {konto}"))
+            .bind(neutralt_konto(konto).namn)
             .execute(&mut *tx)
             .await?;
     }
-    let handling = if befintligt.as_ref().is_some_and(|k| k.aktiv) || eget.is_some() { "andrad" } else { "ny" };
+    let befintligt = befintligt.and_then(gemensamt_konto);
+    let handling = if befintligt.is_some() || eget.is_some() { "andrad" } else { "ny" };
 
     // Det som inte anges behåller företagets eget val, annars kontoplanens
     let egen = befintligt.as_ref().is_none_or(|k| k.egen);
@@ -996,12 +1067,9 @@ pub async fn lagg_till_bankkonto(
     }
     let kontonr = kontonr.trim();
 
+    let finns = alla_konton(db, ctx.id()).await?.contains_key(&konto);
     let mut tx = db.begin_write().await?;
-    let finns: Option<(i64,)> = sqlx::query_as("SELECT nummer FROM konto WHERE nummer = ?")
-        .bind(i64::from(konto))
-        .fetch_optional(&mut *tx)
-        .await?;
-    if finns.is_none() {
+    if !finns {
         return Err(Fel::regel(format!(
             "Konto {konto} finns inte i kontoplanen. Lägg till kontot först."
         )));

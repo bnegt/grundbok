@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::uri::Authority;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -285,100 +286,67 @@ fn default_version() -> String {
 )]
 pub struct ApiDoc;
 
-/// Middleware: Skyddar lokal tjänst (`127.0.0.1`) mot cross-origin / DNS-rebinding från webbläsare.
+fn ar_lokal_vard(vard: &str) -> bool {
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|v| vard.eq_ignore_ascii_case(v))
+}
+
+/// Bara den egna datorn, med valfri port. `null` nekas: det skickas av sidor utan eget ursprung, även främmande.
+fn ar_lokalt_ursprung(origin: &HeaderValue) -> bool {
+    let Some(uri) = origin.to_str().ok().and_then(|s| s.parse::<Uri>().ok()) else {
+        return false;
+    };
+    let vard = uri.host().unwrap_or_default();
+    match uri.scheme_str() {
+        Some("http" | "https") => ar_lokal_vard(vard),
+        Some("tauri") => vard.eq_ignore_ascii_case("localhost"),
+        _ => false,
+    }
+}
+
+/// Middleware: Skyddar lokal tjänst (`127.0.0.1`) mot cross-origin och DNS-rebinding från webbläsare.
 async fn local_origin_guard(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
     if state.local_mode {
-        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let ok = origin.starts_with("http://127.0.0.1")
-                || origin.starts_with("http://localhost")
-                || origin.starts_with("tauri://")
-                || origin == "null";
-            if !ok {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(FelSvar {
-                        fel: "Otillåten Origin mot lokal Grundbok-tjänst".to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+        let nekad = |fel: &str| (StatusCode::FORBIDDEN, Json(FelSvar { fel: fel.to_string() })).into_response();
+        if !req.headers().get_all(header::ORIGIN).iter().all(ar_lokalt_ursprung) {
+            return nekad("Otillåten Origin mot lokal Grundbok-tjänst");
+        }
+        // Vid DNS-rebinding pekar ett främmande namn på den här datorn. Då avslöjar Host-namnet det.
+        let lokal_host = |v: &HeaderValue| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse::<Authority>().ok())
+                .is_some_and(|a| ar_lokal_vard(a.host()))
+        };
+        if !req.headers().get_all(header::HOST).iter().all(lokal_host)
+            || !req.uri().host().is_none_or(ar_lokal_vard)
+        {
+            return nekad("Otillåtet Host-namn mot lokal Grundbok-tjänst");
         }
     }
     next.run(req).await
 }
 
-/// Kontrollerar Bearer-token (tjänstetoken eller API-nyckel i databasen) och bygger `ForetagCtx`.
-async fn authenticate(
-    state: &AppState,
-    headers: &HeaderMap,
-    company_id: i64,
-    kravd_ratt: &str,
-) -> ApiResult<ForetagCtx> {
+/// Vem som anropar: betrodd klient med tjänstetoken, eller en API-nyckel för ett visst företag.
+enum Inloggad {
+    Tjanst,
+    Nyckel { foretag_id: i64, actor: Actor, ratter: Vec<String> },
+}
+
+async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or_else(|| Fel::obehorig("Saknar Authorization: Bearer-token"))?;
     let token_hash = hash_token(auth);
-
-    // 1. Tjänstetoken / lokal start-token
     if token_hash == state.service_token_hash {
-        let actor_id_raw = headers
-            .get("x-actor-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim);
-        let ar_skrivande = kravd_ratt != "las";
-        let (actor_id, anvandarnamn) = match actor_id_raw {
-            None | Some("") => {
-                if ar_skrivande {
-                    return Err(ApiError(Fel::regel(
-                        "X-Actor-Id krävs vid skrivande anrop med tjänstetoken",
-                    )));
-                }
-                (0, "system".to_string())
-            }
-            Some(s) => {
-                let id: i64 = s
-                    .parse()
-                    .map_err(|_| ApiError(Fel::regel(format!("Ogiltigt X-Actor-Id: '{s}'"))))?;
-                let rad: Option<(String, bool)> =
-                    sqlx::query_as("SELECT anvandarnamn, aktiv FROM anvandare WHERE id = ?")
-                        .bind(id)
-                        .fetch_optional(state.db.pool())
-                        .await
-                        .map_err(Fel::Databas)?;
-                match rad {
-                    Some((namn, true)) => (id, namn),
-                    Some((_, false)) => {
-                        return Err(ApiError(Fel::regel(format!(
-                            "Användare {id} (X-Actor-Id) är inaktiv"
-                        ))));
-                    }
-                    None => {
-                        return Err(ApiError(Fel::regel(format!(
-                            "Användare {id} (X-Actor-Id) finns inte"
-                        ))));
-                    }
-                }
-            }
-        };
-        let actor_name = headers
-            .get("x-actor-name")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or(anvandarnamn);
-        return Ok(ForetagCtx::new(
-            company_id,
-            Actor::new(actor_id, actor_name, "service"),
-        ));
+        return Ok(Inloggad::Tjanst);
     }
 
-    // 2. API-nyckel i databasen
     let row: Option<(i64, i64, String, String)> = sqlx::query_as(
         "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter \
          FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id \
@@ -388,18 +356,83 @@ async fn authenticate(
     .fetch_optional(state.db.pool())
     .await
     .map_err(Fel::Databas)?;
-
-    let Some((fid, uid, uname, ratter_json)) = row else {
+    let Some((foretag_id, uid, uname, ratter_json)) = row else {
         return Err(Fel::obehorig("Ogiltig API-nyckel eller token").into());
     };
-    if fid != company_id {
-        return Err(Fel::obehorig("Nyckeln gäller inte för valt företag").into());
-    }
-    let ratter: Vec<String> = serde_json::from_str(&ratter_json).unwrap_or_default();
+    Ok(Inloggad::Nyckel {
+        foretag_id,
+        actor: Actor::new(uid, uname, "api"),
+        ratter: serde_json::from_str(&ratter_json).unwrap_or_default(),
+    })
+}
+
+fn krav_ratt(ratter: &[String], kravd_ratt: &str) -> ApiResult<()> {
     if !ratter.iter().any(|r| r == kravd_ratt || r == "admin") {
         return Err(Fel::obehorig(format!("Saknar behörighet: {kravd_ratt}")).into());
     }
-    Ok(ForetagCtx::new(company_id, Actor::new(uid, uname, "api")))
+    Ok(())
+}
+
+/// Användaren som en betrodd klient anger med `X-Actor-Id`. Krävs när något skrivs.
+async fn tjanst_actor(state: &AppState, headers: &HeaderMap, ar_skrivande: bool) -> ApiResult<Actor> {
+    let actor_id_raw = headers.get("x-actor-id").and_then(|v| v.to_str().ok()).map(str::trim);
+    let (actor_id, anvandarnamn) = match actor_id_raw {
+        None | Some("") => {
+            if ar_skrivande {
+                return Err(ApiError(Fel::regel("X-Actor-Id krävs vid skrivande anrop med tjänstetoken")));
+            }
+            (0, "system".to_string())
+        }
+        Some(s) => {
+            let id: i64 = s
+                .parse()
+                .map_err(|_| ApiError(Fel::regel(format!("Ogiltigt X-Actor-Id: '{s}'"))))?;
+            let rad: Option<(String, bool)> =
+                sqlx::query_as("SELECT anvandarnamn, aktiv FROM anvandare WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(state.db.pool())
+                    .await
+                    .map_err(Fel::Databas)?;
+            match rad {
+                Some((namn, true)) => (id, namn),
+                Some((_, false)) => {
+                    return Err(ApiError(Fel::regel(format!("Användare {id} (X-Actor-Id) är inaktiv"))));
+                }
+                None => {
+                    return Err(ApiError(Fel::regel(format!("Användare {id} (X-Actor-Id) finns inte"))));
+                }
+            }
+        }
+    };
+    let actor_name = headers
+        .get("x-actor-name")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or(anvandarnamn);
+    Ok(Actor::new(actor_id, actor_name, "service"))
+}
+
+/// Kontrollerar Bearer-token (tjänstetoken eller API-nyckel i databasen) och bygger `ForetagCtx`.
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    company_id: i64,
+    kravd_ratt: &str,
+) -> ApiResult<ForetagCtx> {
+    match inloggad(state, headers).await? {
+        Inloggad::Tjanst => {
+            let actor = tjanst_actor(state, headers, kravd_ratt != "las").await?;
+            Ok(ForetagCtx::new(company_id, actor))
+        }
+        Inloggad::Nyckel { foretag_id, actor, ratter } => {
+            if foretag_id != company_id {
+                return Err(Fel::obehorig("Nyckeln gäller inte för valt företag").into());
+            }
+            krav_ratt(&ratter, kravd_ratt)?;
+            Ok(ForetagCtx::new(company_id, actor))
+        }
+    }
 }
 
 async fn resolve_ar(db: &Db, company_id: i64, ar_id: Option<i64>) -> ApiResult<Rakenskapsar> {
@@ -450,19 +483,61 @@ async fn docs_html() -> Html<&'static str> {
 #[utoipa::path(post, path = "/api/v1/auth/users", request_body = SkapaAnvandareReq, responses((status = 201, body = IdSvar)))]
 async fn skapa_anvandare_ep(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<SkapaAnvandareReq>,
 ) -> ApiResult<(StatusCode, Json<IdSvar>)> {
+    let (actor, foretag_id) = match inloggad(&state, &headers).await? {
+        Inloggad::Tjanst => {
+            // I en tom databas finns ingen att ange. Den första användaren skapas med bara tjänstetoken.
+            let (finns,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM anvandare)")
+                .fetch_one(state.db.pool())
+                .await
+                .map_err(Fel::Databas)?;
+            let actor = if finns {
+                tjanst_actor(&state, &headers, true).await?
+            } else {
+                Actor::new(0, "system", "service")
+            };
+            (actor, None)
+        }
+        Inloggad::Nyckel { foretag_id, actor, ratter } => {
+            krav_ratt(&ratter, "admin")?;
+            (actor, Some(foretag_id))
+        }
+    };
     let id = foretag::skapa_anvandare(&state.db, &req.anvandarnamn, &req.namn, &req.epost, &req.losenord).await?;
+    // Ändringsloggen hör till ett företag. Med tjänstetoken finns inget, så då hamnar uppgiften i serverloggen.
+    if let Some(fid) = foretag_id {
+        let mut tx = state.db.begin_write().await?;
+        let ctx = ForetagCtx::new(fid, actor);
+        let falt = serde_json::json!({ "anvandarnamn": req.anvandarnamn.trim() });
+        Db::logga_andring(&mut tx, &ctx, "Anvandare", id, "ny", req.anvandarnamn.trim(), &falt).await?;
+        tx.commit().await.map_err(Fel::Databas)?;
+    } else {
+        tracing::info!(anvandare = id, skapad_av = actor.user_id, "Användare skapad med tjänstetoken");
+    }
     Ok((StatusCode::CREATED, Json(IdSvar { id })))
 }
 
 #[utoipa::path(post, path = "/api/v1/companies", request_body = SkapaForetagReq, responses((status = 201)))]
 async fn skapa_foretag_ep(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<SkapaForetagReq>,
 ) -> ApiResult<(StatusCode, Json<Foretag>)> {
-    let f = foretag::skapa_foretag(
+    let actor = match inloggad(&state, &headers).await? {
+        Inloggad::Tjanst => tjanst_actor(&state, &headers, true).await?,
+        Inloggad::Nyckel { actor, ratter, .. } => {
+            krav_ratt(&ratter, "admin")?;
+            if req.user_id != actor.user_id {
+                return Err(Fel::obehorig("Med en API-nyckel kan företaget bara skapas åt nyckelns egen användare").into());
+            }
+            actor
+        }
+    };
+    let f = foretag::skapa_foretag_som(
         &state.db,
+        &actor,
         req.user_id,
         NyttForetag {
             namn: req.namn,

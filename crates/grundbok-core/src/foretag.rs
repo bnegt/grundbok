@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
 
 use crate::auth::{generate_api_key, hash_password};
-use crate::ctx::ForetagCtx;
+use crate::ctx::{Actor, ForetagCtx};
 use crate::db::Db;
 use crate::kontoplan;
 use crate::types::{Bolagsform, Fel, Metod, Ore, Result};
@@ -159,6 +159,11 @@ pub async fn skapa_anvandare(
 
 /// Skapar ett nytt företag och gör skaparen till företagsadministratör.
 pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<Foretag> {
+    skapa_foretag_som(db, &Actor::new(user_id, "", ""), user_id, data).await
+}
+
+/// Som [`skapa_foretag`], men `actor` är den som utför det och `user_id` den som blir administratör.
+pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttForetag) -> Result<Foretag> {
     let ar_borjar = data.ar_borjar.unwrap_or(1);
     if !(1..=12).contains(&ar_borjar) {
         return Err(Fel::regel("Välj månad 1–12 för räkenskapsårets start"));
@@ -172,6 +177,13 @@ pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<F
     }
 
     let mut tx = db.begin_write().await?;
+    let (finns,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM anvandare WHERE id = ? AND aktiv = 1)")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !finns {
+        return Err(Fel::regel(format!("Användare {user_id} finns inte eller är inaktiv")));
+    }
     let res = sqlx::query(
         "INSERT INTO foretag (form, metod, ar_borjar, namn, orgnr, momsregistrerad, momsperiod) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -206,6 +218,9 @@ pub async fn skapa_foretag(db: &Db, user_id: i64, data: NyttForetag) -> Result<F
         .bind(fid)
         .fetch_one(&mut *tx)
         .await?;
+    let ctx = ForetagCtx::new(fid, actor.clone());
+    let falt = serde_json::json!({ "orgnr": foretag.orgnr, "administrator": user_id });
+    Db::logga_andring(&mut tx, &ctx, "Foretag", fid, "ny", &foretag.namn, &falt).await?;
     tx.commit().await?;
     Ok(foretag)
 }

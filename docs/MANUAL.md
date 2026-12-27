@@ -216,7 +216,12 @@ cargo run -p grundbok-mcp
 
 ## 7. Migrera från en äldre Django/SQLite-databas
 
-`grundbok-migrate` öppnar alltid källdatabasen skrivskyddat (`read_only(true)`), bevarar alla ID:n och verifikationsnummer, verifierar SHA-256 på alla kvittofiler och aktiverar samtliga BFL-triggers efter importen:
+`grundbok-migrate` öppnar alltid källdatabasen skrivskyddat (`read_only(true)`), flyttar alla bokföringstabeller med oförändrade ID:n och verifikationsnummer, kopierar alla filer (med SHA-256-kontroll där summan är känd) och har samtliga BFL-triggers aktiva efteråt.
+
+- Målet måste vara en ny, tom katalog. Avbryts körningen sparas inget i databasen, och den kan köras om.
+- Migreringen stoppar om en fil saknas, om en hänvisning är trasig eller om källan har en tabell eller kolumn som Grundbok inte känner till.
+- `verify` jämför varje fält i varje tabell. Kör den direkt efter migreringen, innan något nytt bokförs.
+- Lösenord och lagerartiklar (`lager_*`) flyttas inte. Fakturornas artikelnummer följer med.
 
 ```bash
 # 1. Kör migreringen

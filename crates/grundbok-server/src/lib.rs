@@ -474,16 +474,18 @@ enum IdemReservation {
 
 /// Reserverar en `Idempotency-Key` atomärt under skrivlås (`BEGIN IMMEDIATE`).
 /// Samtidiga anrop med samma nyckel väntar tills det första är klart och får exakt samma svar.
+/// Samma nyckel med annat innehåll eller kommando nekas direkt.
 async fn reserve_idempotency(
     db: &Db,
     foretag_id: i64,
     key: &str,
     cmd_name: &str,
+    request_hash: &str,
 ) -> ApiResult<IdemReservation> {
     for _ in 0..200 {
         let mut tx = db.begin_write().await?;
-        let existing: Option<(i64, String)> = sqlx::query_as(
-            "SELECT statuskod, svar_json FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
+        let existing: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT statuskod, svar_json, request_hash FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
         )
         .bind(foretag_id)
         .bind(key)
@@ -492,7 +494,13 @@ async fn reserve_idempotency(
         .map_err(Fel::Databas)?;
 
         match existing {
-            Some((code, body)) if code > 0 => {
+            Some((_, _, sparad_hash)) if sparad_hash != request_hash => {
+                return Err(Fel::konflikt(
+                    "Idempotency-Key har redan använts med ett annat innehåll eller kommando.",
+                )
+                .into());
+            }
+            Some((code, body, _)) if code > 0 => {
                 drop(tx);
                 let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
                 let resp: CommandResponse = serde_json::from_str(&body).map_err(Fel::Json)?;
@@ -506,11 +514,12 @@ async fn reserve_idempotency(
             None => {
                 sqlx::query(
                     "INSERT INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
-                     VALUES (?, ?, 'COMMAND', ?, '', 0, '')",
+                     VALUES (?, ?, 'COMMAND', ?, ?, 0, '')",
                 )
                 .bind(foretag_id)
                 .bind(key)
                 .bind(cmd_name)
+                .bind(request_hash)
                 .execute(&mut *tx)
                 .await
                 .map_err(Fel::Databas)?;
@@ -544,10 +553,17 @@ async fn dispatch_command(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let request_hash = if !dry_run && idem_key.is_some() {
+        let canonical = serde_json::to_string(&cmd).map_err(Fel::Json)?;
+        hash_token(&canonical)
+    } else {
+        String::new()
+    };
+
     if !dry_run {
         if let Some(ref key) = idem_key {
             if let IdemReservation::Cached(status, resp) =
-                reserve_idempotency(&state.db, ctx.id(), key, cmd_name).await?
+                reserve_idempotency(&state.db, ctx.id(), key, cmd_name, &request_hash).await?
             {
                 return Ok((status, resp));
             }

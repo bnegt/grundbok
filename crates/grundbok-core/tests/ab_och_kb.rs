@@ -220,3 +220,34 @@ async fn kommanditbolag_delagare_och_ink4() {
     assert_eq!(ink.delagare[1].roll, "kommanditdelagare");
     assert_eq!(ink.delagare[1].insats_ore, Ore(5_000_000));
 }
+
+#[tokio::test]
+async fn misslyckad_agarskuld_rullar_tillbaka_verifikation() {
+    let (db, ctx) = setup(Bolagsform::Ab).await;
+
+    // Ogiltigt person_id (FK-brott i INSERT INTO agarskuld) ska rulla tillbaka verifikationen
+    let res = ab::bokfor_agarskuld(
+        &db,
+        &ctx,
+        NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
+        Some(999_999),
+        "Karin",
+        "utlagg",
+        5410,
+        Ore(150_000),
+        "Utlägg verktyg",
+    )
+    .await;
+    assert!(res.is_err(), "ogiltigt person_id ska misslyckas");
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let (antal_agarskuld,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM agarskuld")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 0, "ingen verifikation får lämnas kvar vid misslyckad agarskuld");
+    assert_eq!(antal_agarskuld, 0);
+}

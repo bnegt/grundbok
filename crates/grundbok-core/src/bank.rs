@@ -214,30 +214,32 @@ pub async fn bokfor_bankrad(
     text: Option<&str>,
     motpart: &str,
 ) -> Result<VerifikationMedRader> {
-    let (rad, bankkonto_id): (Banktransaktion, i64) = {
-        let r: Banktransaktion = sqlx::query_as(
-            "SELECT t.* FROM banktransaktion t \
-             JOIN bankimport i ON i.id = t.imp_id \
-             WHERE t.id = ? AND i.foretag_id = ?",
-        )
-        .bind(bankrad_id)
-        .bind(ctx.id())
-        .fetch_optional(db.pool())
-        .await?
-        .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
-        let (bk,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
-            .bind(r.imp_id)
-            .fetch_one(db.pool())
-            .await?;
-        (r, bk)
-    };
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let rad: Banktransaktion = sqlx::query_as(
+        "SELECT t.* FROM banktransaktion t \
+         JOIN bankimport i ON i.id = t.imp_id \
+         WHERE t.id = ? AND i.foretag_id = ?",
+    )
+    .bind(bankrad_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
+    let (bankkonto_id,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
+        .bind(rad.imp_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
     if rad.status != "ny" {
         return Err(Fel::konflikt("Bankraden är redan hanterad"));
     }
     let datum = NaiveDate::parse_from_str(&rad.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt bankdatum"))?;
-    let ver = tjanst::bokfor(
-        db,
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum,
@@ -264,8 +266,10 @@ pub async fn bokfor_bankrad(
     sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")
         .bind(ver.verifikation.id)
         .bind(rad.id)
-        .execute(db.pool())
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
     Ok(ver)
 }
 

@@ -1935,13 +1935,26 @@ async fn importera_bank_ep(
     )
     .await?;
 
-    Ok(Json(serde_json::json!({
+    let val = serde_json::json!({
         "dry_run": false,
         "import_id": imp_id,
         "nya": nya,
         "dubbletter": dubbletter,
         "rader": rader,
-    })))
+    });
+    state.events.publish(
+        ctx.id(),
+        "bank_importerad",
+        &ctx.actor.username,
+        serde_json::json!({
+            "import_id": imp_id,
+            "konto": req.konto,
+            "nya": nya,
+            "dubbletter": dubbletter,
+        }),
+    );
+
+    Ok(Json(val))
 }
 
 async fn lista_bankrader_ep(
@@ -1974,6 +1987,7 @@ async fn arsavslut_hinder_ep(
 
 /// Realtidsström (Server-Sent Events) för ett företag.
 /// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
+/// Stöder `Last-Event-ID` för återupptagning och skickar en `resync`-händelse om klienten hamnat efter.
 async fn events_sse_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1981,17 +1995,58 @@ async fn events_sse_ep(
 ) -> ApiResult<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let fid = ctx.id();
+    // Prenumerera först så att inga händelser tappas mellan replay och live-ström.
     let rx = state.events.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(ev) if ev.foretag_id == fid => {
+
+    let mut initial: Vec<std::result::Result<Event, Infallible>> = Vec::new();
+    let mut min_live_seq: u64 = 0;
+
+    if let Some(last_id) = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        match state.events.replay_since(fid, last_id) {
+            events::ReplayResult::Events(missed) => {
+                for ev in missed {
+                    min_live_seq = min_live_seq.max(ev.seq);
+                    let json = serde_json::to_string(&ev).unwrap_or_default();
+                    initial.push(Ok(Event::default()
+                        .id(ev.seq.to_string())
+                        .event(ev.event)
+                        .data(json)));
+                }
+            }
+            events::ReplayResult::ResyncRequired => {
+                let data = serde_json::json!({
+                    "reason": "history_truncated",
+                    "message": "Last-Event-ID är för gammalt; läs om aktuell status."
+                });
+                initial.push(Ok(Event::default().event("resync").data(data.to_string())));
+            }
+        }
+    }
+
+    let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
+        Ok(ev) if ev.foretag_id == fid && ev.seq > min_live_seq => {
             let json = serde_json::to_string(&ev).unwrap_or_default();
             Some(Ok(Event::default()
                 .id(ev.seq.to_string())
                 .event(ev.event)
                 .data(json)))
         }
+        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
+            let data = serde_json::json!({
+                "reason": "lagged",
+                "skipped": skipped,
+                "message": "Klienten hamnade efter i händelseströmmen och bör läsa om aktuell status."
+            });
+            Some(Ok(Event::default().event("resync").data(data.to_string())))
+        }
         _ => None,
     });
+
+    let stream = tokio_stream::iter(initial).chain(live);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
 }
 

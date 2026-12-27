@@ -5,7 +5,8 @@ use grundbok_core::betalning::{betala_kundfaktura, bokfor_kundforlust};
 use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
-use grundbok_core::{bokslut, inventarier, moms, planenlig, reskontra};
+use grundbok_core::arsbokslut::{self, UpplysningarK1};
+use grundbok_core::{bokslut, inventarier, moms, planenlig, reskontra, underlag, FileStore};
 use grundbok_core::{Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
 
 fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
@@ -214,4 +215,36 @@ async fn sokning_hittar_stora_och_sma_svenska_bokstaver() {
         let traffar = tjanst::lista_verifikationer(&db, ar.id, &filter).await.unwrap();
         assert_eq!(traffar.len(), antal, "sökning på {sok}");
     }
+}
+
+#[tokio::test]
+async fn undertecknat_arsbokslut_ar_en_bilaga_och_galler_ensamt_for_aret() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let ar = boka(&db, &ctx, dag(2024, 3, 1), &[(1910, 10_000), (3004, -10_000)]).await;
+    bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap();
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar.id).fetch_one(db.pool()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+
+    let ord: Vec<String> = (0..900).map(|i| format!("upplysning{i}")).collect();
+    let u = UpplysningarK1 { u1: ord.join(" "), u4: "Sista raden".into(), ..Default::default() };
+    let forsta = arsbokslut::uppratta(&db, &store, &ctx, &ar, Some(&u)).await.unwrap();
+    let pdf = String::from_utf8_lossy(&store.read_verified(&forsta.pdf, Some(&forsta.pdf_sha256)).unwrap()).into_owned();
+    for text in ["upplysning0 ", "upplysning899", "U4: Sista raden"] {
+        assert!(pdf.contains(text), "{text} saknas i PDF:en");
+    }
+    assert!(pdf.lines().filter(|r| r.contains(" Tj ET")).all(|r| r.chars().count() < 140), "raderna ska brytas");
+
+    let andra = arsbokslut::uppratta(&db, &store, &ctx, &ar, None).await.unwrap();
+    let fil = underlag::spara(&db, &store, &ctx, "u.pdf", "application/pdf", b"%PDF-1.4 u").await.unwrap();
+    let fil2 = underlag::spara(&db, &store, &ctx, "v.pdf", "application/pdf", b"%PDF-1.4 v").await.unwrap();
+    arsbokslut::koppla_undertecknat(&db, &ctx, forsta.id, fil.id).await.unwrap();
+    assert!(arsbokslut::koppla_undertecknat(&db, &ctx, andra.id, fil2.id).await.is_err(), "bara ett per år");
+    assert!(arsbokslut::uppratta(&db, &store, &ctx, &ar, None).await.is_err());
+
+    underlag::markera_bilaga(&db, &ctx, fil2.id, None).await.unwrap();
+    let ar2 = boka(&db, &ctx, dag(2025, 3, 1), &[(1910, 10_000), (3004, -10_000)]).await;
+    let hinder = bokslut::arsavslut_hinder(&db, ctx.id(), ar2.id).await.unwrap();
+    assert!(hinder.is_empty(), "det undertecknade exemplaret ska inte hindra nästa år: {hinder:?}");
 }

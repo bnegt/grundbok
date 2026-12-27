@@ -485,21 +485,31 @@ pub async fn markera_bilaga(
     beskrivning: Option<&str>,
 ) -> Result<Underlag> {
     let mut tx = db.begin_write().await?;
-    let gammalt = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
+    let u = markera_bilaga_tx(&mut tx, ctx, underlag_id, beskrivning).await?;
+    tx.commit().await?;
+    Ok(u)
+}
+
+pub(crate) async fn markera_bilaga_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    beskrivning: Option<&str>,
+) -> Result<Underlag> {
+    let gammalt = hamta_obokfort(tx, ctx, underlag_id).await?;
     let mut u = gammalt.clone();
     u.status = "bilaga".to_string();
     if let Some(b) = beskrivning {
         u.beskrivning = b.trim().to_string();
     }
-    avbryt_avlasning(&mut tx, u.id).await?;
+    avbryt_avlasning(tx, u.id).await?;
     sqlx::query("UPDATE underlag SET status = ?, beskrivning = ? WHERE id = ?")
         .bind(&u.status)
         .bind(&u.beskrivning)
         .bind(u.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    logga_uppgifter(&mut tx, ctx, &gammalt, &u).await?;
-    tx.commit().await?;
+    logga_uppgifter(tx, ctx, &gammalt, &u).await?;
     Ok(u)
 }
 

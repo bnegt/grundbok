@@ -156,6 +156,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
+| `GET /api/v1/companies/{id}/closing/k1/pdf` | Utkast till förenklat årsbokslut som PDF |
+| `GET /api/v1/companies/{id}/closing/statements` | Sparade årsbokslut. Lägg till `/{sid}` eller `/{sid}/pdf` för ett av dem |
 | `GET /api/v1/companies/{id}/closing/k2` | K2-årsredovisning för AB som JSON (inkl. flerårsöversikt & jämförelseår) |
 | `GET /api/v1/companies/{id}/closing/k2/pdf` | Komplett 4-sidig K2-årsredovisning (PDF inkl. fastställelseintyg) |
 | `GET /api/v1/companies/{id}/closing/ink2` | INK2R, INK2S och bolagsskatt 20,6 % (AB) |
@@ -174,6 +176,27 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/package` | Exportera komplett företagspaket + kvitton som `.zip` |
 
 Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för att provköra API:et grafiskt.
+
+### Spara och underteckna årsbokslut
+
+1. Avsluta året med `arsavslut`.
+2. `uppratta_arsbokslut` sparar bokslutet som PDF med SHA-256. För enskild firma kan `upplysningar` (`u1`–`u4`) anges. Kan göras om tills ett exemplar är undertecknat.
+3. Skriv under, ladda upp exemplaret med `POST /receipts` och koppla det med `underteckna_arsbokslut`. Därefter är årets bokslut låst, och filen räknas som bilaga.
+
+`spara_systemdokumentation` sparar en ny låst version av systemdokumentationen.
+
+### Ändra företagets inställningar
+
+Alla kräver `admin` och loggas med gammalt och nytt värde.
+
+| Kommando | Gör |
+|---|---|
+| `uppdatera_foretag` | Namn, adress, betalningsuppgifter med mera. Momsregistreringen kan avslutas först när all moms är redovisad |
+| `byt_bokforingsmetod` | `kontant` eller `faktura`. Går bara innan något bokförts i ett öppet år och när inga obokförda, obetalda fakturor finns |
+| `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |
+| `spara_kontoval` | Lägger till ett eget konto eller ändrar namn, momskod, kategori och om det är aktivt. Gäller bara det egna företaget |
+| `lagg_till_bankkonto`, `ta_bort_bankkonto` | Företagets bankkonton. Listas med `GET …/bank/accounts` |
+| `uppdatera_mall` | Mall för faktura, offert och följesedel. Läses med `GET …/template`. PDF-filerna använder den inte ännu |
 
 ### Läsa av kvitton med AI
 

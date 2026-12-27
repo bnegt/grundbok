@@ -27,7 +27,7 @@ use grundbok_core::command::{self, Command, CommandResponse};
 use grundbok_core::db::Andring;
 use grundbok_core::dokument::{Dokument, DokumentRad};
 use grundbok_core::faktura::{self, Faktura, FakturaRad, FakturaSummor, Kund};
-use grundbok_core::foretag::{self, Delagare, Foretag, Konto, NyttForetag, Rakenskapsar};
+use grundbok_core::foretag::{self, Bankkonto, Delagare, Foretag, Konto, Mall, NyttForetag, Rakenskapsar};
 use grundbok_core::forslag::Forslag;
 use grundbok_core::ink2;
 use grundbok_core::ink4;
@@ -216,6 +216,8 @@ fn default_version() -> String {
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
+        lista_bankkonton_ep,
+        hamta_mall_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
         hamta_verifikation_ep,
@@ -232,8 +234,12 @@ fn default_version() -> String {
         godkann_forslag_ep,
         oversikt_ep,
         k1_ep,
+        k1_pdf_ep,
         k2_ep,
         k2_pdf_ep,
+        lista_arsbokslut_ep,
+        hamta_arsbokslut_ep,
+        sparat_arsbokslut_pdf_ep,
         ink2_ep,
         ink4_ep,
         ab_agarskuld_ep,
@@ -491,6 +497,26 @@ async fn lista_konton_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let map = foretag::alla_konton(&state.db, ctx.id()).await?;
     Ok(Json(map.into_values().collect()))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/accounts", responses((status = 200)))]
+async fn lista_bankkonton_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Bankkonto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(foretag::lista_bankkonton(&state.db, ctx.id()).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/template", responses((status = 200)))]
+async fn hamta_mall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Mall>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(foretag::hamta_mall(&state.db, ctx.id()).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/fiscal-years", responses((status = 200)))]
@@ -1010,6 +1036,53 @@ async fn k1_ep(
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let k1 = arsbokslut::berakna(&state.db, &ar).await?;
     Ok(Json(serde_json::to_value(k1).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k1/pdf", responses((status = 200)))]
+async fn k1_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let k1 = arsbokslut::berakna(&state.db, &ar).await?;
+    let bytes = pdf::arsbokslut_pdf(&foretag, &k1)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/statements", responses((status = 200)))]
+async fn lista_arsbokslut_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<arsbokslut::SparatArsbokslut>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(arsbokslut::lista(&state.db, ctx.id()).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/statements/{statement_id}", responses((status = 200), (status = 404)))]
+async fn hamta_arsbokslut_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, statement_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<arsbokslut::SparatArsbokslut>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(arsbokslut::hamta(&state.db, ctx.id(), statement_id).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/statements/{statement_id}/pdf", responses((status = 200), (status = 404)))]
+async fn sparat_arsbokslut_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, statement_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let stmt = arsbokslut::hamta(&state.db, ctx.id(), statement_id).await?;
+    let bytes = state.store.read_verified(&stmt.pdf, Some(&stmt.pdf_sha256))?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2", responses((status = 200)))]
@@ -1860,6 +1933,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))
+        .route("/api/v1/companies/{company_id}/bank/accounts", get(lista_bankkonton_ep))
+        .route("/api/v1/companies/{company_id}/template", get(hamta_mall_ep))
         .route("/api/v1/companies/{company_id}/fiscal-years", get(lista_ar_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers",
@@ -1934,9 +2009,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
+        .route("/api/v1/companies/{company_id}/closing/k1/pdf", get(k1_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/statements", get(lista_arsbokslut_ep))
+        .route(
+            "/api/v1/companies/{company_id}/closing/statements/{statement_id}",
+            get(hamta_arsbokslut_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/closing/statements/{statement_id}/pdf",
+            get(sparat_arsbokslut_pdf_ep),
+        )
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
         .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))

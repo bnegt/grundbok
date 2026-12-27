@@ -107,6 +107,28 @@ fn build_single_page_pdf(stream: &[u8]) -> Vec<u8> {
     build_multi_page_pdf(&[stream.to_vec()])
 }
 
+/// Delar text i rader om högst `bredd` tecken, vid mellanslag när det går. Radbrytningar i texten behålls.
+fn bryt_text(text: &str, bredd: usize) -> Vec<String> {
+    let mut ut = Vec::new();
+    for stycke in text.lines() {
+        let mut rad = String::new();
+        for ord in stycke.split_whitespace() {
+            let tecken: Vec<char> = ord.chars().collect();
+            for bit in tecken.chunks(bredd) {
+                if !rad.is_empty() && rad.chars().count() + 1 + bit.len() > bredd {
+                    ut.push(std::mem::take(&mut rad));
+                }
+                if !rad.is_empty() {
+                    rad.push(' ');
+                }
+                rad.extend(bit);
+            }
+        }
+        ut.push(rad);
+    }
+    ut
+}
+
 struct PdfCanvas {
     buf: Vec<u8>,
 }
@@ -362,7 +384,32 @@ pub fn arsbokslut_pdf(foretag: &Foretag, k1: &ForenklatArsbokslut) -> Result<Vec
             break;
         }
     }
-    Ok(build_single_page_pdf(&c.buf))
+
+    let upplysningar = [
+        ("U1", k1.upplysningar.u1.trim()),
+        ("U2", k1.upplysningar.u2.trim()),
+        ("U3", k1.upplysningar.u3.trim()),
+        ("U4", k1.upplysningar.u4.trim()),
+    ];
+    // Upplysningarna är en del av bokslutet, så lång text bryts och fortsätter på nästa sida
+    let mut sidor = Vec::new();
+    if upplysningar.iter().any(|(_, v)| !v.is_empty()) {
+        y -= 10.0;
+        c.text("F2", 11.0, 50.0, y, "Tilläggsupplysningar");
+        y -= 15.0;
+        for (kod, text) in upplysningar.into_iter().filter(|(_, t)| !t.is_empty()) {
+            for rad in bryt_text(&format!("{kod}: {text}"), 85) {
+                if y < 50.0 {
+                    sidor.push(std::mem::replace(&mut c, PdfCanvas::new()).buf);
+                    y = 790.0;
+                }
+                c.text("F1", 9.5, 50.0, y, &rad);
+                y -= 14.0;
+            }
+        }
+    }
+    sidor.push(c.buf);
+    Ok(build_multi_page_pdf(&sidor))
 }
 
 /// Genererar komplett 4-sidig K2-årsredovisning (BFNAR 2016:10) för aktiebolag som PDF.

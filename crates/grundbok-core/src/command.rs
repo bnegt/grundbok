@@ -224,6 +224,18 @@ pub enum Command {
     Arsavslut {
         ar_id: i64,
     },
+    UpprattaArsbokslut {
+        ar_id: i64,
+        #[serde(default)]
+        upplysningar: Option<crate::arsbokslut::UpplysningarK1>,
+    },
+    UndertecknaArsbokslut {
+        arsbokslut_id: i64,
+        underlag_id: i64,
+    },
+    SparaSystemdokumentation {
+        text: String,
+    },
     BokforBokslutsfordringar {
         ar_id: i64,
     },
@@ -328,6 +340,38 @@ pub enum Command {
         leverantor: String,
         modell: String,
     },
+    UppdateraForetag {
+        #[serde(flatten)]
+        andring: foretag::UppdateraForetag,
+    },
+    BytBokforingsmetod {
+        metod: String,
+    },
+    BytMomsperiod {
+        momsperiod: String,
+    },
+    SparaKontoval {
+        konto: u16,
+        namn: String,
+        #[serde(default)]
+        kategori: Option<String>,
+        #[serde(default)]
+        momskod: Option<String>,
+        #[serde(default)]
+        aktiv: Option<bool>,
+    },
+    LaggTillBankkonto {
+        konto: u16,
+        #[serde(default)]
+        kontonr: String,
+    },
+    TaBortBankkonto {
+        konto: u16,
+    },
+    UppdateraMall {
+        #[serde(flatten)]
+        andring: foretag::UppdateraMall,
+    },
 }
 
 fn default_manuell() -> String {
@@ -384,6 +428,9 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::UpprattaArsbokslut { .. } => "uppratta_arsbokslut",
+            Self::UndertecknaArsbokslut { .. } => "underteckna_arsbokslut",
+            Self::SparaSystemdokumentation { .. } => "spara_systemdokumentation",
             Self::BokforBokslutsfordringar { .. } => "bokfor_bokslutsfordringar",
             Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
             Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
@@ -402,6 +449,13 @@ impl Command {
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
+            Self::UppdateraForetag { .. } => "uppdatera_foretag",
+            Self::BytBokforingsmetod { .. } => "byt_bokforingsmetod",
+            Self::BytMomsperiod { .. } => "byt_momsperiod",
+            Self::SparaKontoval { .. } => "spara_kontoval",
+            Self::LaggTillBankkonto { .. } => "lagg_till_bankkonto",
+            Self::TaBortBankkonto { .. } => "ta_bort_bankkonto",
+            Self::UppdateraMall { .. } => "uppdatera_mall",
         }
     }
 
@@ -414,7 +468,14 @@ impl Command {
             Self::ForeslaVerifikation { .. } => "forslag",
             Self::RegistreraWebhook { .. }
             | Self::RegistreraExternModul { .. }
-            | Self::ValjAiLeverantor { .. } => "admin",
+            | Self::ValjAiLeverantor { .. }
+            | Self::UppdateraForetag { .. }
+            | Self::BytBokforingsmetod { .. }
+            | Self::BytMomsperiod { .. }
+            | Self::SparaKontoval { .. }
+            | Self::LaggTillBankkonto { .. }
+            | Self::TaBortBankkonto { .. }
+            | Self::UppdateraMall { .. } => "admin",
             _ => "skriv",
         }
     }
@@ -447,6 +508,9 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
+            CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
+            CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
             CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
@@ -465,6 +529,13 @@ impl Command {
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
+            CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
+            CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
+            CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
+            CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
+            CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
+            CommandSpec { command: "ta_bort_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ta bort ett bankkonto från företagets bankkontolista" },
+            CommandSpec { command: "uppdatera_mall", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets faktura-, offert- och följesedelsmall" },
         ]
     }
 }
@@ -820,6 +891,21 @@ pub async fn execute_med_filer(
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
         }
+        Command::UpprattaArsbokslut { ar_id, upplysningar } => {
+            let store = store.ok_or_else(|| Fel::regel("uppratta_arsbokslut kräver tillgång till fillagringen"))?;
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(
+                crate::arsbokslut::uppratta(db, store, ctx, &ar, upplysningar.as_ref()).await?,
+            )?
+        }
+        Command::UndertecknaArsbokslut { arsbokslut_id, underlag_id } => {
+            serde_json::to_value(
+                crate::arsbokslut::koppla_undertecknat(db, ctx, arsbokslut_id, underlag_id).await?,
+            )?
+        }
+        Command::SparaSystemdokumentation { text } => {
+            serde_json::to_value(bokslut::spara_dokumentation(db, ctx, &text).await?)?
+        }
         Command::BokforBokslutsfordringar { ar_id } => {
             if dry_run {
                 serde_json::to_value(bokslut::provkor_bokslutsfordringar(db, ctx, ar_id).await?)?
@@ -921,6 +1007,40 @@ pub async fn execute_med_filer(
         Command::ValjAiLeverantor { leverantor, modell } => {
             ai_providers::valj_leverantor(db, ctx, &leverantor, &modell).await?;
             json!({ "leverantor": leverantor, "modell": modell })
+        }
+        Command::UppdateraForetag { andring } => {
+            serde_json::to_value(foretag::uppdatera_foretag(db, ctx, &andring).await?)?
+        }
+        Command::BytBokforingsmetod { metod } => {
+            let m = crate::types::Metod::parse(&metod)?;
+            serde_json::to_value(foretag::byt_bokforingsmetod(db, ctx, m).await?)?
+        }
+        Command::BytMomsperiod { momsperiod } => {
+            serde_json::to_value(foretag::byt_momsperiod(db, ctx, &momsperiod).await?)?
+        }
+        Command::SparaKontoval { konto, namn, kategori, momskod, aktiv } => {
+            serde_json::to_value(
+                foretag::spara_kontoval(
+                    db,
+                    ctx,
+                    konto,
+                    &namn,
+                    kategori.as_deref(),
+                    momskod.as_deref(),
+                    aktiv,
+                )
+                .await?,
+            )?
+        }
+        Command::LaggTillBankkonto { konto, kontonr } => {
+            serde_json::to_value(foretag::lagg_till_bankkonto(db, ctx, konto, &kontonr).await?)?
+        }
+        Command::TaBortBankkonto { konto } => {
+            foretag::ta_bort_bankkonto(db, ctx, konto).await?;
+            json!({ "borttagen": konto })
+        }
+        Command::UppdateraMall { andring } => {
+            serde_json::to_value(foretag::uppdatera_mall(db, ctx, &andring).await?)?
         }
     };
 

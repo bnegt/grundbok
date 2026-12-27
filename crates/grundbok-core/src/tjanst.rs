@@ -411,6 +411,13 @@ pub async fn ratta(
     .fetch_all(&mut *tx)
     .await?;
 
+    let aktiva_kopplingar: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT faktura_id, underlag_id FROM koppling WHERE verifikation_id = ? AND makulerad = 0 ORDER BY id",
+    )
+    .bind(ver.id)
+    .fetch_all(&mut *tx)
+    .await?;
+
     let ver_nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
     let motpart = if ver.motpart.is_empty() {
         INTERN.to_string()
@@ -513,6 +520,22 @@ pub async fn ratta(
         .bind(ver.id)
         .execute(&mut *tx)
         .await?;
+
+    // Underlagen följer med till den ersättande verifikationen
+    if let Some(ref ersatt) = ny {
+        for (faktura_id, underlag_id) in &aktiva_kopplingar {
+            sqlx::query(
+                "INSERT INTO koppling (verifikation_id, faktura_id, underlag_id, skapad_av_id) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(ersatt.verifikation.id)
+            .bind(faktura_id)
+            .bind(underlag_id)
+            .bind(ctx.actor.user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
 
     tx.commit().await?;
     Ok((vandning, ny))

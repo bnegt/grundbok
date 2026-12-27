@@ -613,3 +613,74 @@ async fn faktura_betald_av_person_i_aktiebolag() {
     let skuld = grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap();
     assert_eq!(skuld, vec![("Karin".to_string(), Ore(12_500))]);
 }
+
+#[tokio::test]
+async fn rattat_privat_kop_blir_ingen_skuld() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 rattat").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), betalt_med: Some("privat".into()), ..kvitto(12_500, 2_500) };
+    let ver = boka_kvitto(&m, id, &k).await.unwrap();
+    let nya = rader(&[(5460, 10_000), (2641, 2_500), (2018, -12_500)]);
+    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, Some(d(6, 1)), Some(nya), None).await.unwrap();
+    assert_eq!([skuld(&m, d(2, 28)).await, skuld(&m, d(6, 1)).await], [0, 0]);
+}
+
+/// Bokför bokslutsposterna för 2025 och ger saldona per den 31 december.
+async fn bokslut_2025(m: &Miljo) -> BTreeMap<u16, i64> {
+    let (ar_id,): (i64,) =
+        sqlx::query_as("SELECT id FROM rakenskapsar WHERE start = '2025-01-01'").fetch_one(m.db.pool()).await.unwrap();
+    bokslut::bokfor_bokslutsfordringar(&m.db, &m.ctx, ar_id).await.unwrap();
+    let rader: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT r.konto_id, SUM(r.ore) FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.datum <= '2025-12-31' GROUP BY 1 HAVING SUM(r.ore) <> 0",
+    )
+    .fetch_all(m.db.pool())
+    .await
+    .unwrap();
+    rader.into_iter().map(|(k, o)| (k as u16, o)).collect()
+}
+
+#[tokio::test]
+async fn kop_som_rattas_efter_arsskiftet_bokfors_inte_igen_i_bokslutet() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 rattat bank").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), ..kvitto(12_500, 2_500) };
+    let ver = boka_kvitto(&m, id, &k).await.unwrap();
+    let nya = rader(&[(5460, 10_000), (2641, 2_500), (1930, -12_500)]);
+    let januari = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, Some(januari), Some(nya), None).await.unwrap();
+    assert_eq!([skuld(&m, d(2, 2)).await, skuld(&m, d(12, 31)).await, skuld(&m, januari).await], [0, 0, 0]);
+    assert_eq!(bokslut_2025(&m).await, BTreeMap::from([(5410, 10_000), (2641, 2_500), (1930, -12_500)]));
+}
+
+#[tokio::test]
+async fn kundbetalning_som_rattas_efter_arsskiftet_bokfors_inte_igen_i_bokslutet() {
+    use grundbok_core::{betalning::betala_kundfaktura, faktura};
+    let m = miljo(Metod::Kontant, true).await;
+    let kund = faktura::skapa_kund(&m.db, &m.ctx, "Kund AB", "", "", "").await.unwrap();
+    let rad = faktura::NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 10_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let f = faktura::skapa_utkast(&m.db, &m.ctx, kund.id, 30, &[rad]).await.unwrap();
+    faktura::utfarda(&m.db, &m.ctx, f.id, d(11, 1)).await.unwrap();
+    let ver = betala_kundfaktura(&m.db, &m.ctx, f.id, d(12, 1), Ore(12_500), None, None, false).await.unwrap();
+    let nya: Vec<NyRad> = ver
+        .rader
+        .iter()
+        .map(|r| NyRad { konto: if r.konto_id == 1930 { 1940 } else { r.konto_id as u16 }, ore: Ore(r.ore) })
+        .collect();
+    let januari = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, Some(januari), Some(nya), None).await.unwrap();
+    let fordran = |dag| {
+        let (db, id) = (m.db.clone(), m.ctx.id());
+        async move { reskontra::poster(&db, id, "kund", dag).await.unwrap().iter().map(|p| p.ore.raw()).sum::<i64>() }
+    };
+    assert_eq!([fordran(d(11, 30)).await, fordran(d(12, 31)).await, fordran(januari).await], [12_500, 0, 0]);
+    let saldon = bokslut_2025(&m).await;
+    assert_eq!((saldon.get(&1510), saldon.get(&1930), saldon.values().filter(|o| **o == -10_000).count()), (None, Some(&12_500), 1));
+}

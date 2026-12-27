@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::betalning::{LEV_BETALKONTO, LEV_REGLERAT, REGLERAT};
+use crate::betalning::{galler_per, LEV_BETALKONTO, LEV_REGLERAT, REGLERAT};
 use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
 use crate::foretag::Rakenskapsar;
 use crate::kontoplan;
@@ -95,12 +95,13 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             let total = fakturasummor(&rader).total;
 
             // Bokfört saldo på 1510 för den här fakturan fram till och med `dag`
-            let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(
+            let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(&format!(
                 "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
-            )
+                 WHERE k.faktura_id = ? AND r.konto_id = ? AND {}",
+                galler_per(3)
+            ))
             .bind(f.id)
             .bind(i64::from(kontoplan::KUNDFORDRAN))
             .bind(&dag_str)
@@ -113,7 +114,8 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                 "SELECT SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND {REGLERAT} AND v.datum <= ?"
+                 WHERE k.faktura_id = ? AND {REGLERAT} AND {}",
+                galler_per(2)
             ))
             .bind(f.id)
             .bind(&dag_str)
@@ -164,10 +166,11 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                    SELECT 1 FROM koppling k \
                    JOIN verifikation v ON v.id = k.verifikation_id \
                    JOIN verifikationrad r ON r.verifikation_id = v.id \
-                   WHERE k.underlag_id = u.id AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ? \
+                   WHERE k.underlag_id = u.id AND r.konto_id = ? AND {} \
                  ) \
                ) \
-             ORDER BY u.datum, u.id"
+             ORDER BY u.datum, u.id",
+            galler_per(6)
         ))
         .bind(foretag_id)
         .bind(&dag_str)
@@ -178,12 +181,13 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
         .fetch_all(db.pool())
         .await?;
         for u in underlag {
-            let (antal_2440, bokf_2440): (i64, Option<i64>) = sqlx::query_as(
+            let (antal_2440, bokf_2440): (i64, Option<i64>) = sqlx::query_as(&format!(
                 "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
-            )
+                 WHERE k.underlag_id = ? AND r.konto_id = ? AND {}",
+                galler_per(3)
+            ))
             .bind(u.id)
             .bind(i64::from(kontoplan::LEVSKULD))
             .bind(&dag_str)
@@ -194,7 +198,8 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                 "SELECT SUM(-r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.underlag_id = ? AND k.makulerad = 0 AND {LEV_REGLERAT} AND v.datum <= ?"
+                 WHERE k.underlag_id = ? AND {LEV_REGLERAT} AND {}",
+                galler_per(2)
             ))
             .bind(u.id)
             .bind(&dag_str)

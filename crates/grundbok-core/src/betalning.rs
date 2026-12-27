@@ -66,13 +66,24 @@ fn validera_kursskillnad_lev(valuta: &str, kvar: Ore, diff: Ore) -> Result<()> {
 pub(crate) const REGLERAT: &str =
     "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (3960, 7960))";
 
-/// Konton som en leverantörsfaktura kan betalas från: banken, eller ägarens, en delägares eller en persons egna pengar.
+/// Raden betalar en faktura som varit obetald, från banken eller med ägarens, en delägares eller en persons egna pengar.
+/// Ett köp som betalades privat direkt har aldrig varit en skuld, även om verifikationen rättats en senare dag.
+/// Kräver att frågan läser `underlag`.
 pub(crate) const LEV_BETALKONTO: &str =
-    "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (2018, 2028, 2038, 2048, 2893))";
+    "(r.konto_id BETWEEN 1900 AND 1999 OR (r.konto_id IN (2018, 2028, 2038, 2048, 2893) AND betalt_med <> 'privat'))";
 
 /// Som [`REGLERAT`], för leverantörsfakturor.
 pub(crate) const LEV_REGLERAT: &str =
     "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (2018, 2028, 2038, 2048, 2893, 3960, 7960))";
+
+/// Villkor för de verifikationer som gällde i böckerna en viss dag. `n` är numret på frågans parameter för dagen.
+/// En rättelse makulerar kopplingen direkt, men den rättade verifikationen gäller fram till rättelsens datum.
+pub(crate) fn galler_per(n: u8) -> String {
+    format!(
+        "v.datum <= ?{n} AND (k.makulerad = 0 OR EXISTS ( \
+           SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.datum > ?{n}))"
+    )
+}
 
 /// Varifrån en leverantörsfaktura betalas.
 #[derive(Debug, Clone, Copy)]

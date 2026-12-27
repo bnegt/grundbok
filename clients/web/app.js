@@ -1,6 +1,7 @@
 import { hamta, skicka, taBort } from "./api.js";
 import { el, falt, formular, lista } from "./dom.js";
 import { oversikt } from "./oversikt.js";
+import { rapporter } from "./rapporter.js";
 import { underlag } from "./underlag.js";
 import { verifikationer } from "./verifikationer.js";
 
@@ -12,6 +13,7 @@ const SIDOR = {
   oversikt: ["Översikt", oversikt],
   verifikationer: ["Verifikationer", verifikationer],
   underlag: ["Kvitton", underlag],
+  rapporter: ["Rapporter", rapporter],
 };
 
 function visa(...innehall) {

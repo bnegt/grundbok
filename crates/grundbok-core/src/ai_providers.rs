@@ -449,22 +449,29 @@ pub async fn valj_leverantor(
     if !giltig {
         return Err(Fel::regel(format!("Okänd AI-leverantör: {leverantor}")));
     }
+    let mut tx = db.begin_write().await?;
+    const HAMTA: &str = "SELECT * FROM foretag WHERE id = ?";
+    let fore: crate::foretag::Foretag = sqlx::query_as(HAMTA).bind(ctx.id()).fetch_one(&mut *tx).await?;
     let is_cloud = matches!(lev.as_str(), "claude" | "claude_batch" | "codex" | "agy");
     if is_cloud {
         sqlx::query("UPDATE foretag SET avlasare = ?, claude_modell = ? WHERE id = ?")
             .bind(&lev)
             .bind(modell.trim())
             .bind(ctx.id())
-            .execute(db.pool())
+            .execute(&mut *tx)
             .await?;
     } else {
         sqlx::query("UPDATE foretag SET avlasare = ?, lokal_modell = ? WHERE id = ?")
             .bind(&lev)
             .bind(modell.trim())
             .bind(ctx.id())
-            .execute(db.pool())
+            .execute(&mut *tx)
             .await?;
     }
+    let efter: crate::foretag::Foretag = sqlx::query_as(HAMTA).bind(ctx.id()).fetch_one(&mut *tx).await?;
+    let falt = crate::foretag::andrade_falt(&fore, &efter)?;
+    Db::logga_andring(&mut tx, ctx, "Foretag", ctx.id(), "andrad", "AI-leverantör", &falt).await?;
+    tx.commit().await?;
     Ok(())
 }
 

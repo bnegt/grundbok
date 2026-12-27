@@ -130,6 +130,7 @@ pub async fn skapa_kund(
     if namn.trim().is_empty() {
         return Err(Fel::regel("Ange kundens namn"));
     }
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO kund (foretag_id, namn, adress, ort, orgnr) VALUES (?, ?, ?, ?, ?)",
     )
@@ -138,12 +139,15 @@ pub async fn skapa_kund(
     .bind(adress.trim())
     .bind(ort.trim())
     .bind(orgnr.trim())
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let k: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "orgnr": k.orgnr, "adress": k.adress, "ort": k.ort });
+    Db::logga_andring(&mut tx, ctx, "Kund", k.id, "ny", &k.namn, &falt).await?;
+    tx.commit().await?;
     Ok(k)
 }
 
@@ -155,14 +159,26 @@ pub async fn skapa_utkast(
     betalningsvillkor: i64,
     rader: &[NyFakturaRad],
 ) -> Result<Faktura> {
+    let mut tx = db.begin_write().await?;
+    let f = skapa_utkast_tx(&mut tx, ctx, kund_id, betalningsvillkor, rader).await?;
+    tx.commit().await?;
+    Ok(f)
+}
+
+pub(crate) async fn skapa_utkast_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &ForetagCtx,
+    kund_id: i64,
+    betalningsvillkor: i64,
+    rader: &[NyFakturaRad],
+) -> Result<Faktura> {
     if rader.is_empty() {
         return Err(Fel::regel("Lägg till minst en fakturarad"));
     }
-    let mut tx = db.begin_write().await?;
     let _kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
         .bind(kund_id)
         .bind(ctx.id())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
 
@@ -173,7 +189,7 @@ pub async fn skapa_utkast(
     .bind(kund_id)
     .bind(betalningsvillkor)
     .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let fid = res.last_insert_rowid();
 
@@ -189,14 +205,15 @@ pub async fn skapa_utkast(
         .bind(r.enhet.trim())
         .bind(r.apris_ore)
         .bind(i64::from(r.momssats))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ?")
         .bind(fid)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-    tx.commit().await?;
+    let falt = serde_json::json!({ "kund_id": f.kund_id, "betalningsvillkor": f.betalningsvillkor, "rader": rader });
+    Db::logga_andring(tx, ctx, "Faktura", f.id, "ny", "Fakturautkast", &falt).await?;
     Ok(f)
 }
 
@@ -591,6 +608,8 @@ pub async fn utfarda(
         .await?;
     }
 
+    let falt = serde_json::json!({ "nummer": [null, nummer], "datum": [null, utfardad.datum] });
+    Db::logga_andring(&mut tx, ctx, "Faktura", utfardad.id, "andrad", &format!("Faktura {nummer} utfärdad"), &falt).await?;
     tx.commit().await?;
     Ok(utfardad)
 }
@@ -813,6 +832,9 @@ pub async fn kreditera(
         .await?;
     }
 
+    let falt = serde_json::json!({ "nummer": nummer, "datum": utfardad.datum, "krediterar_nummer": orig_nr });
+    let namn = format!("Kreditfaktura {nummer} för faktura {orig_nr}");
+    Db::logga_andring(&mut tx, ctx, "Faktura", utfardad.id, "ny", &namn, &falt).await?;
     tx.commit().await?;
     Ok(utfardad)
 }

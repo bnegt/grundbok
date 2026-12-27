@@ -192,6 +192,12 @@ pub async fn registrera_extern(
     if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
         return Err(Fel::regel("Ogiltigt modulnamn (använd a-z, 0-9, - eller _)"));
     }
+    let mut tx = db.begin_write().await?;
+    let fore: Option<ExternModul> = sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
+        .bind(ctx.id())
+        .bind(&n)
+        .fetch_optional(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO extern_modul (foretag_id, namn, version, beskrivning, bas_url, aktiv) \
          VALUES (?, ?, ?, ?, ?, 1) \
@@ -202,14 +208,25 @@ pub async fn registrera_extern(
     .bind(version.trim())
     .bind(beskrivning.trim())
     .bind(bas_url.trim())
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
 
     let m: ExternModul =
         sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
             .bind(ctx.id())
             .bind(&n)
-            .fetch_one(db.pool())
+            .fetch_one(&mut *tx)
             .await?;
+    let falt = |m: &ExternModul| {
+        serde_json::json!({
+            "version": m.version, "beskrivning": m.beskrivning, "server": crate::webhooks::server_i_adress(&m.bas_url),
+        })
+    };
+    let (handling, falt) = match &fore {
+        Some(fore) => ("andrad", crate::foretag::andrade_falt(&falt(fore), &falt(&m))?),
+        None => ("ny", falt(&m)),
+    };
+    Db::logga_andring(&mut tx, ctx, "ExternModul", m.id, handling, &m.namn, &falt).await?;
+    tx.commit().await?;
     Ok(m)
 }

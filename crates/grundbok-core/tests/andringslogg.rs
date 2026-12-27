@@ -1,0 +1,308 @@
+//! Varje kommando som ändrar något ska ge en rad i ändringsloggen, och hemligheter får aldrig hamna där.
+
+use std::collections::BTreeSet;
+
+use chrono::NaiveDate;
+use grundbok_core::command::{execute_med_filer, Command};
+use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::modul::ModulRegistry;
+use grundbok_core::{bank, demo, dokument, underlag, Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod};
+use serde_json::{json, Value};
+
+/// Kommandon som inte provas här, och varför.
+const UNDANTAG: &[(&str, &str)] =
+    &[("las_av_underlag", "kräver en AI-tjänst. Avläsningen loggas i `avlasning::las_av`")];
+
+struct Miljo {
+    db: Db,
+    store: FileStore,
+    _dir: tempfile::TempDir,
+    moduler: ModulRegistry,
+    demo: ForetagCtx,
+    provade: BTreeSet<&'static str>,
+}
+
+fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(ar, manad, dag).unwrap()
+}
+
+impl Miljo {
+    /// Demoföretaget den 15 juni 2025: 2024 är avslutat och 2025 pågår.
+    async fn ny() -> Self {
+        let db = Db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path()).unwrap();
+        let id = demo::skapa(&db, &store, dag(2025, 6, 15)).await.unwrap();
+        let demo = ForetagCtx::new(id, Actor::new(1, "demo", "test"));
+        Self { db, store, _dir: dir, moduler: ModulRegistry::new(), demo, provade: BTreeSet::new() }
+    }
+
+    async fn foretag(&self, form: Bolagsform, metod: Metod, momsregistrerad: bool) -> ForetagCtx {
+        let nytt = NyttForetag {
+            namn: format!("Prov {form:?}"),
+            orgnr: "000000-0000".into(),
+            form,
+            metod,
+            momsregistrerad,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        };
+        let f = foretag::skapa_foretag(&self.db, 1, nytt).await.unwrap();
+        ForetagCtx::new(f.id, Actor::new(1, "demo", "test"))
+    }
+
+    async fn tal(&self, sql: &str) -> i64 {
+        let (n,): (i64,) = sqlx::query_as(sql).fetch_one(self.db.pool()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        n
+    }
+
+    async fn loggrader(&self) -> i64 {
+        self.tal("SELECT COUNT(*) FROM andring").await
+    }
+
+    /// Kör kommandot och kräver en ny rad i loggen. En provkörning får inte lämna någon.
+    async fn kor(&mut self, ctx: &ForetagCtx, kommando: &'static str, uppgifter: Value) -> Value {
+        let cmd = || -> Command {
+            serde_json::from_value(json!({ "command": kommando, "payload": uppgifter }))
+                .unwrap_or_else(|e| panic!("{kommando}: {e}"))
+        };
+        let fore = self.loggrader().await;
+        if Command::katalog().iter().any(|k| k.command == kommando && k.stoder_dry_run) {
+            execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), true)
+                .await
+                .unwrap_or_else(|e| panic!("provkörning av {kommando}: {e}"));
+            assert_eq!(self.loggrader().await, fore, "provkörning av {kommando} loggade");
+        }
+        let svar = execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{kommando}: {e}"));
+        assert!(self.loggrader().await > fore, "{kommando} gav ingen rad i ändringsloggen");
+        self.provade.insert(kommando);
+        svar.result
+    }
+
+    async fn ladda_upp(&self, ctx: &ForetagCtx, namn: &str) -> i64 {
+        let data = format!("%PDF-1.4 {namn}");
+        underlag::spara(&self.db, &self.store, ctx, namn, "application/pdf", data.as_bytes()).await.unwrap().id
+    }
+
+    async fn bokfor(&mut self, ctx: &ForetagCtx, datum: &str, rader: &[(u16, i64)]) -> Value {
+        let rader: Vec<Value> = rader.iter().map(|(konto, ore)| json!({ "konto": konto, "ore": ore })).collect();
+        let uppgifter = json!({ "datum": datum, "text": "Prov", "motpart": "Prov AB", "rader": rader });
+        self.kor(ctx, "bokfor_verifikation", uppgifter).await
+    }
+
+    async fn ar(&self, ctx: &ForetagCtx, ar: i32) -> i64 {
+        self.tal(&format!("SELECT id FROM rakenskapsar WHERE foretag_id = {} AND start = '{ar}-01-01'", ctx.id())).await
+    }
+
+    async fn fakturor_och_underlag(&mut self) {
+        let c = self.demo.clone();
+        let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
+        let kund = self.kor(&c, "skapa_kund", json!({ "namn": "Ny kund", "adress": "Vägen 1", "ort": "Orten" })).await["id"].clone();
+        self.kor(&c, "uppdatera_kund", json!({ "kund_id": kund, "ort": "Annan ort" })).await;
+        let mut fakturor = Vec::new();
+        for _ in 0..4 {
+            let f = self.kor(&c, "skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rad })).await["id"].clone();
+            fakturor.push(f);
+        }
+        self.kor(&c, "uppdatera_faktura_utkast", json!({ "faktura_id": fakturor[3], "betalningsvillkor": 10 })).await;
+        self.kor(&c, "ta_bort_faktura_utkast", json!({ "faktura_id": fakturor[3] })).await;
+        for f in &fakturor[..3] {
+            self.kor(&c, "utfarda_faktura", json!({ "faktura_id": f, "datum": "2025-06-10" })).await;
+        }
+        self.kor(&c, "betala_kundfaktura", json!({ "faktura_id": fakturor[0], "datum": "2025-06-11", "belopp": 125_000 })).await;
+        self.kor(&c, "kreditera_faktura", json!({ "faktura_id": fakturor[1], "datum": "2025-06-11" })).await;
+        self.kor(&c, "bokfor_kundforlust", json!({ "faktura_id": fakturor[2], "datum": "2025-06-11" })).await;
+        self.kor(&c, "skapa_dokument", json!({ "slag": "offert", "kund_id": kund, "datum": "2025-06-10", "rader": rad })).await;
+
+        let skuld = self.tal("SELECT id FROM underlag WHERE status = 'obetald'").await;
+        self.kor(&c, "betala_leverantorsfaktura", json!({ "underlag_id": skuld, "datum": "2025-06-12", "belopp": 312_500 })).await;
+        let ver = self.bokfor(&c, "2025-06-10", &[(6110, 1_000), (1930, -1_000)]).await["verifikation"]["id"].clone();
+        let u = self.ladda_upp(&c, "a.pdf").await;
+        self.kor(&c, "koppla_underlag", json!({ "verifikation_id": ver, "underlag_id": u })).await;
+        self.kor(&c, "ratta_verifikation", json!({ "verifikation_id": ver, "datum": "2025-06-11" })).await;
+        let u = self.ladda_upp(&c, "b.pdf").await;
+        self.kor(&c, "markera_bilaga", json!({ "underlag_id": u })).await;
+        let u = self.ladda_upp(&c, "c.pdf").await;
+        self.kor(
+            &c,
+            "bokfor_underlag",
+            json!({ "underlag_id": u, "datum": "2025-06-10", "leverantor": "Butiken", "text": "Köp", "kostnadskonto": 6110, "total_ore": 12_500, "moms_ore": 2_500 }),
+        )
+        .await;
+        let ver = self.bokfor(&c, "2025-06-10", &[(6110, 12_500), (1930, -12_500)]).await["verifikation"]["id"].clone();
+        let u = self.ladda_upp(&c, "d.pdf").await;
+        self.kor(&c, "spara_underlag_uppgifter", json!({ "underlag_id": u, "leverantor": "Butiken", "datum": "2025-06-10", "total_ore": 12_500, "moms_ore": 2_500, "konto": 6110 })).await;
+        self.kor(&c, "komplettera_kvitto", json!({ "underlag_id": u, "verifikation_id": ver, "datum": "2025-06-10" })).await;
+    }
+
+    async fn bank_och_inventarier(&mut self) {
+        let c = self.demo.clone();
+        let rad = self.tal("SELECT MIN(id) FROM banktransaktion WHERE status = 'ny'").await;
+        self.kor(&c, "ignorera_bankrad", json!({ "bankrad_id": rad })).await;
+        self.kor(&c, "aterstall_bankrad", json!({ "bankrad_id": rad })).await;
+        self.kor(&c, "bokfor_bankrad", json!({ "bankrad_id": rad, "motkonto": 6110, "motpart": "Butiken" })).await;
+        let fore = self.loggrader().await;
+        let csv = "Datum;Text;Belopp\n2025-06-01;PROV;-5,00\n";
+        let rader = bank::tolka_csv(csv.as_bytes(), b';', 0, 1, 2, None).unwrap();
+        let (import, ..) =
+            bank::spara_bankimport(&self.db, &self.store, &c, "x.csv", 1930, csv.as_bytes(), &rader, false).await.unwrap();
+        assert!(self.loggrader().await > fore, "bankimporten gav ingen rad");
+        self.kor(&c, "angra_bankimport", json!({ "import_id": import })).await;
+
+        let regel = json!({ "innehaller": "GAMMAL TEXT", "riktning": "ut", "konto": 6570 });
+        let regel = self.kor(&c, "skapa_bankregel", regel).await["id"].clone();
+        self.kor(&c, "andra_bankregel", json!({ "regel_id": regel, "innehaller": "NY TEXT", "riktning": "ut", "konto": 6570 })).await;
+        assert!(self.senaste().await.contains("GAMMAL TEXT"), "det gamla värdet ska finnas kvar");
+        self.kor(&c, "ta_bort_bankregel", json!({ "regel_id": regel })).await;
+        assert!(self.senaste().await.contains("NY TEXT"), "den borttagna regeln ska finnas kvar i loggen");
+        let ar = self.ar(&c, 2025).await;
+        self.kor(&c, "skapa_avstamning", json!({ "ar_id": ar, "konto": 1930, "datum": "2025-05-31", "bank_ore": 1, "forklaring": "Prov" })).await;
+
+        let inv = json!({ "namn": "Skärm", "konto": 1250, "anskaffad": "2025-06-01", "anskaffning_ore": 500_000, "anvandningstid": 5 });
+        let inv = self.kor(&c, "skapa_inventarie", inv).await["id"].clone();
+        self.kor(&c, "avyttra_inventarie", json!({ "inventarie_id": inv, "slag": "sald", "datum": "2025-06-12", "ersattning_ore": 100_000 })).await;
+        self.kor(&c, "angra_avyttring", json!({ "inventarie_id": inv })).await;
+        self.kor(&c, "bokfor_momsperiod", json!({ "start": "2025-04-01", "slut": "2025-06-30" })).await;
+        let period = self.tal("SELECT MAX(id) FROM momsperiod").await;
+        self.kor(&c, "aterkalla_momsperiod", json!({ "momsperiod_id": period })).await;
+    }
+
+    async fn forslag_och_installningar(&mut self) {
+        let c = self.demo.clone();
+        for avgor in ["godkann_forslag", "avsla_forslag"] {
+            let f = json!({
+                "motivering": "Prov", "datum": "2025-06-10", "text": "Förslag", "motpart": "Prov AB",
+                "rader": [{ "konto": 6110, "ore": 100 }, { "konto": 1930, "ore": -100 }],
+            });
+            let f = self.kor(&c, "foresla_verifikation", f).await["id"].clone();
+            self.kor(&c, avgor, json!({ "forslag_id": f })).await;
+        }
+        self.kor(&c, "registrera_webhook", json!({ "url": "https://namn:HEMLIG1@prov.example.se/HEMLIG2?nyckel=HEMLIG3", "handelser": ["faktura.utfardad"], "hemlighet": "HEMLIG4" })).await;
+        for version in ["1", "2"] {
+            let modul = json!({ "namn": "prov", "version": version, "bas_url": "https://modul.example.se/HEMLIG5" });
+            self.kor(&c, "registrera_extern_modul", modul).await;
+        }
+        self.kor(&c, "valj_ai_leverantor", json!({ "leverantor": "ollama", "modell": "prov" })).await;
+        self.kor(&c, "uppdatera_foretag", json!({ "telefon": "000" })).await;
+        self.kor(&c, "spara_kontoval", json!({ "konto": 6110, "namn": "Papper" })).await;
+        self.kor(&c, "lagg_till_bankkonto", json!({ "konto": 1940 })).await;
+        self.kor(&c, "ta_bort_bankkonto", json!({ "konto": 1940 })).await;
+        self.kor(&c, "uppdatera_mall", json!({ "meddelande": "Hej" })).await;
+        self.kor(&c, "spara_systemdokumentation", json!({ "text": "Så här bokför vi" })).await;
+    }
+
+    async fn bokslut_enskild(&mut self) {
+        let c = self.foretag(Bolagsform::Enskild, Metod::Kontant, false).await;
+        self.kor(&c, "byt_momsperiod", json!({ "momsperiod": "kvartal" })).await;
+        self.kor(&c, "byt_bokforingsmetod", json!({ "metod": "faktura" })).await;
+        self.kor(&c, "byt_bokforingsmetod", json!({ "metod": "kontant" })).await;
+        self.bokfor(&c, "2024-01-02", &[(1910, 3_000_000), (2018, -3_000_000)]).await;
+        let ar = self.ar(&c, 2024).await;
+        self.kor(&c, "satt_ingaende_balans", json!({ "ar_id": ar, "rader": [{ "konto": 1910, "ore": 100 }, { "konto": 2010, "ore": -100 }] })).await;
+        self.kor(&c, "importera_sie4", json!({ "innehall": SIE })).await;
+        self.bokfor(&c, "2024-01-03", &[(1250, 2_000_000), (1910, -2_000_000)]).await;
+        let inv = json!({ "namn": "Dator", "konto": 1250, "anskaffad": "2024-01-03", "anskaffning_ore": 2_000_000 });
+        self.kor(&c, "skapa_inventarie", inv).await;
+        self.kor(&c, "bokfor_avskrivning_ef", json!({ "ar_id": ar, "metod": "huvud" })).await;
+
+        // En faktura vid kontantmetoden ger ingen verifikation, men ska synas i loggen
+        let kund = self.kor(&c, "skapa_kund", json!({ "namn": "Kund", "adress": "", "ort": "" })).await["id"].clone();
+        let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 0 }]);
+        let mut fakturor = Vec::new();
+        for _ in 0..2 {
+            let f = self.kor(&c, "skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rad })).await["id"].clone();
+            self.kor(&c, "utfarda_faktura", json!({ "faktura_id": f, "datum": "2024-12-01" })).await;
+            fakturor.push(f);
+        }
+        self.kor(&c, "kreditera_faktura", json!({ "faktura_id": fakturor[0], "datum": "2024-12-02" })).await;
+        self.kor(&c, "bokfor_bokslutsfordringar", json!({ "ar_id": ar })).await;
+        self.kor(&c, "arsavslut", json!({ "ar_id": ar })).await;
+        assert!(self.senaste().await.contains("stangt"), "att året stängs ska synas");
+        let bokslut = self.kor(&c, "uppratta_arsbokslut", json!({ "ar_id": ar })).await["id"].clone();
+        let u = self.ladda_upp(&c, "undertecknat.pdf").await;
+        self.kor(&c, "underteckna_arsbokslut", json!({ "arsbokslut_id": bokslut, "underlag_id": u })).await;
+    }
+
+    async fn bolag(&mut self) {
+        let c = self.foretag(Bolagsform::Ab, Metod::Faktura, false).await;
+        self.bokfor(&c, "2024-01-02", &[(1910, 20_000_000), (3004, -20_000_000)]).await;
+        self.bokfor(&c, "2024-01-03", &[(1250, 2_000_000), (1910, -2_000_000)]).await;
+        let ar = self.ar(&c, 2024).await;
+        let inv = json!({ "namn": "Dator", "konto": 1250, "anskaffad": "2024-01-03", "anskaffning_ore": 2_000_000, "anvandningstid": 5 });
+        self.kor(&c, "skapa_inventarie", inv).await;
+        self.kor(&c, "bokfor_avskrivning_planenlig", json!({ "ar_id": ar })).await;
+        self.kor(&c, "ab_bokfor_periodiseringsfond", json!({ "ar_id": ar, "belopp": 1_000_000 })).await;
+        self.kor(&c, "ab_bokfor_bolagsskatt", json!({ "ar_id": ar, "skatt": 1_000_000 })).await;
+        self.kor(&c, "ab_avrakna_fskatt", json!({ "ar_id": ar })).await;
+        self.kor(&c, "ab_bokfor_agarskuld", json!({ "datum": "2024-05-01", "namn": "Ägaren", "slag": "lan", "motkonto": 1910, "belopp": 1_000, "text": "Lån" })).await;
+        self.kor(&c, "arsavslut", json!({ "ar_id": ar })).await;
+        self.kor(&c, "ab_bokfor_vinstdisposition", json!({ "stamma_datum": "2025-05-01", "utdelning": 0 })).await;
+        let nasta = self.ar(&c, 2025).await;
+        self.kor(&c, "ab_aterfor_periodiseringsfond", json!({ "ar_id": nasta, "belopp": 500_000 })).await;
+
+        let hb = self.foretag(Bolagsform::Hb, Metod::Faktura, false).await;
+        self.kor(&hb, "lagg_till_delagare", json!({ "plats": 1, "namn": "Delägaren", "slag": "person", "andel_t": 1, "andel_n": 2 })).await;
+    }
+
+    /// Den senaste loggraden som text.
+    async fn senaste(&self) -> String {
+        let (rad,): (String,) =
+            sqlx::query_as("SELECT slag || ' ' || namn || ' ' || falt FROM andring ORDER BY id DESC LIMIT 1")
+                .fetch_one(self.db.pool())
+                .await
+                .unwrap();
+        rad
+    }
+}
+
+const SIE: &str = "#FLAGGA 0\n#SIETYP 4\n#FNAMN \"Prov\"\n#RAR 0 20240101 20241231\n#KONTO 1910 \"Kassa\"\n\
+#KONTO 6110 \"Kontorsmateriel\"\n#VER A 1 20240201 \"Papper\"\n{\n#TRANS 6110 {} 10.00\n#TRANS 1910 {} -10.00\n}\n";
+
+#[tokio::test]
+async fn alla_kommandon_loggas() {
+    let mut m = Miljo::ny().await;
+    m.fakturor_och_underlag().await;
+    m.bank_och_inventarier().await;
+    m.forslag_och_installningar().await;
+    m.bokslut_enskild().await;
+    m.bolag().await;
+
+    let katalog: BTreeSet<&str> = Command::katalog().iter().map(|k| k.command).collect();
+    let undantag: BTreeSet<&str> = UNDANTAG.iter().map(|(kommando, _)| *kommando).collect();
+    let saknas: Vec<_> = katalog.iter().filter(|k| !m.provade.contains(*k) && !undantag.contains(*k)).collect();
+    assert!(saknas.is_empty(), "Lägg till ett prov för nya kommandon, eller ett undantag med orsak: {saknas:?}");
+    assert!(undantag.iter().all(|k| katalog.contains(k) && !m.provade.contains(k)), "onödigt undantag");
+
+    let (logg,): (String,) = sqlx::query_as("SELECT GROUP_CONCAT(namn || falt) FROM andring").fetch_one(m.db.pool()).await.unwrap();
+    assert!(logg.contains("https://prov.example.se") && logg.contains("https://modul.example.se"));
+    assert!(!logg.contains("HEMLIG"), "en hemlighet hamnade i loggen");
+}
+
+#[tokio::test]
+async fn api_nyckel_loggas_utan_nyckeln() {
+    let m = Miljo::ny().await;
+    let (id, nyckel) = foretag::skapa_api_nyckel(&m.db, &m.demo, "Kassan", &["las".into()]).await.unwrap();
+    let rad = m.senaste().await;
+    assert!(rad.starts_with("ApiNyckel Kassan") && rad.contains("las"), "{rad}");
+    let (hash, prefix): (String, String) = sqlx::query_as("SELECT nyckel_hash, prefix FROM api_nyckel WHERE id = ?")
+        .bind(id)
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    assert!(rad.contains(&prefix) && !rad.contains(&nyckel) && !rad.contains(&hash), "{rad}");
+    assert!(prefix.len() < nyckel.len() / 2, "prefixet får inte avslöja nyckeln");
+}
+
+#[tokio::test]
+async fn offert_till_faktura_loggas_pa_bada() {
+    let mut m = Miljo::ny().await;
+    let c = m.demo.clone();
+    let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
+    let offert = m.kor(&c, "skapa_dokument", json!({ "slag": "offert", "kund_id": 1, "datum": "2025-06-10", "rader": rad })).await;
+    let fore = m.loggrader().await;
+    let f = dokument::till_faktura(&m.db, &c, offert["id"].as_i64().unwrap(), 30).await.unwrap();
+    assert_eq!(m.loggrader().await, fore + 2);
+    assert!(m.senaste().await.contains(&format!("[null,{}]", f.id)), "{}", m.senaste().await);
+}

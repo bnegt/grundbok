@@ -134,6 +134,7 @@ pub async fn skapa_artikel(
     if artikelnr.trim().is_empty() || namn.trim().is_empty() {
         return Err(Fel::regel("Ange artikelnummer och namn"));
     }
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO mod_lager_artikel (foretag_id, artikelnr, namn, enhet, saldo, inkopspris_ore) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -144,12 +145,15 @@ pub async fn skapa_artikel(
     .bind(enhet.trim())
     .bind(start_saldo)
     .bind(inkopspris_ore)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let a: Artikel = sqlx::query_as("SELECT * FROM mod_lager_artikel WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "artikelnr": a.artikelnr, "saldo": a.saldo, "inkopspris_ore": a.inkopspris_ore });
+    Db::logga_andring(&mut tx, ctx, "LagerArtikel", a.id, "ny", &a.namn, &falt).await?;
+    tx.commit().await?;
     Ok(a)
 }
 
@@ -195,6 +199,8 @@ pub async fn andra_saldo(
         .bind(a.id)
         .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "saldo": [a.saldo, nytt], "orsak": orsak, "referens": referens });
+    Db::logga_andring(&mut tx, ctx, "LagerArtikel", a.id, "andrad", &a.namn, &falt).await?;
     tx.commit().await?;
     Ok(uppd)
 }

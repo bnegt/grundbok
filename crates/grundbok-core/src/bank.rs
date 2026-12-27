@@ -232,6 +232,8 @@ pub async fn spara_bankimport(
         .bind(imp_id)
         .execute(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "konto": konto, "sha256": sha, "nya": nya, "dubbletter": dubb });
+    Db::logga_andring(&mut tx, ctx, "Bankimport", imp_id, "ny", filnamn, &falt).await?;
     tx.commit().await?;
     Ok((imp_id, nya, dubb))
 }
@@ -556,6 +558,7 @@ pub async fn skapa_regel(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
+    Db::logga_andring(&mut tx, ctx, "Bankregel", r.id, "ny", &r.innehaller, &serde_json::to_value(&r)?).await?;
     tx.commit().await?;
     Ok(r)
 }
@@ -575,7 +578,13 @@ pub async fn andra_regel(
 ) -> Result<Regel> {
     validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
     let mut tx = db.begin_write().await?;
-    let res = sqlx::query(
+    let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
+        .bind(regel_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Regeln finns inte"))?;
+    sqlx::query(
         "UPDATE regel SET innehaller = ?, riktning = ?, konto_id = ?, namn = ?, motpart = ?, ore = ? \
          WHERE id = ? AND foretag_id = ?",
     )
@@ -590,27 +599,28 @@ pub async fn andra_regel(
     .execute(&mut *tx)
     .await
     .map_err(regel_finns_redan)?;
-    if res.rows_affected() == 0 {
-        return Err(Fel::saknas("Regeln finns inte"));
-    }
     let r: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ?")
         .bind(regel_id)
         .fetch_one(&mut *tx)
         .await?;
+    let falt = crate::foretag::andrade_falt(&fore, &r)?;
+    Db::logga_andring(&mut tx, ctx, "Bankregel", r.id, "andrad", &r.innehaller, &falt).await?;
     tx.commit().await?;
     Ok(r)
 }
 
 /// Tar bort en standardregel.
 pub async fn ta_bort_regel(db: &Db, ctx: &ForetagCtx, regel_id: i64) -> Result<()> {
-    let res = sqlx::query("DELETE FROM regel WHERE id = ? AND foretag_id = ?")
+    let mut tx = db.begin_write().await?;
+    let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
         .bind(regel_id)
         .bind(ctx.id())
-        .execute(db.pool())
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(Fel::saknas("Regeln finns inte"));
-    }
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Regeln finns inte"))?;
+    sqlx::query("DELETE FROM regel WHERE id = ?").bind(fore.id).execute(&mut *tx).await?;
+    Db::logga_andring(&mut tx, ctx, "Bankregel", fore.id, "bort", &fore.innehaller, &serde_json::to_value(&fore)?).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -724,6 +734,9 @@ pub async fn skapa_avstamning(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
+    let namn = format!("Avstämning {konto} per {datum}");
+    let falt = serde_json::json!({ "bank_ore": bank_ore, "bokfort_ore": bokfort, "forklaring": forklaring });
+    Db::logga_andring(&mut tx, ctx, "Avstamning", avst.id, "ny", &namn, &falt).await?;
     tx.commit().await?;
     Ok(avst)
 }

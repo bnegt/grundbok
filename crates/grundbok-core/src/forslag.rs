@@ -62,6 +62,8 @@ pub async fn foresla_ny_verifikation(
         .bind(r.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "motivering": f.motivering, "datum": indata.datum, "rader": indata.rader });
+    Db::logga_andring(&mut tx, ctx, "Forslag", f.id, "ny", &indata.text, &falt).await?;
     tx.commit().await?;
     Ok(f)
 }
@@ -103,12 +105,15 @@ pub async fn godkann(
     .execute(&mut *tx)
     .await?;
 
+    let falt = serde_json::json!({ "status": ["vantar", "godkant"], "svar": svar.trim(), "verifikation": ver.nr });
+    Db::logga_andring(&mut tx, ctx, "Forslag", f.id, "andrad", &indata.text, &falt).await?;
     tx.commit().await?;
     Ok(ver)
 }
 
 /// Avslår ett väntande förslag.
 pub async fn avsla(db: &Db, ctx: &ForetagCtx, forslag_id: i64, svar: &str) -> Result<()> {
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "UPDATE forslag SET status = 'avslaget', avgjord = ?, avgjord_av_id = ?, svar = ? \
          WHERE id = ? AND foretag_id = ? AND status = 'vantar'",
@@ -118,10 +123,13 @@ pub async fn avsla(db: &Db, ctx: &ForetagCtx, forslag_id: i64, svar: &str) -> Re
     .bind(svar.trim())
     .bind(forslag_id)
     .bind(ctx.id())
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(Fel::saknas("Väntande förslag hittades inte"));
     }
+    let falt = serde_json::json!({ "status": ["vantar", "avslaget"], "svar": svar.trim() });
+    Db::logga_andring(&mut tx, ctx, "Forslag", forslag_id, "andrad", "Förslag avslaget", &falt).await?;
+    tx.commit().await?;
     Ok(())
 }

@@ -33,10 +33,10 @@ use grundbok_core::oversikt;
 use grundbok_core::paket;
 use grundbok_core::pdf;
 use grundbok_core::planenlig;
-use grundbok_core::rapporter::{self, BalansRapport, ResultatRapport};
+use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
-use grundbok_core::tjanst::{NyRad, Verifikation};
+use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
 use grundbok_core::underlag;
 use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
@@ -213,10 +213,12 @@ fn default_version() -> String {
         lista_konton_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
+        hamta_verifikation_ep,
         bokfor_ep,
         ratta_ep,
         resultat_ep,
         balans_ep,
+        huvudbok_ep,
         moms_ep,
         sie4_ep,
         skapa_forslag_ep,
@@ -448,23 +450,67 @@ async fn lista_ar_ep(
     Ok(Json(rows))
 }
 
+#[derive(Deserialize)]
+struct VerifikationQuery {
+    ar_id: Option<i64>,
+    #[serde(alias = "sok")]
+    q: Option<String>,
+    fran: Option<String>,
+    tom: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct HuvudbokQuery {
+    ar_id: Option<i64>,
+    #[serde(alias = "account")]
+    konto: Option<u16>,
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/vouchers", responses((status = 200)))]
 async fn lista_verifikationer_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<VerifikationQuery>,
 ) -> ApiResult<Json<Vec<Verifikation>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let vers: Vec<Verifikation> = sqlx::query_as(
-        "SELECT * FROM verifikation WHERE ar_id = ? ORDER BY serie, nummer DESC",
-    )
-    .bind(ar.id)
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(Fel::Databas)?;
+    let fran = match q.fran.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt från-datum (YYYY-MM-DD)"))?,
+        ),
+        _ => None,
+    };
+    let tom = match q.tom.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt till-datum (YYYY-MM-DD)"))?,
+        ),
+        _ => None,
+    };
+    let filter = VerifikationFilter {
+        sok: q.q,
+        fran,
+        tom,
+        limit: q.limit,
+        offset: q.offset,
+    };
+    let vers = tjanst::lista_verifikationer(&state.db, ar.id, &filter).await?;
     Ok(Json(vers))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/vouchers/{voucher_id}", responses((status = 200), (status = 404)))]
+async fn hamta_verifikation_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, voucher_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<VerifikationDetalj>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let detalj = tjanst::hamta_verifikation(&state.db, ctx.id(), voucher_id).await?;
+    Ok(Json(detalj))
 }
 
 enum IdemReservation {
@@ -781,6 +827,18 @@ async fn balans_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     Ok(Json(rapporter::balansrapport(&state.db, &ar).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/general-ledger", responses((status = 200)))]
+async fn huvudbok_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<HuvudbokQuery>,
+) -> ApiResult<Json<Vec<HuvudbokKonto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/vat", responses((status = 200)))]
@@ -1297,6 +1355,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(lista_verifikationer_ep).post(bokfor_ep),
         )
         .route(
+            "/api/v1/companies/{company_id}/vouchers/{voucher_id}",
+            get(hamta_verifikation_ep),
+        )
+        .route(
             "/api/v1/companies/{company_id}/vouchers/{voucher_id}/correct",
             post(ratta_ep),
         )
@@ -1314,6 +1376,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
+        .route("/api/v1/companies/{company_id}/reports/general-ledger", get(huvudbok_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))

@@ -190,7 +190,10 @@ pub enum Command {
     },
     BokforAvskrivningEf {
         ar_id: i64,
-        belopp: Ore,
+        #[serde(default = "default_huvud")]
+        metod: String,
+        #[serde(default = "default_tolv")]
+        manader: i32,
     },
     BokforAvskrivningPlanenlig {
         ar_id: i64,
@@ -314,6 +317,12 @@ fn default_true() -> bool {
 }
 fn default_version() -> String {
     "0.1.0".to_string()
+}
+fn default_huvud() -> String {
+    "huvud".to_string()
+}
+fn default_tolv() -> i32 {
+    12
 }
 
 /// Metadata om ett kommando (för UI-upptäckt och OpenAPI-dokumentation).
@@ -725,9 +734,9 @@ pub async fn execute(
                 inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
             )?
         }
-        Command::BokforAvskrivningEf { ar_id, belopp } => {
+        Command::BokforAvskrivningEf { ar_id, metod, manader } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, belopp).await?)?
+            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader).await?)?
         }
         Command::BokforAvskrivningPlanenlig { ar_id, med_overavskrivning } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;

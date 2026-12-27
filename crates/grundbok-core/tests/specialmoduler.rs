@@ -116,13 +116,59 @@ async fn inventarier_ef_och_forenklat_arsbokslut_k1() {
         .await
         .unwrap();
 
-    // EF-avskrivning: 30 % av 100 000 = 30 000 kr
+    // EF-avskrivning: 30 % av 100 000 = 30 000 kr (beräknas av motorn)
     let avskr = inventarier::berakna(&db, &ar, 12).await.unwrap();
     let huvud = avskr.metoder.iter().find(|m| m.kod == "huvud").unwrap();
     assert_eq!(huvud.belopp, Ore(3_000_000));
-    inventarier::bokfor_avskrivning(&db, &ctx, &ar, huvud.belopp)
+    inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12)
         .await
         .unwrap();
+    // Andra anropet samma år måste nekas med Konflikt
+    let dubb = inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await;
+    assert!(matches!(dubb, Err(grundbok_core::Fel::Konflikt(_))));
+
+    // Företag utan inventarier nekas avskrivning
+    let (db_tom, _s2, _d2, ctx_tom) = setup(Bolagsform::Enskild, Metod::Kontant).await;
+    let v_tom = tjanst::bokfor(
+        &db_tom,
+        &ctx_tom,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 2, 1).unwrap(),
+            text: "Start".into(),
+            motpart: "Kund".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(100_000) },
+                NyRad { konto: 3001, ore: Ore(-100_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ar_tom: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v_tom.verifikation.ar_id)
+        .fetch_one(db_tom.pool())
+        .await
+        .unwrap();
+    assert!(inventarier::bokfor_avskrivning(&db_tom, &ctx_tom, &ar_tom, "huvud", 12).await.is_err());
+
+    // Inventarie i förteckningen som inte stämmer med 12xx nekas
+    inventarier::skapa_inventarie(
+        &db_tom,
+        &ctx_tom,
+        "Omatchad maskin",
+        1220,
+        NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+        Ore(10_000_000),
+        Some(5),
+        "",
+    )
+    .await
+    .unwrap();
+    assert!(inventarier::bokfor_avskrivning(&db_tom, &ctx_tom, &ar_tom, "huvud", 12).await.is_err());
 
     // Förenklat årsbokslut (K1/NE)
     let k1 = arsbokslut::berakna(&db, &ar).await.unwrap();

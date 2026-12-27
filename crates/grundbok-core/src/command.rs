@@ -538,7 +538,7 @@ impl Command {
             CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
             CommandSpec { command: "komplettera_kvitto", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Koppla ett kvitto till ett köp som bokförts från banken och bokför momsen" },
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
-            CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
+            CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra uppgifter på en befintlig kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
@@ -767,10 +767,12 @@ pub async fn execute_med_filer(
         }
         Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
             if dry_run {
-                return Err(Fel::regel("Provkörning stöds inte för ratta_verifikation ännu"));
+                let (vandning, ny) = tjanst::provkor_ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
+                json!({ "vandning": vandning, "ny": ny })
+            } else {
+                let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
+                json!({ "vandning": vandning, "ny": ny })
             }
-            let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
-            json!({ "vandning": vandning, "ny": ny })
         }
         Command::SkapaKund {
             namn,

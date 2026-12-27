@@ -7,12 +7,12 @@ export class ApiFel extends Error {
   }
 }
 
-async function anropa(metod, adress, innehall) {
+async function anropa(metod, adress, innehall, huvuden = {}) {
   let svar;
   try {
     svar = await fetch(`/api/v1${adress}`, {
       method: metod,
-      headers: innehall === undefined ? {} : { "Content-Type": "application/json" },
+      headers: innehall === undefined ? huvuden : { "Content-Type": "application/json", ...huvuden },
       body: innehall === undefined ? undefined : JSON.stringify(innehall),
     });
   } catch {
@@ -27,3 +27,15 @@ async function anropa(metod, adress, innehall) {
 export const hamta = (adress) => anropa("GET", adress);
 export const skicka = (adress, innehall) => anropa("POST", adress, innehall);
 export const taBort = (adress) => anropa("DELETE", adress);
+
+/** Visar vad ett kommando skulle göra, utan att spara något. */
+export async function provkor(foretagId, command, payload) {
+  const svar = await anropa("POST", `/companies/${foretagId}/commands?dry_run=true`, { command, payload });
+  return svar.result;
+}
+
+/** Utför ett kommando. Samma nyckel vid ett nytt försök gör att inget bokförs två gånger. */
+export async function utfor(foretagId, command, payload, nyckel = crypto.randomUUID()) {
+  const svar = await anropa("POST", `/companies/${foretagId}/commands`, { command, payload }, { "Idempotency-Key": nyckel });
+  return svar.result;
+}

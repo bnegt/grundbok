@@ -1,0 +1,238 @@
+import { hamta, provkor, utfor } from "./api.js";
+import { el, falt, formular, idag, kr, tillOre } from "./dom.js";
+import { arsval, hamtaAr } from "./oversikt.js";
+
+const PER_SIDA = 100;
+
+export function verifikationer(sida) {
+  if (sida.del === "ny") return nyVerifikation(sida);
+  if (sida.del) return visaVerifikation(sida);
+  return listan(sida);
+}
+
+async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
+  const { ar, valt } = await hamtaAr(foretag, fraga);
+  const ny = farSkriva && el("a", { class: "knapp", href: `${adress}/ny` }, "Ny verifikation");
+  if (!valt) return [el("h1", {}, "Verifikationer"), el("p", {}, "Inget är bokfört än."), ny];
+
+  const sok = fraga.get("q") ?? "";
+  const hamtaFler = (offset) => hamta(`/companies/${foretag.id}/vouchers?${new URLSearchParams({
+    ar_id: valt.id, q: sok, limit: PER_SIDA, offset,
+  })}`);
+  const rad = (v) => el("tr", {},
+    el("td", {}, el("a", { href: `${adress}/${v.id}` }, `${v.serie}${v.nummer}`)),
+    el("td", { class: "datum" }, v.datum), el("td", {}, v.text), el("td", {}, v.motpart));
+
+  const forsta = await hamtaFler(0);
+  const kropp = el("tbody", {}, forsta.map(rad));
+  const fel = el("p", { class: "fel", role: "alert" });
+  const fler = el("button", {
+    type: "button", hidden: forsta.length < PER_SIDA, onclick: async () => {
+      fler.disabled = true;
+      fel.textContent = "";
+      try {
+        const nasta = await hamtaFler(kropp.rows.length);
+        kropp.append(...nasta.map(rad));
+        fler.hidden = nasta.length < PER_SIDA;
+      } catch (e) {
+        fel.textContent = e.message;
+      } finally {
+        fler.disabled = false;
+      }
+    },
+  }, "Visa fler");
+  const till = (id, q) => gaTill(`${adress}?${new URLSearchParams({ ar: id, ...(q && { q }) })}`);
+  const sokfalt = el("input", { type: "search", name: "q", value: sok, "aria-label": "Sök",
+    placeholder: "Text, motpart eller nummer" });
+
+  return [
+    el("div", { class: "rubrikrad" }, el("h1", {}, "Verifikationer"), ny),
+    el("form", { class: "filter", role: "search", onsubmit: (e) => {
+      e.preventDefault();
+      till(valt.id, sokfalt.value.trim());
+    } }, arsval(ar, valt, (id) => till(id, sok)), sokfalt, el("button", { type: "submit" }, "Sök")),
+    forsta.length === 0
+      ? el("p", {}, sok ? "Ingen verifikation passar sökningen." : "Inget är bokfört det här året.")
+      : el("div", { class: "rulla" }, el("table", {},
+        el("thead", {}, el("tr", {}, ["Nr", "Datum", "Text", "Motpart"].map((t) => el("th", { scope: "col" }, t)))),
+        kropp)),
+    fel, fler,
+  ];
+}
+
+/** Kontorader med debet och kredit. Raderna är { konto, kontonamn, ore }. */
+function kontotabell(rubrik, rader) {
+  const summa = (tecken) => rader.reduce((s, r) => s + Math.max(0, tecken * r.ore), 0);
+  const tal = (ore) => el("td", { class: "tal" }, ore > 0 ? kr(ore) : "");
+  return el("div", { class: "rulla" }, el("table", {},
+    rubrik && el("caption", {}, rubrik),
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Konto"), el("th", { scope: "col", class: "tal" }, "Debet"),
+      el("th", { scope: "col", class: "tal" }, "Kredit"))),
+    el("tbody", {}, rader.map((r) => el("tr", {}, el("th", { scope: "row" }, `${r.konto} ${r.kontonamn}`),
+      tal(r.ore), tal(-r.ore)))),
+    el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, "Summa"), tal(summa(1)), tal(summa(-1))))));
+}
+
+const medKonto = (rader) => rader.map((r) => ({ konto: r.konto_id, kontonamn: r.kontonamn, ore: r.ore }));
+
+async function visaVerifikation(sida) {
+  const { foretag, del, fraga, adress, farSkriva } = sida;
+  const v = await hamta(`/companies/${foretag.id}/vouchers/${encodeURIComponent(del)}`);
+  if (fraga.has("ratta")) return rattaVerifikation(sida, v);
+  const { verifikation: ver } = v;
+  const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
+  const lank = (r) => el("a", { href: `${adress}/${r.id}` }, r.nr);
+  const farRattas = farSkriva && v.rattas_av.length === 0 && !v.rattar;
+  return [
+    el("p", {}, el("a", { href: `${adress}?ar=${ver.ar_id}` }, "Alla verifikationer")),
+    el("div", { class: "rubrikrad" }, el("h1", {}, `${v.nr} ${ver.text}`),
+      farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta")),
+    el("dl", {},
+      uppgift("Datum", ver.datum), uppgift("Motpart", ver.motpart), uppgift("Hänvisning", ver.hanvisning),
+      uppgift("Bokförd", new Date(ver.skapad).toLocaleString("sv-SE")),
+      uppgift("Rättar", v.rattar && lank(v.rattar)),
+      uppgift("Rättad av", v.rattas_av.length > 0 && el("span", {}, v.rattas_av.flatMap((r, i) => i ? [", ", lank(r)] : [lank(r)]))),
+      uppgift("Underlag", v.underlag.length > 0 && el("ul", {}, v.underlag.map((u) => el("li", {},
+        el("a", { href: `/api/v1/companies/${foretag.id}/receipts/${u.id}/download`, target: "_blank", rel: "noopener" }, u.filnamn)))))),
+    kontotabell(null, medKonto(v.rader)),
+  ];
+}
+
+/** Inmatning av kontorader. `rader` är { konto, ore }. Ger tillbaka rutan och en funktion som läser raderna. */
+function radredigerare(konton, rader) {
+  const listId = "kontolista";
+  const kropp = el("tbody");
+  const status = el("p", { "aria-live": "polite" });
+
+  const las = () => [...kropp.rows].map((tr) => {
+    const [konto, debet, kredit] = [...tr.querySelectorAll("input")].map((i) => i.value.trim());
+    if (!konto && !debet && !kredit) return null;
+    const nummer = /^\d{4}/.exec(konto)?.[0];
+    if (!nummer) throw new Error(konto ? `”${konto}” är inget kontonummer` : "Välj konto på raden med belopp");
+    const [d, k] = [tillOre(debet), tillOre(kredit)];
+    if (d && k) throw new Error(`Konto ${nummer} har både debet och kredit. Använd två rader.`);
+    if (!d && !k) throw new Error(`Ange ett belopp för konto ${nummer}`);
+    return { konto: Number(nummer), ore: d - k };
+  }).filter(Boolean);
+
+  const rakna = () => {
+    try {
+      const skillnad = las().reduce((s, r) => s + r.ore, 0);
+      status.textContent = skillnad === 0 ? "Debet och kredit är lika."
+        : `Det skiljer ${kr(Math.abs(skillnad))} kr. ${skillnad > 0 ? "Kredit" : "Debet"} är för lågt.`;
+    } catch {
+      status.textContent = "";
+    }
+  };
+
+  const lagg = (rad) => {
+    const inmatning = (etikett, varde, egenskaper) =>
+      el("td", {}, el("input", { "aria-label": etikett, value: varde, oninput: rakna, autocomplete: "off", ...egenskaper }));
+    const tr = el("tr", {},
+      inmatning("Konto", rad?.konto ?? "", { list: listId, class: "konto" }),
+      inmatning("Debet", rad?.ore > 0 ? kr(rad.ore) : "", { inputmode: "decimal", class: "tal" }),
+      inmatning("Kredit", rad?.ore < 0 ? kr(-rad.ore) : "", { inputmode: "decimal", class: "tal" }),
+      el("td", {}, el("button", { type: "button", class: "lank", onclick: () => {
+        tr.remove();
+        rakna();
+      } }, "Ta bort")));
+    kropp.append(tr);
+  };
+  (rader ?? [null, null, null]).forEach(lagg);
+  rakna();
+
+  const ruta = el("fieldset", {}, el("legend", {}, "Kontorader"),
+    el("datalist", { id: listId }, konton.filter((k) => k.aktiv).map((k) => el("option", { value: k.nummer }, `${k.nummer} ${k.namn}`))),
+    el("div", { class: "rulla" }, el("table", {}, el("thead", {}, el("tr", {},
+      ["Konto", "Debet", "Kredit"].map((t) => el("th", { scope: "col", class: t !== "Konto" && "tal" }, t)), el("td"))), kropp)),
+    el("button", { type: "button", class: "lank", onclick: () => {
+      lagg(null);
+      kropp.lastElementChild.querySelector("input").focus();
+    } }, "Lägg till rad"),
+    status);
+  return { ruta, las };
+}
+
+/** Formulär i två steg: servern provkör, användaren ser resultatet och bokför sedan exakt samma uppgifter. */
+function medGranskning({ foretag, kommando, faltlista, uppgifter, visa, klar }) {
+  const granskning = el("section", { hidden: true, "aria-label": "Granska" });
+  const form = formular("Granska", faltlista, async (data) => {
+    const payload = uppgifter(data);
+    const resultat = await provkor(foretag.id, kommando, payload);
+    const nyckel = crypto.randomUUID();
+    const bokfor = formular("Bokför", [], async () => klar(await utfor(foretag.id, kommando, payload, nyckel)));
+    granskning.replaceChildren(el("h2", {}, "Så här bokförs det"), ...visa(resultat), bokfor,
+      el("button", { type: "button", class: "lank", onclick: () => {
+        granskning.hidden = true;
+        form.hidden = false;
+      } }, "Ändra"));
+    form.hidden = true;
+    granskning.hidden = false;
+    bokfor.querySelector("button").focus();
+  });
+  return [form, granskning];
+}
+
+const forhandsvisning = (rubrik, p) => [
+  el("p", {}, [rubrik, p.datum, p.text, p.motpart].filter(Boolean).join(" · ")),
+  kontotabell(null, p.rader),
+];
+
+async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
+  if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
+  const { ruta, las } = radredigerare(await hamta(`/companies/${foretag.id}/accounts`));
+  return [
+    el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
+    el("h1", {}, "Ny verifikation"),
+    ...medGranskning({
+      foretag,
+      kommando: "bokfor_verifikation",
+      faltlista: [el("div", { class: "faltrad" },
+        falt("Datum", "datum", { type: "date", required: true, value: idag() }),
+        falt("Text", "text", { required: true, autofocus: true }, "Vad det gäller"),
+        falt("Motpart", "motpart", { required: true }, "Den du köpt av eller sålt till"),
+        falt("Hänvisning", "hanvisning", {}, "Till exempel ett fakturanummer")), ruta],
+      uppgifter: (data) => ({ ...Object.fromEntries(data), rader: las() }),
+      visa: (p) => forhandsvisning(null, p),
+      klar: (v) => gaTill(`${adress}/${v.verifikation.id}`),
+    }),
+  ];
+}
+
+async function rattaVerifikation({ foretag, adress, farSkriva, gaTill }, v) {
+  if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
+  const konton = await hamta(`/companies/${foretag.id}/accounts`);
+  const { ruta, las } = radredigerare(konton, medKonto(v.rader));
+  const text = falt("Text", "text", { value: v.verifikation.text, required: true });
+  const nytt = el("div", {}, text, ruta);
+  const val = (varde, etikett, vald) => el("label", {}, el("input", {
+    type: "radio", name: "slag", value: varde, checked: vald, onchange: () => {
+      nytt.hidden = varde === "vand";
+      text.querySelector("input").required = varde !== "vand";
+    },
+  }), etikett);
+  return [
+    el("p", {}, el("a", { href: `${adress}/${v.verifikation.id}` }, "Tillbaka")),
+    el("h1", {}, `Rätta ${v.nr}`),
+    el("p", {}, "En bokförd verifikation ändras aldrig. Den tas ut av en ny verifikation med omvända belopp."),
+    ...medGranskning({
+      foretag,
+      kommando: "ratta_verifikation",
+      faltlista: [
+        falt("Datum för rättelsen", "datum", { type: "date", required: true, value: idag() }),
+        el("fieldset", { class: "val" }, el("legend", {}, "Vad ska göras?"),
+          val("ny", "Ta ut den och bokför rätt uppgifter", true), val("vand", "Bara ta ut den", false)),
+        nytt,
+      ],
+      uppgifter: (data) => ({
+        verifikation_id: v.verifikation.id,
+        datum: data.get("datum"),
+        ...(data.get("slag") === "ny" && { nya_rader: las(), text: data.get("text") }),
+      }),
+      visa: ({ vandning, ny }) => [
+        ...forhandsvisning("Tar ut den gamla", vandning), ...(ny ? forhandsvisning("Ny verifikation", ny) : []),
+      ],
+      klar: ({ vandning, ny }) => gaTill(`${adress}/${(ny ?? vandning).verifikation.id}`),
+    }),
+  ];
+}

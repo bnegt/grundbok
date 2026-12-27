@@ -49,3 +49,27 @@ caption { text-align: left; color: var(--dampad); padding-bottom: .5rem; }
 th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--kant); font-weight: 400; }
 thead th, tfoot th, tfoot td { font-weight: 600; }
 .tal { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+nav a { color: var(--text); text-decoration: none; padding: .4rem 0; border-bottom: 2px solid transparent; }
+nav a[aria-current] { border-color: var(--accent); font-weight: 600; }
+
+h2 { font-size: 1.2rem; }
+[hidden] { display: none !important; }
+.knapp { display: inline-flex; align-items: center; min-height: 2.5rem; padding: .35rem 1rem; border-radius: 6px;
+  background: var(--accent); color: var(--pa-accent); text-decoration: none; }
+.filter { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+.filter input { flex: 1 1 12rem; min-width: 0; }
+.faltrad { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0 1rem; }
+.rulla { overflow-x: auto; margin-bottom: 1rem; }
+.datum { white-space: nowrap; }
+.rulla input { width: 100%; min-width: 6.5rem; }
+
+fieldset { border: 0; padding: 0; margin: 0 0 1rem; min-width: 0; }
+legend { padding: 0; font-weight: 600; }
+.val label { display: flex; align-items: center; gap: .5rem; min-height: 2.25rem; }
+.val input { min-height: 0; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1.5rem; margin: 0 0 1.5rem; }
+dt { color: var(--dampad); }
+dd { margin: 0; overflow-wrap: anywhere; }
+dd ul { margin: 0; padding: 0; list-style: none; }

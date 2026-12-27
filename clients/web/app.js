@@ -1,12 +1,16 @@
 import { hamta, skicka, taBort } from "./api.js";
-import { el, falt, formular, kr, lista } from "./dom.js";
+import { el, falt, formular, lista } from "./dom.js";
+import { oversikt } from "./oversikt.js";
+import { verifikationer } from "./verifikationer.js";
 
 const app = document.getElementById("app");
 let session;
 let visning = 0;
 
-const MANADER = ["Januari", "Februari", "Mars", "April", "Maj", "Juni", "Juli", "Augusti", "September", "Oktober",
-  "November", "December"];
+const SIDOR = {
+  oversikt: ["Översikt", oversikt],
+  verifikationer: ["Verifikationer", verifikationer],
+};
 
 function visa(...innehall) {
   app.replaceChildren(...innehall);
@@ -84,51 +88,16 @@ function loggaUtKnapp() {
   }, "Logga ut");
 }
 
-function sidhuvud(foretag) {
+function sidhuvud(foretag, vald) {
   const val = session.foretag.map((f) => el("option", { value: f.id, selected: f.id === foretag.id }, f.namn));
   if (session.far_skapa_foretag) val.push(el("option", { value: "nytt" }, "Nytt företag …"));
   return el("header", {},
     el("a", { class: "marke", href: `#/${foretag.id}` }, "Grundbok"),
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
+    el("nav", { "aria-label": "Sidor" }, Object.entries(SIDOR).map(([sida, [namn]]) =>
+      el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": sida === vald && "page" }, namn))),
     el("span", { class: "vem" }, session.anvandare.namn || session.anvandare.anvandarnamn),
     loggaUtKnapp());
-}
-
-function kort(etikett, varde) {
-  return el("div", { class: "kort" }, el("span", {}, etikett), el("strong", {}, varde));
-}
-
-async function oversikt(foretag, arId) {
-  const ar = await hamta(`/companies/${foretag.id}/fiscal-years`);
-  if (ar.length === 0) {
-    return [el("h1", {}, "Översikt"), el("p", {}, "Inget är bokfört än. Räkenskapsåret skapas med den första verifikationen.")];
-  }
-  const valt = ar.find((a) => a.id === arId) ?? ar[0];
-  const { kort: k, manader: { manader } } = await hamta(`/companies/${foretag.id}/overview?ar_id=${valt.id}`);
-  const summa = (falt) => manader.reduce((s, m) => s + m[falt], 0);
-  return [
-    el("div", { class: "rubrikrad" },
-      el("h1", {}, "Översikt"),
-      el("select", { "aria-label": "Räkenskapsår", onchange: (e) => gaTill(`#/${foretag.id}/${e.target.value}`) },
-        ar.map((a) => el("option", { value: a.id, selected: a.id === valt.id },
-          `${a.start} – ${a.slut}${a.stangt ? " (avslutat)" : ""}`)))),
-    el("div", { class: "korten" },
-      kort("Resultat", `${kr(k.resultat)} kr`),
-      k.moms_att_betala_ore !== null && (k.moms_att_betala_ore < 0
-        ? kort("Årets moms att få tillbaka", `${kr(-k.moms_att_betala_ore)} kr`)
-        : kort("Årets moms att betala", `${kr(k.moms_att_betala_ore)} kr`)),
-      kort("Bankrader att bokföra", k.obokforda_bankrader),
-      kort("Kvitton att godkänna", k.kvitton_att_godkanna),
-      kort("Förslag att ta ställning till", k.vantande_forslag)),
-    el("table", {},
-      el("caption", {}, "Bokförda inkomster och utgifter, inklusive moms (kr)"),
-      el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Månad"), el("th", { scope: "col", class: "tal" }, "In"),
-        el("th", { scope: "col", class: "tal" }, "Ut"))),
-      el("tbody", {}, manader.map((m) => el("tr", {}, el("th", { scope: "row" }, MANADER[m.manad - 1]),
-        el("td", { class: "tal" }, kr(m.in_ore)), el("td", { class: "tal" }, kr(m.ut_ore))))),
-      el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, "Summa"), el("td", { class: "tal" }, kr(summa("in_ore"))),
-        el("td", { class: "tal" }, kr(summa("ut_ore")))))),
-  ];
 }
 
 function gaTill(adress) {
@@ -136,17 +105,27 @@ function gaTill(adress) {
   else location.hash = adress;
 }
 
-// Adressen är #/<företag>/<räkenskapsår>, så att bakåtknappen och bokmärken fungerar.
+// Adressen är #/<företag>/<sida>/<del>?ar=<räkenskapsår>, så att bakåtknappen och bokmärken fungerar.
 async function visaSida() {
   if (!session.inloggad) return session.forsta_start ? visaForstaStart() : visaInloggning();
-  const [, foretagId, arId] = location.hash.split("/");
+  const [vag, fraga] = location.hash.split("?");
+  const [, foretagId, sida, del] = vag.split("/");
   if (foretagId === "nytt" || session.foretag.length === 0) return visaNyttForetag();
   const foretag = session.foretag.find((f) => f.id === Number(foretagId)) ?? session.foretag[0];
+  const vald = Object.hasOwn(SIDOR, sida ?? "") ? sida : "oversikt";
+  const [namn, bygg] = SIDOR[vald];
 
   const denna = ++visning;
   let innehall;
   try {
-    innehall = await oversikt(foretag, Number(arId));
+    innehall = await bygg({
+      foretag,
+      del,
+      fraga: new URLSearchParams(fraga),
+      adress: `#/${foretag.id}/${vald}`,
+      farSkriva: foretag.ratter.some((r) => r === "skriv" || r === "admin"),
+      gaTill,
+    });
   } catch (e) {
     // Sessionen kan ha upphört. Fråga servern, så att den som saknar en rättighet inte loggas ut.
     if (e.status === 401) {
@@ -157,8 +136,9 @@ async function visaSida() {
   }
   // Har användaren hunnit byta sida gäller det nyare valet
   if (denna !== visning || !session.inloggad) return;
-  document.title = `${foretag.namn} – Grundbok`;
-  visa(sidhuvud(foretag), el("main", {}, innehall));
+  document.title = `${namn} – ${foretag.namn} – Grundbok`;
+  visa(sidhuvud(foretag, vald), el("main", {}, innehall));
+  scrollTo(0, 0);
 }
 
 async function starta() {

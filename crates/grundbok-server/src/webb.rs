@@ -352,6 +352,8 @@ const JS: &str = "text/javascript; charset=utf-8";
 const FILER: &[(&str, &str, &str)] = &[
     ("app.js", JS, include_str!("../../../clients/web/app.js")),
     ("api.js", JS, include_str!("../../../clients/web/api.js")),
+    ("oversikt.js", JS, include_str!("../../../clients/web/oversikt.js")),
+    ("verifikationer.js", JS, include_str!("../../../clients/web/verifikationer.js")),
     ("dom.js", JS, include_str!("../../../clients/web/dom.js")),
     ("style.css", "text/css; charset=utf-8", include_str!("../../../clients/web/style.css")),
     ("ikon.svg", "image/svg+xml", include_str!("../../../clients/web/ikon.svg")),

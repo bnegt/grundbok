@@ -51,6 +51,7 @@ async fn main() -> Result<()> {
         format!("gb_local_{}", hex::encode(bytes))
     });
 
+    #[allow(unused_mut)]
     let mut moduler = ModulRegistry::new();
     #[cfg(feature = "lager")]
     moduler.registrera(Arc::new(grundbok_mod_lager::LagerModul));

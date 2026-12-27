@@ -1,6 +1,8 @@
 //! SIE typ 4E export och import enligt SIE filformat 4C.
 
-use chrono::NaiveDate;
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -25,6 +27,21 @@ fn sie_text(s: &str) -> String {
 
 fn sie_datum(d: NaiveDate) -> String {
     d.format("%Y%m%d").to_string()
+}
+
+fn registreringsdatum(skapad: &str, fallback: NaiveDate) -> NaiveDate {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(skapad) {
+        return crate::types::svenskt_datum(dt.with_timezone(&Utc));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(skapad, "%Y-%m-%d %H:%M:%S") {
+        return crate::types::svenskt_datum(ndt.and_utc());
+    }
+    if let Some(prefix) = skapad.get(..10) {
+        if let Ok(d) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
+            return d;
+        }
+    }
+    fallback
 }
 
 fn sie_orgnr(s: &str) -> String {
@@ -112,6 +129,18 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
     .fetch_all(db.pool())
     .await?;
 
+    let anvandare: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT a.id, a.anvandarnamn \
+         FROM anvandare a \
+         JOIN verifikation v ON v.skapad_av_id = a.id \
+         WHERE v.ar_id = ?",
+    )
+    .bind(ar.id)
+    .fetch_all(db.pool())
+    .await?
+    .into_iter()
+    .collect();
+
     for v in vers {
         let rader: Vec<VerifikationRad> = sqlx::query_as(
             "SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id",
@@ -121,14 +150,19 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         .await?;
         let vd = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
             .unwrap_or_else(|_| crate::types::idag());
+        let reg_datum = registreringsdatum(&v.skapad, vd);
+        let signatur = anvandare
+            .get(&v.skapad_av_id)
+            .map(String::as_str)
+            .unwrap_or("");
         ut.push(format!(
             "#VER {} {} {} {} {} {}",
             sie_text(&v.serie),
             v.nummer,
             sie_datum(vd),
             sie_text(&v.text),
-            sie_datum(vd),
-            sie_text(&ctx.actor.username),
+            sie_datum(reg_datum),
+            sie_text(signatur),
         ));
         ut.push("{".to_string());
         for r in rader {

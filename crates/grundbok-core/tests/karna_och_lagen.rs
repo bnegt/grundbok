@@ -1595,3 +1595,68 @@ async fn momsrutor_stryker_oren_mot_noll_for_positiva_och_negativa_belopp() {
     assert_eq!(rutor_q2["10"], -100, "-100,60 kr ska strykas mot noll till -100");
     assert_eq!(rutor_q2["49"], -100);
 }
+
+#[tokio::test]
+async fn sie4_verifikation_har_registreringsdatum_och_ursprunglig_signatur() {
+    let (db, _store, _dir, ctx_base) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    let anna_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM anvandare WHERE anvandarnamn = 'anna'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let revisor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO anvandare (anvandarnamn, namn) VALUES ('revisorn', 'Revisor Test') RETURNING id",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+
+    let ctx_anna = ForetagCtx::new(ctx_base.id(), Actor::new(anna_id, "anna", "test"));
+    let ctx_revisor = ForetagCtx::new(ctx_base.id(), Actor::new(revisor_id, "revisorn", "test"));
+
+    let ver = tjanst::bokfor(
+        &db,
+        &ctx_anna,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 3, 10).unwrap(),
+            text: "Prov".into(),
+            motpart: "Leverantör AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let reg_datum = chrono::DateTime::parse_from_rfc3339(&ver.verifikation.skapad)
+        .map(|dt| grundbok_core::types::svenskt_datum(dt.with_timezone(&chrono::Utc)))
+        .unwrap();
+    let reg_str = reg_datum.format("%Y%m%d").to_string();
+
+    let ar: foretag::Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+            .bind(ver.verifikation.ar_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    let sie_text = sie::exportera(&db, &ctx_revisor, &ar).await.unwrap();
+
+    let ver_rad = sie_text
+        .lines()
+        .find(|l| l.starts_with("#VER "))
+        .expect("SIE-exporten ska innehålla en #VER-rad");
+    let forvantad = format!("#VER \"A\" 1 20260310 \"Prov\" {reg_str} \"anna\"");
+    assert_eq!(ver_rad, forvantad);
+    assert!(
+        sie_text.contains("\"revisorn\""),
+        "#GEN ska fortfarande ange vem som skapade exporten"
+    );
+}

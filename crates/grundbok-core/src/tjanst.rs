@@ -140,36 +140,38 @@ fn validera_indata(
 }
 
 /// Provkör en verifikation utan att spara något i databasen (Princip #5).
+///
+/// Bokför på riktigt och rullar sedan tillbaka. Därmed gäller exakt samma kontroller som i `bokfor()`,
+/// till exempel låst period, avslutat år och år som inte kan skapas.
 pub async fn provkor(
     db: &Db,
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
 ) -> Result<ProvkorResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let rader = validera_indata(indata, &konton)?;
-    let omslutning = rader
+    let mut tx = db.begin_write().await?;
+    let ver = bokfor_tx(&mut tx, ctx, indata, &konton).await?;
+    tx.rollback().await?;
+
+    let rader = ver
+        .rader
         .iter()
-        .filter(|r| r.ore.raw() > 0)
-        .map(|r| r.ore)
-        .sum();
-    let prov_rader = rader
-        .into_iter()
-        .map(|r| ProvkorRad {
-            konto: r.konto,
-            kontonamn: konton
-                .get(&r.konto)
-                .map(|k| k.namn.clone())
-                .unwrap_or_default(),
-            ore: r.ore,
+        .map(|r| {
+            let konto = r.konto_id as u16;
+            ProvkorRad {
+                konto,
+                kontonamn: konton.get(&konto).map(|k| k.namn.clone()).unwrap_or_default(),
+                ore: Ore(r.ore),
+            }
         })
         .collect();
     Ok(ProvkorResultat {
         datum: indata.datum,
-        text: indata.text.trim().to_string(),
-        motpart: indata.motpart.trim().to_string(),
-        kalla: indata.kalla.clone(),
-        omslutning,
-        rader: prov_rader,
+        text: ver.verifikation.text,
+        motpart: ver.verifikation.motpart,
+        kalla: ver.verifikation.kalla,
+        omslutning: ver.omslutning,
+        rader,
     })
 }
 

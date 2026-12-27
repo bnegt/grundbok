@@ -5,18 +5,36 @@ use chrono::NaiveDate;
 use crate::bank::Banktransaktion;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
+use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
 use crate::foretag::{alla_konton, hamta_foretag};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
 use crate::underlag::Underlag;
 
-async fn hamta_bankrad_tx(
+/// Rader som visar hur mycket av en faktura som är reglerat: pengarna in eller ut på banken plus
+/// kursskillnaden. Utan kursskillnaden ser en slutbetald faktura ut att ha en rest kvar.
+pub(crate) const REGLERAT: &str =
+    "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (3960, 7960))";
+
+/// Väljer bankkonto för en betalning. Kommer den från en bankrad måste belopp, datum och konto stämma med raden.
+async fn valj_bankkonto_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     foretag_id: i64,
-    bankrad_id: i64,
-) -> Result<(Banktransaktion, u16)> {
+    bankrad_id: Option<i64>,
+    bankkonto: Option<u16>,
+    datum: NaiveDate,
+    pa_banken: Ore,
+) -> Result<u16> {
+    let Some(bankrad_id) = bankrad_id else {
+        let konto = bankkonto.unwrap_or(kontoplan::BANK);
+        if !(1900..=1999).contains(&konto) {
+            return Err(Fel::regel(format!(
+                "Konto {konto} är inget bankkonto. Välj ett konto mellan 1900 och 1999."
+            )));
+        }
+        return Ok(konto);
+    };
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t \
          JOIN bankimport i ON i.id = t.imp_id \
@@ -30,11 +48,69 @@ async fn hamta_bankrad_tx(
     if rad.status != "ny" {
         return Err(Fel::konflikt("Bankraden är redan hanterad"));
     }
-    let (bk,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
+    if rad.ore != pa_banken.raw() {
+        return Err(Fel::regel(format!(
+            "Beloppet stämmer inte med bankraden, som är på {} kr",
+            Ore(rad.ore).kr()
+        )));
+    }
+    if rad.datum != datum.format("%Y-%m-%d").to_string() {
+        return Err(Fel::regel(format!(
+            "Datumet stämmer inte med bankraden, som är från {}",
+            rad.datum
+        )));
+    }
+    let (konto,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
         .bind(rad.imp_id)
         .fetch_one(&mut **tx)
         .await?;
-    Ok((rad, bk as u16))
+    let konto = konto as u16;
+    if bankkonto.is_some_and(|valt| valt != konto) {
+        return Err(Fel::regel(format!("Bankraden hör till konto {konto}")));
+    }
+    Ok(konto)
+}
+
+/// Sätter ett bokfört underlag till `obetald` så länge något återstår att betala, annars `bokford`.
+/// Underlag utan aktiv koppling lämnas orörda.
+pub(crate) async fn uppdatera_betalstatus_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    foretag_id: i64,
+    underlag_id: i64,
+) -> Result<()> {
+    let (kopplingar, rader_2440, saldo_2440, reglerat): (i64, i64, i64, i64) =
+        sqlx::query_as(&format!(
+            "SELECT COUNT(DISTINCT k.id), \
+                    COALESCE(SUM(r.konto_id = 2440), 0), \
+                    COALESCE(SUM(CASE WHEN r.konto_id = 2440 THEN r.ore END), 0), \
+                    COALESCE(SUM(CASE WHEN {REGLERAT} THEN -r.ore END), 0) \
+             FROM koppling k JOIN verifikationrad r ON r.verifikation_id = k.verifikation_id \
+             WHERE k.underlag_id = ? AND k.makulerad = 0"
+        ))
+        .bind(underlag_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if kopplingar == 0 {
+        return Ok(());
+    }
+    let (total,): (Option<i64>,) =
+        sqlx::query_as("SELECT total_ore FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(foretag_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let aterstar = if rader_2440 > 0 {
+        saldo_2440 < 0
+    } else {
+        reglerat > 0 && total.is_some_and(|t| reglerat < t)
+    };
+    sqlx::query("UPDATE underlag SET status = ? WHERE id = ? AND foretag_id = ?")
+        .bind(if aterstar { "obetald" } else { "bokford" })
+        .bind(underlag_id)
+        .bind(foretag_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Registrerar hel- eller delbetalning av en kundfaktura (fakturerings- och kontantmetoden),
@@ -70,19 +146,11 @@ pub async fn betala_kundfaktura(
         .bind(f.kund_id)
         .fetch_one(&mut *tx)
         .await?;
-    let frader: Vec<FakturaRad> =
-        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
-            .bind(f.id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let summor = fakturasummor(&frader);
+    // Det som återstår av fakturan efter kreditfakturor
+    let summor = fakturasummor(&rader_efter_kredit(&mut tx, f.id, None).await?);
 
-    let bank_konto = if let Some(bid) = bankrad_id {
-        let (_rad, bk) = hamta_bankrad_tx(&mut tx, ctx.id(), bid).await?;
-        bankkonto.unwrap_or(bk)
-    } else {
-        bankkonto.unwrap_or(kontoplan::BANK)
-    };
+    let bank_konto =
+        valj_bankkonto_tx(&mut tx, ctx.id(), bankrad_id, bankkonto, datum, belopp).await?;
 
     let mut vrader = vec![NyRad {
         konto: bank_konto,
@@ -129,12 +197,11 @@ pub async fn betala_kundfaktura(
             }
         }
         Metod::Kontant => {
-            let (redan_betalt,): (Option<i64>,) = sqlx::query_as(
+            let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
                 "SELECT SUM(r.ore) FROM verifikationrad r \
-                 JOIN verifikation v ON v.id = r.verifikation_id \
-                 JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999",
-            )
+                 JOIN koppling k ON k.verifikation_id = r.verifikation_id \
+                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND {REGLERAT}"
+            ))
             .bind(f.id)
             .fetch_one(&mut *tx)
             .await?;
@@ -263,12 +330,8 @@ pub async fn bokfor_kundforlust(
         .bind(f.kund_id)
         .fetch_one(&mut *tx)
         .await?;
-    let frader: Vec<FakturaRad> =
-        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
-            .bind(f.id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let summor = fakturasummor(&frader);
+    // Det som återstår av fakturan efter kreditfakturor
+    let summor = fakturasummor(&rader_efter_kredit(&mut tx, f.id, None).await?);
 
     let (bokf_1510,): (Option<i64>,) = sqlx::query_as(
         "SELECT SUM(r.ore) FROM verifikationrad r \
@@ -379,12 +442,8 @@ pub async fn betala_leverantorsfaktura(
         .await?
         .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
 
-    let bank_konto = if let Some(bid) = bankrad_id {
-        let (_rad, bk) = hamta_bankrad_tx(&mut tx, ctx.id(), bid).await?;
-        bankkonto.unwrap_or(bk)
-    } else {
-        bankkonto.unwrap_or(kontoplan::BANK)
-    };
+    let bank_konto =
+        valj_bankkonto_tx(&mut tx, ctx.id(), bankrad_id, bankkonto, datum, -belopp).await?;
 
     let (bokf_2440_raw,): (Option<i64>,) = sqlx::query_as(
         "SELECT SUM(r.ore) FROM verifikationrad r \
@@ -401,7 +460,7 @@ pub async fn betala_leverantorsfaktura(
 
     let mut vrader = Vec::new();
 
-    let blir_slutbetald = if kvar_2440.raw() > 0 {
+    if kvar_2440.raw() > 0 {
         if !slutbetalning && belopp.raw() > kvar_2440.raw() {
             return Err(Fel::regel(
                 "Beloppet överstiger kvarvarande leverantörsskuld. Markera som slutbetalning vid växelkursskillnad.",
@@ -428,7 +487,6 @@ pub async fn betala_leverantorsfaktura(
                 ore: diff,
             });
         }
-        debet_2440.raw() == kvar_2440.raw()
     } else {
         // Kontantmetoden (ej bokförd på 2440): bokför kostnad + proportionell moms mot bank
         if u.status == "bokford" {
@@ -438,12 +496,11 @@ pub async fn betala_leverantorsfaktura(
             .or_else(|| u.konto_id.map(|k| k as u16))
             .ok_or_else(|| Fel::regel("Ange kostnadskonto för betalning enligt kontantmetoden"))?;
         let total = Ore(u.total_ore.unwrap_or(belopp.raw()));
-        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(
+        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(-r.ore) FROM verifikationrad r \
-             JOIN verifikation v ON v.id = r.verifikation_id \
-             JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999",
-        )
+             JOIN koppling k ON k.verifikation_id = r.verifikation_id \
+             WHERE k.underlag_id = ? AND k.makulerad = 0 AND {REGLERAT}"
+        ))
         .bind(u.id)
         .fetch_one(&mut *tx)
         .await?;
@@ -451,7 +508,12 @@ pub async fn betala_leverantorsfaktura(
         if kvar.raw() <= 0 {
             return Err(Fel::konflikt("Leverantörsfakturan är redan slutbetald"));
         }
-        let del = if slutbetalning { kvar } else { belopp.min(kvar) };
+        if !slutbetalning && belopp.raw() > kvar.raw() {
+            return Err(Fel::regel(
+                "Beloppet överstiger kvarvarande fakturabelopp. Markera som slutbetalning vid växelkursskillnad.",
+            ));
+        }
+        let del = if slutbetalning { kvar } else { belopp };
         let moms_del = if u.moms_ore > 0 && total.raw() > 0 {
             avrunda_kvot(i128::from(u.moms_ore) * i128::from(del.raw()), i128::from(total.raw()))
         } else {
@@ -484,8 +546,7 @@ pub async fn betala_leverantorsfaktura(
                 ore: diff,
             });
         }
-        slutbetalning || del.raw() >= kvar.raw()
-    };
+    }
 
     let motpart = if u.leverantor.trim().is_empty() {
         u.filnamn.clone()
@@ -520,12 +581,7 @@ pub async fn betala_leverantorsfaktura(
         .execute(&mut *tx)
         .await?;
 
-    if blir_slutbetald {
-        sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?")
-            .bind(u.id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
 
     if let Some(bid) = bankrad_id {
         sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")

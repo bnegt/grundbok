@@ -374,12 +374,12 @@ pub struct IngaendeBalansResultat {
 }
 
 async fn validera_ingaende_balans(
-    db: &Db,
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
     foretag_id: i64,
     ar_id: i64,
     poster: &[(u16, Ore)],
 ) -> Result<(Rakenskapsar, Vec<IngaendeBalansRad>, Ore)> {
-    let konton = alla_konton(db, foretag_id).await?;
     let summa: Ore = poster.iter().map(|(_, o)| *o).sum();
     if !summa.is_zero() {
         return Err(Fel::regel(format!(
@@ -391,7 +391,7 @@ async fn validera_ingaende_balans(
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
             .bind(ar_id)
             .bind(foretag_id)
-            .fetch_optional(db.pool())
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
@@ -402,7 +402,7 @@ async fn validera_ingaende_balans(
     )
     .bind(foretag_id)
     .bind(&ar.start)
-    .fetch_optional(db.pool())
+    .fetch_optional(&mut **tx)
     .await?;
     if tidigare.is_some() {
         return Err(Fel::regel(
@@ -451,7 +451,11 @@ pub async fn provkor_ingaende_balans(
     ar_id: i64,
     poster: &[(u16, Ore)],
 ) -> Result<IngaendeBalansResultat> {
-    let (ar, rader, omslutning) = validera_ingaende_balans(db, ctx.id(), ar_id, poster).await?;
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let (ar, rader, omslutning) =
+        validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
+    tx.rollback().await?;
     Ok(IngaendeBalansResultat {
         ar_id: ar.id,
         ar_etikett: ar.etikett(),
@@ -467,18 +471,10 @@ pub async fn satt_ingaende_balans(
     ar_id: i64,
     poster: &[(u16, Ore)],
 ) -> Result<IngaendeBalansResultat> {
-    let (ar_val, rader, omslutning) = validera_ingaende_balans(db, ctx.id(), ar_id, poster).await?;
+    let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
-    let ar: Rakenskapsar =
-        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
-            .bind(ar_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
-    if ar.stangt {
-        return Err(Fel::regel("Räkenskapsåret är avslutat"));
-    }
+    let (ar, rader, omslutning) =
+        validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
     sqlx::query("DELETE FROM ingaendebalans WHERE ar_id = ?")
         .bind(ar_id)
         .execute(&mut *tx)
@@ -499,8 +495,8 @@ pub async fn satt_ingaende_balans(
     .await?;
     tx.commit().await?;
     Ok(IngaendeBalansResultat {
-        ar_id: ar_val.id,
-        ar_etikett: ar_val.etikett(),
+        ar_id: ar.id,
+        ar_etikett: ar.etikett(),
         omslutning,
         rader,
     })

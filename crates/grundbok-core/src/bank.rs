@@ -1,5 +1,8 @@
 //! Bankimport (CSV och inklistrad text), standardregler, matchning och bankavstämning.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
 use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -60,10 +63,11 @@ pub struct ImporteradRad {
     pub saldo_ore: Option<Ore>,
 }
 
-fn radnyckel(foretag_id: i64, konto: u16, r: &ImporteradRad, ordning: usize) -> String {
+/// `forekomst` är radens ordning bland helt lika rader, så att två lika köp samma dag blir två rader.
+fn radnyckel(foretag_id: i64, konto: u16, r: &ImporteradRad, forekomst: i64) -> String {
     let mut h = Sha256::new();
     h.update(format!(
-        "{foretag_id}:{konto}:{}:{}:{}:{ordning}",
+        "v2:{foretag_id}:{konto}:{}:{}:{}:{forekomst}",
         r.datum.format("%Y-%m-%d"),
         r.text.trim().to_lowercase(),
         r.ore.raw()
@@ -175,14 +179,40 @@ pub async fn spara_bankimport(
 
     let mut nya = 0usize;
     let mut dubb = 0usize;
-    for (idx, r) in rader.iter().enumerate() {
-        let nyckel = radnyckel(ctx.id(), konto, r, idx);
+    // Samma rad i en annan fil är en dubblett, även om filen börjar på ett annat datum
+    let mut sedda: HashMap<(NaiveDate, String, i64), (i64, i64)> = HashMap::new();
+    for r in rader {
+        let datum = r.datum.format("%Y-%m-%d").to_string();
+        let text = r.text.trim().to_lowercase();
+        let lika = match sedda.entry((r.datum, text.clone(), r.ore.raw())) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let fanns: Vec<(String,)> = sqlx::query_as(
+                    "SELECT t.text FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+                     WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ?",
+                )
+                .bind(ctx.id())
+                .bind(i64::from(konto))
+                .bind(&datum)
+                .bind(r.ore.raw())
+                .fetch_all(&mut *tx)
+                .await?;
+                let antal = fanns.iter().filter(|(t,)| t.trim().to_lowercase() == text).count();
+                e.insert((antal as i64, 0))
+            }
+        };
+        lika.1 += 1;
+        if lika.1 <= lika.0 {
+            dubb += 1;
+            continue;
+        }
+        let nyckel = radnyckel(ctx.id(), konto, r, lika.1);
         let res = sqlx::query(
             "INSERT OR IGNORE INTO banktransaktion (imp_id, datum, text, ore, saldo_ore, nyckel, status) \
              VALUES (?, ?, ?, ?, ?, ?, 'ny')",
         )
         .bind(imp_id)
-        .bind(r.datum.format("%Y-%m-%d").to_string())
+        .bind(&datum)
         .bind(&r.text)
         .bind(r.ore.raw())
         .bind(r.saldo_ore.map(|o| o.raw()))

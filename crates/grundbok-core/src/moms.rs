@@ -2,16 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::{alla_konton, ar_for_tx, hamta_foretag};
+use crate::foretag::{alla_konton, ar_for_tx, Foretag, Konto};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
-use crate::types::{Fel, Ore, Result};
+use crate::types::{idag, Fel, Ore, Result};
+
+/// Rutorna avrundas var för sig till hela kronor. Skiljer det mer än så här saknar något momskonto ruta.
+const STORSTA_UTJAMNING_ORE: i64 = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Momsperiod {
@@ -59,7 +62,7 @@ fn validera_period(start: NaiveDate, slut: NaiveDate) -> Result<()> {
     if start > slut {
         return Err(Fel::regel("Startdatum måste vara före eller samma som slutdatum"));
     }
-    if slut > Utc::now().date_naive() {
+    if slut > idag() {
         return Err(Fel::regel("Momsperiodens slutdatum ligger i framtiden"));
     }
     Ok(())
@@ -67,7 +70,7 @@ fn validera_period(start: NaiveDate, slut: NaiveDate) -> Result<()> {
 
 /// Bygger verifikationen som tömmer momskonton (2610–2649) mot 2650 (och öresutjämning 3740).
 async fn bygg_momsverifikation(
-    db: &Db,
+    anslutning: &mut SqliteConnection,
     foretag_id: i64,
     start: NaiveDate,
     slut: NaiveDate,
@@ -86,7 +89,7 @@ async fn bygg_momsverifikation(
     .bind(foretag_id)
     .bind(start.format("%Y-%m-%d").to_string())
     .bind(slut.format("%Y-%m-%d").to_string())
-    .fetch_all(db.pool())
+    .fetch_all(&mut *anslutning)
     .await?;
 
     if rows.is_empty() {
@@ -114,6 +117,13 @@ async fn bygg_momsverifikation(
         });
     }
     let utjamning_ore = -(summa_ore + konto_2650_ore);
+    if utjamning_ore.abs() > STORSTA_UTJAMNING_ORE {
+        return Err(Fel::regel(format!(
+            "Momskontona stämmer inte med momsdeklarationens rutor (skiljer {} kr). \
+             Kontrollera att alla momskonton 2610–2649 har rätt momskod.",
+            Ore(utjamning_ore).abs().kr()
+        )));
+    }
     if utjamning_ore != 0 {
         rader.push(NyRad {
             konto: kontoplan::UTJAMNING,
@@ -144,44 +154,22 @@ pub async fn lista(db: &Db, foretag_id: i64) -> Result<Vec<Momsperiod>> {
     Ok(rows)
 }
 
-/// Provkör bokföring av en momsperiod utan att spara något.
+/// Provkör bokföring av en momsperiod: samma väg som `bokfor_period()`, men allt rullas tillbaka.
 pub async fn provkor_bokfor(
     db: &Db,
     ctx: &ForetagCtx,
     start: NaiveDate,
     slut: NaiveDate,
 ) -> Result<MomsperiodProvkor> {
-    validera_period(start, slut)?;
-    let foretag = hamta_foretag(db, ctx.id()).await?;
-    if !foretag.momsregistrerad {
-        return Err(Fel::regel("Företaget är inte momsregistrerat"));
-    }
-    let start_s = start.format("%Y-%m-%d").to_string();
-    let slut_s = slut.format("%Y-%m-%d").to_string();
-    let over: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM momsperiod \
-         WHERE foretag_id = ? AND aterkallad = 0 AND start <= ? AND slut >= ? LIMIT 1",
-    )
-    .bind(ctx.id())
-    .bind(&slut_s)
-    .bind(&start_s)
-    .fetch_optional(db.pool())
-    .await?;
-    if over.is_some() {
-        return Err(Fel::konflikt("Det finns redan en aktiv momsperiod som överlappar datumen"));
-    }
-
-    let rutor = tjanst::momsrutor(db, ctx.id(), start, slut).await?;
-    let ny_ver = bygg_momsverifikation(db, ctx.id(), start, slut, &rutor).await?;
-    let ver_prov = match ny_ver {
-        Some(v) => Some(tjanst::provkor(db, ctx, &v).await?),
-        None => None,
-    };
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let r = bokfor_period_tx(&mut tx, &konton, ctx, start, slut).await?;
+    tx.rollback().await?;
     Ok(MomsperiodProvkor {
         start,
         slut,
-        rutor,
-        verifikation: ver_prov,
+        rutor: r.rutor,
+        verifikation: r.verifikation.map(|v| ProvkorResultat::fran(slut, v, &konton)),
     })
 }
 
@@ -192,19 +180,31 @@ pub async fn bokfor_period(
     start: NaiveDate,
     slut: NaiveDate,
 ) -> Result<MomsperiodResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let r = bokfor_period_tx(&mut tx, &konton, ctx, start, slut).await?;
+    tx.commit().await?;
+    Ok(r)
+}
+
+/// Allt läses under skrivlåset, så att inget hinner bokföras i perioden mellan uträkning och låsning.
+async fn bokfor_period_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    start: NaiveDate,
+    slut: NaiveDate,
+) -> Result<MomsperiodResultat> {
     validera_period(start, slut)?;
-    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut **tx)
+        .await?;
     if !foretag.momsregistrerad {
         return Err(Fel::regel("Företaget är inte momsregistrerat"));
     }
-    let konton = alla_konton(db, ctx.id()).await?;
-    let rutor = tjanst::momsrutor(db, ctx.id(), start, slut).await?;
-    let ny_ver = bygg_momsverifikation(db, ctx.id(), start, slut, &rutor).await?;
-    let rutor_json = serde_json::to_string(&rutor)?;
     let start_s = start.format("%Y-%m-%d").to_string();
     let slut_s = slut.format("%Y-%m-%d").to_string();
-
-    let mut tx = db.begin_write().await?;
 
     let over: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM momsperiod \
@@ -213,13 +213,13 @@ pub async fn bokfor_period(
     .bind(ctx.id())
     .bind(&slut_s)
     .bind(&start_s)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if over.is_some() {
         return Err(Fel::konflikt("Det finns redan en aktiv momsperiod som överlappar datumen"));
     }
 
-    let ar = ar_for_tx(&mut tx, ctx.id(), slut).await?;
+    let ar = ar_for_tx(tx, ctx.id(), slut).await?;
     if ar.stangt {
         return Err(Fel::regel(format!(
             "Räkenskapsåret {} är avslutat",
@@ -227,8 +227,10 @@ pub async fn bokfor_period(
         )));
     }
 
-    let ver = match ny_ver {
-        Some(ref v) => Some(tjanst::bokfor_tx(&mut tx, &konton, ctx, v).await?),
+    let rutor = tjanst::momsrutor_fran(tx, konton, ctx.id(), start, slut).await?;
+    let rutor_json = serde_json::to_string(&rutor)?;
+    let ver = match bygg_momsverifikation(tx, ctx.id(), start, slut, &rutor).await? {
+        Some(v) => Some(tjanst::bokfor_tx(tx, konton, ctx, &v).await?),
         None => None,
     };
 
@@ -242,30 +244,29 @@ pub async fn bokfor_period(
     .bind(&rutor_json)
     .bind(ver.as_ref().map(|v| v.verifikation.id))
     .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let mp_id = res.last_insert_rowid();
 
-    // Lås perioden till och med `slut` om den inte redan är låst längre fram
-    let ska_lasa = match ar.last_till.as_deref() {
-        Some(bef) => slut_s.as_str() > bef,
-        None => true,
-    };
-    if ska_lasa {
-        sqlx::query("UPDATE rakenskapsar SET last_till = ? WHERE id = ?")
-            .bind(&slut_s)
-            .bind(ar.id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Lås alla räkenskapsår som perioden berör, om de inte redan är låsta längre fram
+    sqlx::query(
+        "UPDATE rakenskapsar SET last_till = MIN(slut, ?1) \
+         WHERE foretag_id = ?2 AND stangt = 0 AND start <= ?1 AND slut >= ?3 \
+           AND (last_till IS NULL OR last_till < MIN(slut, ?1))",
+    )
+    .bind(&slut_s)
+    .bind(ctx.id())
+    .bind(&start_s)
+    .execute(&mut **tx)
+    .await?;
 
     let mp: Momsperiod = sqlx::query_as("SELECT * FROM momsperiod WHERE id = ?")
         .bind(mp_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     Db::logga_andring(
-        &mut tx,
+        tx,
         ctx,
         "Momsperiod",
         mp.id,
@@ -275,7 +276,6 @@ pub async fn bokfor_period(
     )
     .await?;
 
-    tx.commit().await?;
     Ok(MomsperiodResultat {
         momsperiod: mp,
         rutor,
@@ -283,28 +283,8 @@ pub async fn bokfor_period(
     })
 }
 
-async fn berakna_ny_last_till(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    foretag_id: i64,
-    ar_start: &str,
-    ar_slut: &str,
-    exkludera_id: i64,
-) -> Result<Option<String>> {
-    let (senaste,): (Option<String>,) = sqlx::query_as(
-        "SELECT MAX(slut) FROM momsperiod \
-         WHERE foretag_id = ? AND aterkallad = 0 AND id <> ? AND slut >= ? AND slut <= ?",
-    )
-    .bind(foretag_id)
-    .bind(exkludera_id)
-    .bind(ar_start)
-    .bind(ar_slut)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(senaste)
-}
-
 async fn bygg_aterkallning_ver(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut Transaction<'_, Sqlite>,
     mp: &Momsperiod,
     datum: Option<NaiveDate>,
 ) -> Result<Option<NyVerifikation>> {
@@ -347,56 +327,29 @@ async fn bygg_aterkallning_ver(
     }))
 }
 
-/// Provkör återkallande av en momsperiod utan att spara något.
+/// Provkör återkallande av en momsperiod: samma väg som `aterkalla_period()`, men allt rullas tillbaka.
 pub async fn provkor_aterkalla(
     db: &Db,
     ctx: &ForetagCtx,
     momsperiod_id: i64,
     datum: Option<NaiveDate>,
 ) -> Result<AterkallaMomsperiodProvkor> {
+    let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
-    let mp: Momsperiod =
-        sqlx::query_as("SELECT * FROM momsperiod WHERE id = ? AND foretag_id = ?")
-            .bind(momsperiod_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Momsperioden finns inte"))?;
-    if mp.aterkallad != 0 {
-        return Err(Fel::konflikt("Momsperioden är redan återkallad"));
-    }
-    let senare: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM momsperiod \
-         WHERE foretag_id = ? AND aterkallad = 0 AND slut > ? LIMIT 1",
-    )
-    .bind(ctx.id())
-    .bind(&mp.slut)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if senare.is_some() {
-        return Err(Fel::regel("Återkalla den senaste momsperioden först"));
-    }
-    let mp_slut = NaiveDate::parse_from_str(&mp.slut, "%Y-%m-%d")
-        .map_err(|_| Fel::regel("Ogiltigt slutdatum på momsperioden"))?;
-    let ar = ar_for_tx(&mut tx, ctx.id(), mp_slut).await?;
-    if ar.stangt {
-        return Err(Fel::regel(format!(
-            "Räkenskapsåret {} är avslutat",
-            ar.etikett()
-        )));
-    }
-    let ny_last_till = berakna_ny_last_till(&mut tx, ctx.id(), &ar.start, &ar.slut, mp.id).await?;
-    let ny_ver = bygg_aterkallning_ver(&mut tx, &mp, datum).await?;
+    let r = aterkalla_period_tx(&mut tx, &konton, ctx, momsperiod_id, datum).await?;
     tx.rollback().await?;
-
-    let ver_prov = match ny_ver {
-        Some(v) => Some(tjanst::provkor(db, ctx, &v).await?),
+    let verifikation = match r.verifikation {
+        Some(v) => {
+            let ver_datum = NaiveDate::parse_from_str(&v.verifikation.datum, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+            Some(ProvkorResultat::fran(ver_datum, v, &konton))
+        }
         None => None,
     };
     Ok(AterkallaMomsperiodProvkor {
-        momsperiod_id: mp.id,
-        ny_last_till,
-        verifikation: ver_prov,
+        momsperiod_id,
+        ny_last_till: r.ny_last_till,
+        verifikation,
     })
 }
 
@@ -409,12 +362,23 @@ pub async fn aterkalla_period(
 ) -> Result<AterkallaMomsperiodResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
+    let r = aterkalla_period_tx(&mut tx, &konton, ctx, momsperiod_id, datum).await?;
+    tx.commit().await?;
+    Ok(r)
+}
 
+async fn aterkalla_period_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    momsperiod_id: i64,
+    datum: Option<NaiveDate>,
+) -> Result<AterkallaMomsperiodResultat> {
     let mp: Momsperiod =
         sqlx::query_as("SELECT * FROM momsperiod WHERE id = ? AND foretag_id = ?")
             .bind(momsperiod_id)
             .bind(ctx.id())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| Fel::saknas("Momsperioden finns inte"))?;
     if mp.aterkallad != 0 {
@@ -426,7 +390,7 @@ pub async fn aterkalla_period(
     )
     .bind(ctx.id())
     .bind(&mp.slut)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if senare.is_some() {
         return Err(Fel::regel("Återkalla den senaste momsperioden först"));
@@ -434,7 +398,7 @@ pub async fn aterkalla_period(
 
     let mp_slut = NaiveDate::parse_from_str(&mp.slut, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt slutdatum på momsperioden"))?;
-    let ar = ar_for_tx(&mut tx, ctx.id(), mp_slut).await?;
+    let ar = ar_for_tx(tx, ctx.id(), mp_slut).await?;
     if ar.stangt {
         return Err(Fel::regel(format!(
             "Räkenskapsåret {} är avslutat",
@@ -442,32 +406,43 @@ pub async fn aterkalla_period(
         )));
     }
 
-    let ny_last_till = berakna_ny_last_till(&mut tx, ctx.id(), &ar.start, &ar.slut, mp.id).await?;
-    let ny_ver = bygg_aterkallning_ver(&mut tx, &mp, datum).await?;
+    let ny_ver = bygg_aterkallning_ver(tx, &mp, datum).await?;
 
-    // Uppdatera momsperiod och backa låsdatumet innan vändningsverifikationen bokförs
+    // Återkalla perioden och backa låsdatumen innan vändningen bokförs. Kvar blir låset från övriga perioder.
     sqlx::query("UPDATE momsperiod SET aterkallad = 1 WHERE id = ?")
         .bind(mp.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    sqlx::query("UPDATE rakenskapsar SET last_till = ? WHERE id = ?")
-        .bind(&ny_last_till)
-        .bind(ar.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE rakenskapsar SET last_till = ( \
+             SELECT MAX(MIN(m.slut, rakenskapsar.slut)) FROM momsperiod m \
+             WHERE m.foretag_id = rakenskapsar.foretag_id AND m.aterkallad = 0 \
+               AND m.start <= rakenskapsar.slut AND m.slut >= rakenskapsar.start) \
+         WHERE foretag_id = ? AND stangt = 0 AND start <= ? AND slut >= ?",
+    )
+    .bind(ctx.id())
+    .bind(&mp.slut)
+    .bind(&mp.start)
+    .execute(&mut **tx)
+    .await?;
+    let (ny_last_till,): (Option<String>,) =
+        sqlx::query_as("SELECT last_till FROM rakenskapsar WHERE id = ?")
+            .bind(ar.id)
+            .fetch_one(&mut **tx)
+            .await?;
 
     let ver = match ny_ver {
-        Some(ref v) => Some(tjanst::bokfor_tx(&mut tx, &konton, ctx, v).await?),
+        Some(ref v) => Some(tjanst::bokfor_tx(tx, konton, ctx, v).await?),
         None => None,
     };
 
     let uppdaterad: Momsperiod = sqlx::query_as("SELECT * FROM momsperiod WHERE id = ?")
         .bind(mp.id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     Db::logga_andring(
-        &mut tx,
+        tx,
         ctx,
         "Momsperiod",
         mp.id,
@@ -477,7 +452,6 @@ pub async fn aterkalla_period(
     )
     .await?;
 
-    tx.commit().await?;
     Ok(AterkallaMomsperiodResultat {
         momsperiod: uppdaterad,
         ny_last_till,

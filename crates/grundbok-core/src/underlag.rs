@@ -164,6 +164,19 @@ fn bygg_underlag_verifikation(
     })
 }
 
+/// En leverantörsskuld är bokförd men `obetald`, så statusen räcker inte för att hindra dubbel bokföring.
+async fn kontrollera_ej_kopplat(anslutning: &mut sqlx::SqliteConnection, underlag_id: i64) -> Result<()> {
+    let kopplat: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM koppling WHERE underlag_id = ? AND makulerad = 0 LIMIT 1")
+            .bind(underlag_id)
+            .fetch_optional(&mut *anslutning)
+            .await?;
+    if kopplat.is_some() {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    Ok(())
+}
+
 /// Provkör bokföring av ett underlag utan att spara något i databasen.
 #[allow(clippy::too_many_arguments)]
 pub async fn provkor_bokfor_underlag(
@@ -195,6 +208,10 @@ pub async fn provkor_bokfor_underlag(
         moms_ore,
         motkonto,
     )?;
+    {
+        let mut anslutning = db.pool().acquire().await?;
+        kontrollera_ej_kopplat(&mut anslutning, u.id).await?;
+    }
     tjanst::provkor(db, ctx, &ny_ver).await
 }
 
@@ -233,6 +250,7 @@ pub async fn bokfor_underlag(
         motkonto,
     )?;
 
+    kontrollera_ej_kopplat(&mut tx, u.id).await?;
     let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
 
     sqlx::query(
@@ -255,6 +273,7 @@ pub async fn bokfor_underlag(
     .bind(u.id)
     .execute(&mut *tx)
     .await?;
+    crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
     tx.commit().await?;
     Ok(ver)
 }

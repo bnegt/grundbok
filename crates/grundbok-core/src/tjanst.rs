@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -75,6 +75,36 @@ pub struct ProvkorResultat {
     pub kalla: String,
     pub omslutning: Ore,
     pub rader: Vec<ProvkorRad>,
+}
+
+impl ProvkorResultat {
+    /// Visar en verifikation som bokförts i en transaktion som rullas tillbaka.
+    pub(crate) fn fran(
+        datum: NaiveDate,
+        ver: VerifikationMedRader,
+        konton: &BTreeMap<u16, Konto>,
+    ) -> Self {
+        let rader = ver
+            .rader
+            .iter()
+            .map(|r| {
+                let konto = r.konto_id as u16;
+                ProvkorRad {
+                    konto,
+                    kontonamn: konton.get(&konto).map(|k| k.namn.clone()).unwrap_or_default(),
+                    ore: Ore(r.ore),
+                }
+            })
+            .collect();
+        Self {
+            datum,
+            text: ver.verifikation.text,
+            motpart: ver.verifikation.motpart,
+            kalla: ver.verifikation.kalla,
+            omslutning: ver.omslutning,
+            rader,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,27 +182,7 @@ pub async fn provkor(
     let mut tx = db.begin_write().await?;
     let ver = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
     tx.rollback().await?;
-
-    let rader = ver
-        .rader
-        .iter()
-        .map(|r| {
-            let konto = r.konto_id as u16;
-            ProvkorRad {
-                konto,
-                kontonamn: konton.get(&konto).map(|k| k.namn.clone()).unwrap_or_default(),
-                ore: Ore(r.ore),
-            }
-        })
-        .collect();
-    Ok(ProvkorResultat {
-        datum: indata.datum,
-        text: ver.verifikation.text,
-        motpart: ver.verifikation.motpart,
-        kalla: ver.verifikation.kalla,
-        omslutning: ver.omslutning,
-        rader,
-    })
+    Ok(ProvkorResultat::fran(indata.datum, ver, &konton))
 }
 
 /// Bokför en verifikation inom en pågående skrivtransaktion (`BEGIN IMMEDIATE`).
@@ -550,6 +560,10 @@ pub async fn ratta(
             .await?;
         }
     }
+    // En rättad betalning öppnar skulden igen
+    for underlag_id in aktiva_kopplingar.iter().filter_map(|(_, u)| *u) {
+        crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), underlag_id).await?;
+    }
 
     // Uppdatera eventuell bankrad: peka på ersättaren eller återställ till 'ny' vid ren vändning
     if let Some(ref ersatt) = ny {
@@ -753,6 +767,18 @@ pub async fn momsrutor(
     tom: NaiveDate,
 ) -> Result<BTreeMap<String, i64>> {
     let konton = alla_konton(db, foretag_id).await?;
+    let mut anslutning = db.pool().acquire().await?;
+    momsrutor_fran(&mut anslutning, &konton, foretag_id, fran, tom).await
+}
+
+/// Som `momsrutor()`, men läser genom en given anslutning, till exempel en pågående transaktion.
+pub(crate) async fn momsrutor_fran(
+    anslutning: &mut SqliteConnection,
+    konton: &BTreeMap<u16, Konto>,
+    foretag_id: i64,
+    fran: NaiveDate,
+    tom: NaiveDate,
+) -> Result<BTreeMap<String, i64>> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT r.konto_id, SUM(r.ore) as s \
          FROM verifikationrad r \
@@ -764,7 +790,7 @@ pub async fn momsrutor(
     .bind(foretag_id)
     .bind(fran.format("%Y-%m-%d").to_string())
     .bind(tom.format("%Y-%m-%d").to_string())
-    .fetch_all(db.pool())
+    .fetch_all(&mut *anslutning)
     .await?;
 
     let mut ore_per_ruta: BTreeMap<String, i64> = BTreeMap::new();

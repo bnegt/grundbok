@@ -12,6 +12,55 @@ use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
 use crate::underlag::Underlag;
 
+/// Högsta tillåtna växelkursskillnad i procent av kvarvarande belopp vid slutbetalning.
+pub const MAX_KURSSKILLNAD_PROCENT: i64 = 3;
+
+fn ar_utlandsk_kund(land: &str) -> bool {
+    let l = land.trim();
+    !l.is_empty() && !l.eq_ignore_ascii_case("SE") && !l.eq_ignore_ascii_case("Sverige")
+}
+
+fn ar_utlandsk_valuta(valuta: &str) -> bool {
+    let v = valuta.trim();
+    !v.is_empty() && !v.eq_ignore_ascii_case("SEK")
+}
+
+fn validera_kursskillnad_kund(land: &str, kvar: Ore, diff: Ore) -> Result<()> {
+    if diff.is_zero() {
+        return Ok(());
+    }
+    if !ar_utlandsk_kund(land) {
+        return Err(Fel::regel(
+            "Växelkursskillnad kan bara bokföras för utländsk kund. Registrera delbetalning eller kundförlust i stället.",
+        ));
+    }
+    if i128::from(diff.raw().abs()) * 100 > i128::from(kvar.raw()) * i128::from(MAX_KURSSKILLNAD_PROCENT) {
+        return Err(Fel::regel(format!(
+            "Skillnaden ({} kr) överstiger tillåten växelkursskillnad ({MAX_KURSSKILLNAD_PROCENT} %). Registrera delbetalning eller kundförlust i stället.",
+            diff.abs().kr()
+        )));
+    }
+    Ok(())
+}
+
+fn validera_kursskillnad_lev(valuta: &str, kvar: Ore, diff: Ore) -> Result<()> {
+    if diff.is_zero() {
+        return Ok(());
+    }
+    if !ar_utlandsk_valuta(valuta) {
+        return Err(Fel::regel(
+            "Växelkursskillnad kan bara bokföras för leverantörsfaktura i utländsk valuta (inte SEK). Registrera delbetalning i stället.",
+        ));
+    }
+    if i128::from(diff.raw().abs()) * 100 > i128::from(kvar.raw()) * i128::from(MAX_KURSSKILLNAD_PROCENT) {
+        return Err(Fel::regel(format!(
+            "Skillnaden ({} kr) överstiger tillåten växelkursskillnad ({MAX_KURSSKILLNAD_PROCENT} %). Registrera delbetalning i stället.",
+            diff.abs().kr()
+        )));
+    }
+    Ok(())
+}
+
 /// Rader som visar hur mycket av en faktura som är reglerat: pengarna in eller ut på banken plus
 /// kursskillnaden. Utan kursskillnaden ser en slutbetald faktura ut att ha en rest kvar.
 pub(crate) const REGLERAT: &str =
@@ -184,6 +233,7 @@ pub async fn betala_kundfaktura(
                 ore: -kredit_1510,
             });
             let diff = belopp - kredit_1510;
+            validera_kursskillnad_kund(&kund.land, kvar, diff)?;
             if diff.raw() > 0 {
                 vrader.push(NyRad {
                     konto: kontoplan::KURSVINST,
@@ -245,6 +295,7 @@ pub async fn betala_kundfaktura(
                 }
             }
             let diff = belopp - faktura_del;
+            validera_kursskillnad_kund(&kund.land, kvar, diff)?;
             if diff.raw() > 0 {
                 vrader.push(NyRad {
                     konto: kontoplan::KURSVINST,
@@ -476,6 +527,7 @@ pub async fn betala_leverantorsfaktura(
             ore: -belopp,
         });
         let diff = belopp - debet_2440;
+        validera_kursskillnad_lev(&u.valuta, kvar_2440, diff)?;
         if diff.raw() > 0 {
             vrader.push(NyRad {
                 konto: kontoplan::KURSFORLUST,
@@ -535,6 +587,7 @@ pub async fn betala_leverantorsfaktura(
             ore: -belopp,
         });
         let diff = belopp - del;
+        validera_kursskillnad_lev(&u.valuta, kvar, diff)?;
         if diff.raw() > 0 {
             vrader.push(NyRad {
                 konto: kontoplan::KURSFORLUST,

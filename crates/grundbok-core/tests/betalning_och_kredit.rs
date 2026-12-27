@@ -174,6 +174,11 @@ async fn kredit_minskar_fordran_vid_kontantmetoden() {
 async fn slutbetalning_med_kursforlust_stanger_fakturan_vid_kontantmetoden() {
     let m = miljo(Metod::Kontant).await;
     let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(f.kund_id)
+        .execute(m.db.pool())
+        .await
+        .unwrap();
     betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(124_000), None, None, true).await.unwrap();
     assert!(oppet(&m, "kund").await.is_empty(), "slutbetald faktura ska inte vara öppen");
     assert!(
@@ -181,6 +186,68 @@ async fn slutbetalning_med_kursforlust_stanger_fakturan_vid_kontantmetoden() {
         "samma intäkt får inte bokföras två gånger"
     );
     assert_eq!(saldo(&m, 3001).await, -100_000);
+}
+
+#[tokio::test]
+async fn kursskillnad_nekas_for_svensk_kund_och_over_3_procent() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+
+    // Svensk kund (land = ""): 1 kr slutbetalning på 1 250 kr nekas
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(100), None, None, true)
+            .await
+            .is_err(),
+        "svensk kund får inte boka kursskillnad"
+    );
+    // Även liten skillnad (10 kr) nekas för svensk kund
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(124_000), None, None, true)
+            .await
+            .is_err(),
+        "svensk kund får inte boka kursskillnad ens inom 3 %"
+    );
+
+    // Utländsk kund (DE): > 3 % (1 kr på 1 250 kr) nekas
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(f.kund_id)
+        .execute(m.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(100), None, None, true)
+            .await
+            .is_err(),
+        "skillnad över 3 % nekas även för utländsk kund"
+    );
+
+    // Utländsk kund (DE): 1 240 kr på 1 250 kr (0,8 % <= 3 %) godkänns
+    betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(124_000), None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(saldo(&m, 7960).await, 1_000);
+    assert_eq!(saldo(&m, 1510).await, 0);
+
+    // Leverantörsfaktura i SEK: skillnad nekas
+    let lev_id = leverantorsfaktura(&m, "lev_sek.pdf", Some(2440)).await;
+    assert!(
+        betala_leverantorsfaktura(&m.db, &m.ctx, lev_id, d(5, 20), Ore(101_000), None, None, true, None)
+            .await
+            .is_err(),
+        "leverantörsfaktura i SEK får inte boka kursskillnad"
+    );
+    // I EUR men > 3 %: nekas
+    sqlx::query("UPDATE underlag SET valuta = 'EUR' WHERE id = ?")
+        .bind(lev_id)
+        .execute(m.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        betala_leverantorsfaktura(&m.db, &m.ctx, lev_id, d(5, 20), Ore(110_000), None, None, true, None)
+            .await
+            .is_err(),
+        "leverantörsfaktura i EUR med 10 % skillnad nekas"
+    );
 }
 
 #[tokio::test]

@@ -1484,3 +1484,94 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     .unwrap();
     assert!(bank::foresla_fran_regler(&db, ctx.id()).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn momsrutor_stryker_oren_mot_noll_for_positiva_och_negativa_belopp() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // 1. Positivt belopp: 100,60 kr utgående moms (2611) och 50,90 kr ingående moms (2641)
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(),
+            text: "Försäljning med ören".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(50_300) },
+                NyRad { konto: 3001, ore: Ore(-40_240) },
+                NyRad { konto: 2611, ore: Ore(-10_060) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 2, 15).unwrap(),
+            text: "Inköp med ören".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(20_360) },
+                NyRad { konto: 2641, ore: Ore(5_090) },
+                NyRad { konto: 1930, ore: Ore(-25_450) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let rutor_q1 = tjanst::momsrutor(
+        &db,
+        ctx.id(),
+        NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rutor_q1["10"], 100, "100,60 kr ska strykas till 100");
+    assert_eq!(rutor_q1["48"], 50, "50,90 kr ska strykas till 50");
+    assert_eq!(rutor_q1["49"], 50, "ruta 49 ska summeras ur strukna rutor (100 - 50)");
+
+    // 2. Negativt belopp i Q2 (kreditering -100,60 kr på 2611) -> ska strykas mot noll till -100
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 5, 10).unwrap(),
+            text: "Kreditering med ören".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(-50_300) },
+                NyRad { konto: 3001, ore: Ore(40_240) },
+                NyRad { konto: 2611, ore: Ore(10_060) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let rutor_q2 = tjanst::momsrutor(
+        &db,
+        ctx.id(),
+        NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2025, 6, 30).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rutor_q2["10"], -100, "-100,60 kr ska strykas mot noll till -100");
+    assert_eq!(rutor_q2["49"], -100);
+}

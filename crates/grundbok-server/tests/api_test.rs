@@ -436,3 +436,104 @@ async fn ai_discover_och_valj_leverantor() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn satt_ingaende_balans_via_kommando_och_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // Skapa ett första räkenskapsår via en verifikation eller hämta befintligt?
+    // Testföretaget har ännu inget räkenskapsår, så vi bokför först en verifikation eller kollar fiscal-years.
+    let v_req = serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2025-05-01",
+            "text": "Start",
+            "motpart": "Kund AB",
+            "rader": [
+                {"konto": 1930, "ore": 10000},
+                {"konto": 3001, "ore": -10000}
+            ]
+        }
+    });
+    let v_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_res.status(), StatusCode::CREATED);
+    let v_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(v_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let ar_id = v_body["result"]["verifikation"]["ar_id"].as_i64().unwrap();
+
+    // 1. Provkör ingående balans (?dry_run=true) -> sparar inget
+    let ib_cmd = serde_json::json!({
+        "command": "satt_ingaende_balans",
+        "payload": {
+            "ar_id": ar_id,
+            "rader": [
+                {"konto": 1930, "ore": 500000},
+                {"konto": 2010, "ore": -500000}
+            ]
+        }
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ib_cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["result"]["omslutning"], 500000);
+
+    // 2. Spara ingående balans på riktigt
+    let save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ib_cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CREATED);
+
+    // 3. Balansräkningen ska nu inkludera 500 000 + 10 000 = 510 000 på 1930
+    let bs = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/balance-sheet?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bs.status(), StatusCode::OK);
+    let bs_body = String::from_utf8(
+        axum::body::to_bytes(bs.into_body(), 1024 * 1024).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(bs_body.contains("510000"), "balansräkningen måste inkludera ingående balans: {bs_body}");
+}

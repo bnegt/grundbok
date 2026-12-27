@@ -337,6 +337,12 @@ pub async fn execute(
     dry_run: bool,
 ) -> Result<CommandResponse> {
     let cmd_name = cmd.namn().to_string();
+    let stoder_dry_run = Command::katalog()
+        .iter()
+        .any(|k| k.command == cmd_name && k.stoder_dry_run);
+    if dry_run && !stoder_dry_run {
+        return Err(Fel::regel(format!("Provkörning stöds inte för {cmd_name}")));
+    }
 
     let result: Value = match cmd {
         Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader, underlag_ids } => {

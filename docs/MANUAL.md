@@ -207,7 +207,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
-`bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har fakturan redan betalats på det nya året rättas den betalningen, så att den går mot 1510 eller 2440 och beloppet inte räknas två gånger. Kreditfakturor från det nya året bokförs mot 1510. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.
+`bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har fakturan redan betalats på det nya året rättas den betalningen, så att den går mot 1510 eller 2440 och beloppet inte räknas två gånger. Kreditfakturor från det nya året bokförs mot 1510. Har ett kvitto kompletterats efter bankraden vänds även den verifikationen, eftersom hela momsen då ligger på det gamla året. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.
 
 ### Sälja, skrota och skriva av inventarier
 

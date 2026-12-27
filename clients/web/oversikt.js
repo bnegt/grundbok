@@ -26,16 +26,17 @@ export async function oversikt({ foretag, fraga, adress, gaTill }) {
     return [el("h1", {}, "Översikt"), el("p", {}, "Inget är bokfört än. Räkenskapsåret skapas med den första verifikationen.")];
   }
   const { kort: k, manader: { manader } } = await hamta(`/companies/${foretag.id}/overview?ar_id=${valt.id}`);
+  const moms = `#/${foretag.id}/rapporter/moms?ar=${valt.id}`;
   const summa = (falt) => manader.reduce((s, m) => s + m[falt], 0);
   return [
     el("div", { class: "rubrikrad" },
       el("h1", {}, "Översikt"),
       arsval(ar, valt, (id) => gaTill(`${adress}?ar=${id}`))),
     el("div", { class: "korten" },
-      kort("Resultat", `${kr(k.resultat)} kr`),
+      kort("Resultat", `${kr(k.resultat)} kr`, `#/${foretag.id}/rapporter/resultat?ar=${valt.id}`),
       k.moms_att_betala_ore !== null && (k.moms_att_betala_ore < 0
-        ? kort("Årets moms att få tillbaka", `${kr(-k.moms_att_betala_ore)} kr`)
-        : kort("Årets moms att betala", `${kr(k.moms_att_betala_ore)} kr`)),
+        ? kort("Årets moms att få tillbaka", `${kr(-k.moms_att_betala_ore)} kr`, moms)
+        : kort("Årets moms att betala", `${kr(k.moms_att_betala_ore)} kr`, moms)),
       kort("Bankrader att bokföra", k.obokforda_bankrader),
       kort("Kvitton att godkänna", k.kvitton_att_godkanna, `#/${foretag.id}/underlag`),
       kort("Förslag att ta ställning till", k.vantande_forslag)),

@@ -83,3 +83,9 @@ a.kort:hover { border-color: var(--accent); }
 .forhandsbild img, .forhandsbild iframe { width: 100%; border: 1px solid var(--kant); border-radius: 8px; }
 .forhandsbild iframe { height: 70vh; }
 .varning { border-left: 3px solid var(--fel); padding: .25rem 0 .25rem 1.75rem; margin: 0 0 1rem; }
+
+.flikar { margin-bottom: 1.25rem; }
+.grupp th { font-weight: 600; padding-top: 1.25rem; }
+.summa th, .summa td { font-weight: 600; }
+tbody th a { color: inherit; }
+caption.konto { color: var(--text); font-weight: 600; }

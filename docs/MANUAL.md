@@ -43,6 +43,19 @@ Vid start skriver servern ut:
 
 Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas automatiskt i `--data-dir`.
 
+### Prova med ett demoföretag
+
+```bash
+grundbok-server --demo                    # öppnar demon, skapar den första gången
+grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på nytt
+```
+
+- Demon har ett avslutat år och innevarande år fram till i dag, med fakturor, kvitton, bankrader, moms, en inventarie och ett årsbokslut. Allt är påhittat.
+- Den ligger i `./demo-data`, eller i katalogen du anger med `--demo-dir`, skild från din egen bokföring. `--demo` går inte att kombinera med `--data-dir`.
+- Företaget har id 1. Skicka `X-Actor-Id: 1` när du ändrar något. Demoanvändaren heter `demo` med lösenordet `demo-grundbok`.
+- Innevarande år fylls inte på av sig självt. Återställ demon för att få den aktuell.
+- Återställningen tar bara bort databasen och filerna i en katalog som innehåller `GRUNDBOK-DEMO.txt`. En katalog med annat innehåll nekas.
+
 ### Drift som Linux-tjänst (`systemd`)
 
 1. Bygg release-binären:

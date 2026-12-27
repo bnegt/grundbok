@@ -348,3 +348,93 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn samtidiga_bokfor_underlag_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("underlag_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let store = FileStore::new(dir.path().join("filer")).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Kvittotest AB".to_string(),
+            orgnr: "559123-4570".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut uids = Vec::new();
+    for i in 1..=10 {
+        let u = underlag::spara(
+            &db,
+            &store,
+            &ctx,
+            &format!("kvitto_{i}.pdf"),
+            "application/pdf",
+            format!("%PDF-1.4 kvitto {i}").as_bytes(),
+        )
+        .await
+        .unwrap();
+        uids.push(u.id);
+    }
+
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+    for uid_item in uids {
+        let (r1, r2) = tokio::join!(
+            underlag::bokfor_underlag(
+                &db,
+                &ctx,
+                uid_item,
+                datum,
+                "Leverantör AB",
+                "Programvara",
+                5420,
+                Ore(12500),
+                Ore(2500),
+                None,
+            ),
+            underlag::bokfor_underlag(
+                &db,
+                &ctx,
+                uid_item,
+                datum,
+                "Leverantör AB",
+                "Programvara",
+                5420,
+                Ore(12500),
+                Ore(2500),
+                None,
+            ),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "underlag {uid_item} måste bokföras exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let (antal_kopp,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM koppling")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+    assert_eq!(antal_kopp, 10);
+}

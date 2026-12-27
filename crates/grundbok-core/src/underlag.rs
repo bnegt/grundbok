@@ -128,21 +128,25 @@ pub async fn bokfor_underlag(
     moms_ore: Ore,
     motkonto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
-    let u: Underlag =
-        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(db.pool())
-            .await?
-            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
-    if u.status == "bokford" {
-        return Err(Fel::konflikt("Underlaget är redan bokfört"));
-    }
     if total_ore.raw() <= 0 {
         return Err(Fel::regel("Beloppet måste vara större än noll"));
     }
     if moms_ore.raw() < 0 || moms_ore.raw() >= total_ore.raw() {
         return Err(Fel::regel("Ogiltigt momsbelopp"));
+    }
+
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    if u.status == "bokford" {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
     }
 
     let netto = total_ore - moms_ore;
@@ -162,8 +166,9 @@ pub async fn bokfor_underlag(
         ore: -total_ore,
     });
 
-    let ver = tjanst::bokfor(
-        db,
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum,
@@ -178,7 +183,6 @@ pub async fn bokfor_underlag(
     )
     .await?;
 
-    let mut tx = db.begin_write().await?;
     sqlx::query(
         "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
     )

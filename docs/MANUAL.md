@@ -226,6 +226,14 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
 - Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
 
+### Ändringsloggen
+`GET /api/v1/companies/{id}/audit-log` visar vem som ändrade vad, när och på vilket sätt (`via`). Raden sparas i samma transaktion som ändringen och går inte att ändra eller ta bort.
+
+- **Loggas:** alla skrivande kommandon, till exempel verifikationer, kunder, fakturor, offerter, bankimporter, bankregler, avstämningar, ingående balans, bokslut, inventarier, förslag och inställningar. Dessutom nya API-nycklar, webhooks, moduler, lagerartiklar och lagersaldon.
+- **`handling`** är `ny`, `andrad` eller `bort`. Vid en ändring visar `falt` värdet före och efter, `[före, efter]`. När en bankregel tas bort sparas hela regeln.
+- **Hemligheter loggas aldrig.** För en API-nyckel sparas namn, prefix och rättigheter. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
+- **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
+
 ### Händelser (SSE)
 
 `GET /api/v1/companies/{id}/events` skickar händelser med ett `id` som alltid ökar. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat. Svarar servern med händelsen `resync` finns allt inte kvar (till exempel efter en omstart), och då ska klienten läsa om sina uppgifter.

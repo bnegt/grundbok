@@ -135,22 +135,26 @@ pub async fn skapa_och_numrera(
         .bind(did)
         .fetch_one(&mut *tx)
         .await?;
+    let etikett = if slag == "offert" { "Offert" } else { "Följesedel" };
+    let falt = serde_json::json!({ "kund_id": kund_id, "datum": dok.datum, "rader": rader });
+    Db::logga_andring(&mut tx, ctx, "Dokument", dok.id, "ny", &format!("{etikett} {nummer}"), &falt).await?;
     tx.commit().await?;
     Ok(dok)
 }
 
 /// Konverterar en offert/följesedel till ett fakturautkast och länkar dem.
 pub async fn till_faktura(db: &Db, ctx: &ForetagCtx, dokument_id: i64, betalningsvillkor: i64) -> Result<Faktura> {
+    let mut tx = db.begin_write().await?;
     let dok: Dokument = sqlx::query_as("SELECT * FROM dokument WHERE id = ? AND foretag_id = ?")
         .bind(dokument_id)
         .bind(ctx.id())
-        .fetch_optional(db.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Dokumentet finns inte"))?;
     let rader: Vec<DokumentRad> =
         sqlx::query_as("SELECT * FROM dokumentrad WHERE dokument_id = ? ORDER BY id")
             .bind(dok.id)
-            .fetch_all(db.pool())
+            .fetch_all(&mut *tx)
             .await?;
 
     let ny_rader: Vec<NyFakturaRad> = rader
@@ -165,11 +169,15 @@ pub async fn till_faktura(db: &Db, ctx: &ForetagCtx, dokument_id: i64, betalning
         })
         .collect();
 
-    let faktura = faktura::skapa_utkast(db, ctx, dok.kund_id, betalningsvillkor, &ny_rader).await?;
+    let faktura = faktura::skapa_utkast_tx(&mut tx, ctx, dok.kund_id, betalningsvillkor, &ny_rader).await?;
     sqlx::query("UPDATE dokument SET faktura_id = ? WHERE id = ?")
         .bind(faktura.id)
         .bind(dok.id)
-        .execute(db.pool())
+        .execute(&mut *tx)
         .await?;
+    let etikett = if dok.slag == "offert" { "Offert" } else { "Följesedel" };
+    let falt = serde_json::json!({ "faktura_id": [dok.faktura_id, faktura.id] });
+    Db::logga_andring(&mut tx, ctx, "Dokument", dok.id, "andrad", &format!("{etikett} {}", dok.nummer.unwrap_or(0)), &falt).await?;
+    tx.commit().await?;
     Ok(faktura)
 }

@@ -234,6 +234,7 @@ pub async fn skapa_api_nyckel(
 ) -> Result<(i64, String)> {
     let (raw, prefix, key_hash) = generate_api_key();
     let ratter_json = serde_json::to_string(ratter)?;
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO api_nyckel (foretag_id, anvandare_id, namn, prefix, nyckel_hash, ratter, aktiv) \
          VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -244,9 +245,14 @@ pub async fn skapa_api_nyckel(
     .bind(&prefix)
     .bind(&key_hash)
     .bind(&ratter_json)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
-    Ok((res.last_insert_rowid(), raw))
+    let id = res.last_insert_rowid();
+    // Nyckeln och dess hash får aldrig hamna i loggen
+    let falt = serde_json::json!({ "prefix": prefix, "ratter": ratter });
+    Db::logga_andring(&mut tx, ctx, "ApiNyckel", id, "ny", namn.trim(), &falt).await?;
+    tx.commit().await?;
+    Ok((id, raw))
 }
 
 /// Hämtar valt företag.
@@ -545,6 +551,11 @@ pub async fn satt_ingaende_balans(
     let mut tx = db.begin_write().await?;
     let (ar, rader, omslutning) =
         validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
+    let fore: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT konto_id, ore FROM ingaendebalans WHERE ar_id = ? ORDER BY konto_id")
+            .bind(ar_id)
+            .fetch_all(&mut *tx)
+            .await?;
     sqlx::query("DELETE FROM ingaendebalans WHERE ar_id = ?")
         .bind(ar_id)
         .execute(&mut *tx)
@@ -563,6 +574,11 @@ pub async fn satt_ingaende_balans(
         &format!("Ingående balans sparad för {}", ar.etikett()),
     )
     .await?;
+    let fore: Vec<_> = fore.iter().map(|(konto, ore)| serde_json::json!({ "konto": konto, "ore": ore })).collect();
+    let handling = if fore.is_empty() { "ny" } else { "andrad" };
+    let falt = serde_json::json!({ "rader": [fore, rader] });
+    let namn = format!("Ingående balans {}", ar.etikett());
+    Db::logga_andring(&mut tx, ctx, "IngaendeBalans", ar.id, handling, &namn, &falt).await?;
     tx.commit().await?;
     Ok(IngaendeBalansResultat {
         ar_id: ar.id,

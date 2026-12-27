@@ -53,6 +53,17 @@ pub fn hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
+/// Bara protokoll och server. Sökväg, fråga och inloggning i adressen kan vara hemliga och ska inte loggas.
+pub(crate) fn server_i_adress(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| {
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("{}://{}{port}", u.scheme(), u.host_str()?))
+        })
+        .unwrap_or_default()
+}
+
 /// Registrerar en ny webhook för ett företag.
 pub async fn skapa(
     db: &Db,
@@ -64,6 +75,7 @@ pub async fn skapa(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(Fel::regel("Webhook-URL måste börja med http:// eller https://"));
     }
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO webhook (foretag_id, url, handelser, hemlighet, aktiv) VALUES (?, ?, ?, ?, 1)",
     )
@@ -71,12 +83,15 @@ pub async fn skapa(
     .bind(url.trim())
     .bind(serde_json::to_string(handelser)?)
     .bind(hemlighet)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let wh: Webhook = sqlx::query_as("SELECT * FROM webhook WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "handelser": handelser });
+    Db::logga_andring(&mut tx, ctx, "Webhook", wh.id, "ny", &server_i_adress(url), &falt).await?;
+    tx.commit().await?;
     Ok(wh)
 }
 

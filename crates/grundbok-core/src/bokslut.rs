@@ -951,6 +951,9 @@ pub async fn arsavslut(
         .bind(ar.id)
         .execute(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "stangt": [false, true] });
+    Db::logga_andring(&mut tx, ctx, "Rakenskapsar", ar.id, "andrad", &format!("Årsavslut {}", ar.etikett()), &falt)
+        .await?;
     tx.commit().await?;
     Ok(ver)
 }
@@ -962,11 +965,12 @@ pub async fn spara_dokumentation(
     text: &str,
 ) -> Result<Dokumentation> {
     let sha = FileStore::sha256_hex(text.as_bytes());
+    let mut tx = db.begin_write().await?;
     let senaste: Option<Dokumentation> = sqlx::query_as(
         "SELECT * FROM dokumentation WHERE foretag_id = ? ORDER BY version DESC LIMIT 1",
     )
     .bind(ctx.id())
-    .fetch_optional(db.pool())
+    .fetch_optional(&mut *tx)
     .await?;
 
     if let Some(ref s) = senaste {
@@ -984,11 +988,15 @@ pub async fn spara_dokumentation(
     .bind(text)
     .bind(&sha)
     .bind(ctx.actor.user_id)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let dok: Dokumentation = sqlx::query_as("SELECT * FROM dokumentation WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({ "version": version, "sha256": sha });
+    let namn = format!("Systemdokumentation version {version}");
+    Db::logga_andring(&mut tx, ctx, "Systemdokumentation", dok.id, "ny", &namn, &falt).await?;
+    tx.commit().await?;
     Ok(dok)
 }

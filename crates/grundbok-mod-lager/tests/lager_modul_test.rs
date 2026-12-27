@@ -75,6 +75,16 @@ async fn lagermodul_reagerar_pa_utfardad_och_krediterad_faktura() {
     let artiklar = lager::lista_artiklar(&db, ctx.id()).await.unwrap();
     assert_eq!(artiklar[0].saldo, 7);
 
+    // Både artikeln och saldoändringen syns i ändringsloggen
+    let logg: Vec<(String, String)> =
+        sqlx::query_as("SELECT handling, falt FROM andring WHERE slag = 'LagerArtikel' ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(logg.len(), 2);
+    assert_eq!(logg[0].0, "ny");
+    assert!(logg[1].0 == "andrad" && logg[1].1.contains("[10,7]"), "{logg:?}");
+
     // Kreditfaktura på 1 st -> saldot återförs till 8
     reg.publicera(
         &db,

@@ -139,6 +139,7 @@ pub async fn skapa_inventarie(
     if anskaffning_ore.raw() <= 0 {
         return Err(Fel::regel("Anskaffningsvärdet måste vara större än noll"));
     }
+    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, anvandningstid, anteckning) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -150,12 +151,18 @@ pub async fn skapa_inventarie(
     .bind(anskaffning_ore.raw())
     .bind(anvandningstid.map(i64::from))
     .bind(anteckning.trim())
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let inv: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    let falt = serde_json::json!({
+        "konto": konto, "anskaffad": inv.anskaffad, "anskaffning_ore": inv.anskaffning_ore,
+        "anvandningstid": inv.anvandningstid,
+    });
+    Db::logga_andring(&mut tx, ctx, "Inventarie", inv.id, "ny", &inv.namn, &falt).await?;
+    tx.commit().await?;
     Ok(inv)
 }
 

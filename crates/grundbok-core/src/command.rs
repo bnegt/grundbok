@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::ab;
 use crate::ai_providers;
 use crate::bank;
+use crate::betalning;
 use crate::bokslut;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -73,6 +74,38 @@ pub enum Command {
     UtfardaFaktura {
         faktura_id: i64,
         datum: NaiveDate,
+    },
+    BetalaKundfaktura {
+        faktura_id: i64,
+        datum: NaiveDate,
+        belopp: Ore,
+        #[serde(default)]
+        bankkonto: Option<u16>,
+        #[serde(default)]
+        bankrad_id: Option<i64>,
+        #[serde(default)]
+        slutbetalning: bool,
+    },
+    BokforKundforlust {
+        faktura_id: i64,
+        datum: NaiveDate,
+        #[serde(default)]
+        belopp: Option<Ore>,
+        #[serde(default)]
+        anledning: String,
+    },
+    BetalaLeverantorsfaktura {
+        underlag_id: i64,
+        datum: NaiveDate,
+        belopp: Ore,
+        #[serde(default)]
+        bankkonto: Option<u16>,
+        #[serde(default)]
+        bankrad_id: Option<i64>,
+        #[serde(default)]
+        slutbetalning: bool,
+        #[serde(default)]
+        kostnadskonto: Option<u16>,
     },
     SkapaDokument {
         slag: String,
@@ -234,6 +267,9 @@ impl Command {
             Self::SkapaKund { .. } => "skapa_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
             Self::UtfardaFaktura { .. } => "utfarda_faktura",
+            Self::BetalaKundfaktura { .. } => "betala_kundfaktura",
+            Self::BokforKundforlust { .. } => "bokfor_kundforlust",
+            Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
@@ -280,6 +316,9 @@ impl Command {
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
+            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
@@ -411,6 +450,56 @@ pub async fn execute(
                 .await;
             serde_json::to_value(f)?
         }
+        Command::BetalaKundfaktura {
+            faktura_id,
+            datum,
+            belopp,
+            bankkonto,
+            bankrad_id,
+            slutbetalning,
+        } => serde_json::to_value(
+            betalning::betala_kundfaktura(
+                db,
+                ctx,
+                faktura_id,
+                datum,
+                belopp,
+                bankkonto,
+                bankrad_id,
+                slutbetalning,
+            )
+            .await?,
+        )?,
+        Command::BokforKundforlust {
+            faktura_id,
+            datum,
+            belopp,
+            anledning,
+        } => serde_json::to_value(
+            betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning).await?,
+        )?,
+        Command::BetalaLeverantorsfaktura {
+            underlag_id,
+            datum,
+            belopp,
+            bankkonto,
+            bankrad_id,
+            slutbetalning,
+            kostnadskonto,
+        } => serde_json::to_value(
+            betalning::betala_leverantorsfaktura(
+                db,
+                ctx,
+                underlag_id,
+                datum,
+                belopp,
+                bankkonto,
+                bankrad_id,
+                slutbetalning,
+                kostnadskonto,
+            )
+            .await?,
+        )?,
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
             let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
             moduler

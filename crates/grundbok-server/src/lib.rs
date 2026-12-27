@@ -21,12 +21,17 @@ use grundbok_core::ab;
 use grundbok_core::ai_providers;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
+use grundbok_core::bank::Avstamning;
+use grundbok_core::bokslut::Dokumentation;
 use grundbok_core::command::{self, Command, CommandResponse};
-use grundbok_core::faktura::{Faktura, FakturaRad, Kund};
-use grundbok_core::foretag::{self, Foretag, Konto, NyttForetag, Rakenskapsar};
+use grundbok_core::db::Andring;
+use grundbok_core::dokument::{Dokument, DokumentRad};
+use grundbok_core::faktura::{self, Faktura, FakturaRad, FakturaSummor, Kund};
+use grundbok_core::foretag::{self, Delagare, Foretag, Konto, NyttForetag, Rakenskapsar};
+use grundbok_core::forslag::Forslag;
 use grundbok_core::ink2;
 use grundbok_core::ink4;
-use grundbok_core::inventarier;
+use grundbok_core::inventarier::{self, Inventarie};
 use grundbok_core::k2_ab;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
@@ -220,6 +225,8 @@ fn default_version() -> String {
         moms_ep,
         sie4_ep,
         skapa_forslag_ep,
+        lista_forslag_ep,
+        hamta_forslag_ep,
         godkann_forslag_ep,
         oversikt_ep,
         k1_ep,
@@ -231,7 +238,24 @@ fn default_version() -> String {
         avskrivning_ep,
         reskontra_ep,
         reskontra_avstamning_ep,
+        lista_kunder_ep,
+        hamta_kund_ep,
+        lista_fakturor_ep,
+        hamta_faktura_ep,
         faktura_pdf_ep,
+        lista_dokument_ep,
+        hamta_dokument_ep,
+        dokument_pdf_ep,
+        lista_inventarier_ep,
+        hamta_inventarie_ep,
+        lista_delagare_ep,
+        hamta_delagare_ep,
+        lista_avstamningar_ep,
+        hamta_avstamning_ep,
+        lista_andringar_ep,
+        hamta_andring_ep,
+        lista_dokumentation_ep,
+        hamta_dokumentation_ep,
         skapa_webhook_ep,
         lista_moduler_ep,
         registrera_modul_ep,
@@ -1054,6 +1078,429 @@ async fn reskontra_avstamning_ep(
     Ok(Json(serde_json::to_value(a).map_err(Fel::Json)?))
 }
 
+#[derive(Serialize)]
+struct FakturaDetalj {
+    faktura: Faktura,
+    rader: Vec<FakturaRad>,
+    summor: FakturaSummor,
+}
+
+#[derive(Serialize)]
+struct DokumentDetalj {
+    dokument: Dokument,
+    rader: Vec<DokumentRad>,
+}
+
+#[derive(Deserialize)]
+struct StatusFilterQuery {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SlagFilterQuery {
+    slag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AndringQuery {
+    slag: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers", responses((status = 200)))]
+async fn lista_kunder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Kund>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Kund> =
+        sqlx::query_as("SELECT * FROM kund WHERE foretag_id = ? ORDER BY namn, id")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers/{customer_id}", responses((status = 200), (status = 404)))]
+async fn hamta_kund_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, customer_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Kund>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
+        .bind(customer_id)
+        .bind(ctx.id())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+        .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
+    Ok(Json(kund))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/invoices", responses((status = 200)))]
+async fn lista_fakturor_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<StatusFilterQuery>,
+) -> ApiResult<Json<Vec<Faktura>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Faktura> = match q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("utkast") => sqlx::query_as(
+            "SELECT * FROM faktura WHERE foretag_id = ? AND nummer IS NULL ORDER BY id DESC",
+        )
+        .bind(ctx.id())
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?,
+        Some("utfardad") => sqlx::query_as(
+            "SELECT * FROM faktura WHERE foretag_id = ? AND nummer IS NOT NULL ORDER BY nummer DESC, id DESC",
+        )
+        .bind(ctx.id())
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?,
+        Some(other) => {
+            return Err(Fel::regel(format!(
+                "Okänd fakturastatus '{other}'. Välj utkast eller utfardad."
+            ))
+            .into());
+        }
+        None => sqlx::query_as("SELECT * FROM faktura WHERE foretag_id = ? ORDER BY id DESC")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?,
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/invoices/{invoice_id}", responses((status = 200), (status = 404)))]
+async fn hamta_faktura_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, invoice_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<FakturaDetalj>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let faktura: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
+        .bind(invoice_id)
+        .bind(ctx.id())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+        .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    let rader: Vec<FakturaRad> =
+        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+            .bind(faktura.id)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    let summor = faktura::fakturasummor(&rader);
+    Ok(Json(FakturaDetalj { faktura, rader, summor }))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/documents", responses((status = 200)))]
+async fn lista_dokument_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<SlagFilterQuery>,
+) -> ApiResult<Json<Vec<Dokument>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Dokument> = if let Some(slag) = q.slag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query_as(
+            "SELECT * FROM dokument WHERE foretag_id = ? AND slag = ? ORDER BY id DESC",
+        )
+        .bind(ctx.id())
+        .bind(slag)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+    } else {
+        sqlx::query_as("SELECT * FROM dokument WHERE foretag_id = ? ORDER BY id DESC")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/documents/{document_id}", responses((status = 200), (status = 404)))]
+async fn hamta_dokument_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, document_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<DokumentDetalj>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let dokument: Dokument =
+        sqlx::query_as("SELECT * FROM dokument WHERE id = ? AND foretag_id = ?")
+            .bind(document_id)
+            .bind(ctx.id())
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+            .ok_or_else(|| Fel::saknas("Dokumentet finns inte"))?;
+    let rader: Vec<DokumentRad> =
+        sqlx::query_as("SELECT * FROM dokumentrad WHERE dokument_id = ? ORDER BY id")
+            .bind(dokument.id)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    Ok(Json(DokumentDetalj { dokument, rader }))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/documents/{document_id}/pdf", responses((status = 200), (status = 404)))]
+async fn dokument_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, document_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let dok: Dokument = sqlx::query_as("SELECT * FROM dokument WHERE id = ? AND foretag_id = ?")
+        .bind(document_id)
+        .bind(ctx.id())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+        .ok_or_else(|| Fel::saknas("Dokumentet finns inte"))?;
+    let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+        .bind(dok.kund_id)
+        .fetch_one(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?;
+    let rader: Vec<DokumentRad> =
+        sqlx::query_as("SELECT * FROM dokumentrad WHERE dokument_id = ? ORDER BY id")
+            .bind(dok.id)
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/proposals", responses((status = 200)))]
+async fn lista_forslag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<StatusFilterQuery>,
+) -> ApiResult<Json<Vec<Forslag>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Forslag> = if let Some(status) = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query_as(
+            "SELECT * FROM forslag WHERE foretag_id = ? AND status = ? ORDER BY id DESC",
+        )
+        .bind(ctx.id())
+        .bind(status)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+    } else {
+        sqlx::query_as("SELECT * FROM forslag WHERE foretag_id = ? ORDER BY id DESC")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/proposals/{proposal_id}", responses((status = 200), (status = 404)))]
+async fn hamta_forslag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, proposal_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Forslag>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let row: Forslag = sqlx::query_as("SELECT * FROM forslag WHERE id = ? AND foretag_id = ?")
+        .bind(proposal_id)
+        .bind(ctx.id())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+        .ok_or_else(|| Fel::saknas("Förslaget finns inte"))?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/assets", responses((status = 200)))]
+async fn lista_inventarier_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Inventarie>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Inventarie> =
+        sqlx::query_as("SELECT * FROM inventarie WHERE foretag_id = ? ORDER BY anskaffad DESC, id DESC")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/assets/{asset_id}", responses((status = 200), (status = 404)))]
+async fn hamta_inventarie_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, asset_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Inventarie>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let row: Inventarie =
+        sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+            .bind(asset_id)
+            .bind(ctx.id())
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+            .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/partners", responses((status = 200)))]
+async fn lista_delagare_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Delagare>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Delagare> =
+        sqlx::query_as("SELECT * FROM delagare WHERE foretag_id = ? ORDER BY plats, id")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/partners/{partner_id}", responses((status = 200), (status = 404)))]
+async fn hamta_delagare_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, partner_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Delagare>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let row: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ? AND foretag_id = ?")
+        .bind(partner_id)
+        .bind(ctx.id())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+        .ok_or_else(|| Fel::saknas("Delägaren finns inte"))?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/reconciliations", responses((status = 200)))]
+async fn lista_avstamningar_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<Vec<Avstamning>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Avstamning> = if let Some(ar_id) = q.ar_id {
+        sqlx::query_as(
+            "SELECT * FROM avstamning WHERE foretag_id = ? AND ar_id = ? ORDER BY datum DESC, id DESC",
+        )
+        .bind(ctx.id())
+        .bind(ar_id)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+    } else {
+        sqlx::query_as(
+            "SELECT * FROM avstamning WHERE foretag_id = ? ORDER BY datum DESC, id DESC",
+        )
+        .bind(ctx.id())
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/reconciliations/{reconciliation_id}", responses((status = 200), (status = 404)))]
+async fn hamta_avstamning_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, reconciliation_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Avstamning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let row: Avstamning =
+        sqlx::query_as("SELECT * FROM avstamning WHERE id = ? AND foretag_id = ?")
+            .bind(reconciliation_id)
+            .bind(ctx.id())
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+            .ok_or_else(|| Fel::saknas("Avstämningen finns inte"))?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/audit-log", responses((status = 200)))]
+async fn lista_andringar_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<AndringQuery>,
+) -> ApiResult<Json<Vec<Andring>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows = state
+        .db
+        .lista_andringar(ctx.id(), q.slag.as_deref(), q.limit, q.offset)
+        .await?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/audit-log/{entry_id}", responses((status = 200), (status = 404)))]
+async fn hamta_andring_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, entry_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Andring>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(state.db.hamta_andring(ctx.id(), entry_id).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/system-docs", responses((status = 200)))]
+async fn lista_dokumentation_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Dokumentation>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let rows: Vec<Dokumentation> =
+        sqlx::query_as("SELECT * FROM dokumentation WHERE foretag_id = ? ORDER BY version DESC")
+            .bind(ctx.id())
+            .fetch_all(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/system-docs/{doc_id}", responses((status = 200), (status = 404)))]
+async fn hamta_dokumentation_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, doc_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Dokumentation>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let row: Dokumentation =
+        sqlx::query_as("SELECT * FROM dokumentation WHERE id = ? AND foretag_id = ?")
+            .bind(doc_id)
+            .bind(ctx.id())
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?
+            .ok_or_else(|| Fel::saknas("Systemdokumentationen finns inte"))?;
+    Ok(Json(row))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/invoices/{invoice_id}/pdf", responses((status = 200)))]
 async fn faktura_pdf_ep(
     State(state): State<Arc<AppState>>,
@@ -1321,11 +1768,41 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
         .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
-        .route("/api/v1/companies/{company_id}/proposals", post(skapa_forslag_ep))
+        .route(
+            "/api/v1/companies/{company_id}/bank/reconciliations",
+            get(lista_avstamningar_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/bank/reconciliations/{reconciliation_id}",
+            get(hamta_avstamning_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/proposals",
+            get(lista_forslag_ep).post(skapa_forslag_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/proposals/{proposal_id}",
+            get(hamta_forslag_ep),
+        )
         .route(
             "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve",
             post(godkann_forslag_ep),
         )
+        .route("/api/v1/companies/{company_id}/customers", get(lista_kunder_ep))
+        .route("/api/v1/companies/{company_id}/customers/{customer_id}", get(hamta_kund_ep))
+        .route("/api/v1/companies/{company_id}/invoices", get(lista_fakturor_ep))
+        .route("/api/v1/companies/{company_id}/invoices/{invoice_id}", get(hamta_faktura_ep))
+        .route("/api/v1/companies/{company_id}/documents", get(lista_dokument_ep))
+        .route("/api/v1/companies/{company_id}/documents/{document_id}", get(hamta_dokument_ep))
+        .route("/api/v1/companies/{company_id}/documents/{document_id}/pdf", get(dokument_pdf_ep))
+        .route("/api/v1/companies/{company_id}/assets", get(lista_inventarier_ep))
+        .route("/api/v1/companies/{company_id}/assets/{asset_id}", get(hamta_inventarie_ep))
+        .route("/api/v1/companies/{company_id}/partners", get(lista_delagare_ep))
+        .route("/api/v1/companies/{company_id}/partners/{partner_id}", get(hamta_delagare_ep))
+        .route("/api/v1/companies/{company_id}/audit-log", get(lista_andringar_ep))
+        .route("/api/v1/companies/{company_id}/audit-log/{entry_id}", get(hamta_andring_ep))
+        .route("/api/v1/companies/{company_id}/system-docs", get(lista_dokumentation_ep))
+        .route("/api/v1/companies/{company_id}/system-docs/{doc_id}", get(hamta_dokumentation_ep))
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))

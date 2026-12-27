@@ -898,3 +898,200 @@ async fn importera_granska_och_lista_bankrader_via_api() {
         serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(rader.len(), 2);
 }
+
+#[tokio::test]
+async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_dok() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    let get_json = |path: String| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/companies/{fid}{path}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Kund
+    let (st, k_res) = post_cmd(serde_json::json!({
+        "command": "skapa_kund",
+        "payload": { "namn": "Testkund AB", "orgnr": "556000-0001", "adress": "Storgatan 1", "postnr": "11122", "ort": "Stockholm" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let kund_id = k_res["result"]["id"].as_i64().unwrap();
+
+    let (st, kunder) = get_json("/customers".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kunder.as_array().unwrap().len(), 1);
+    let (st, kund) = get_json(format!("/customers/{kund_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kund["namn"], "Testkund AB");
+
+    // 2. Fakturautkast
+    let (st, f_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Konsulttid", "antal_tusendelar": 2000, "enhet": "tim", "apris_ore": 100000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let faktura_id = f_res["result"]["id"].as_i64().unwrap();
+
+    let (st, fakturor) = get_json("/invoices?status=utkast".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fakturor.as_array().unwrap().len(), 1);
+    let (st, faktura_det) = get_json(format!("/invoices/{faktura_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(faktura_det["rader"].as_array().unwrap().len(), 1);
+    assert_eq!(faktura_det["summor"]["total"], 250000);
+
+    // 3. Offert och följesedel + PDF
+    let (st, o_res) = post_cmd(serde_json::json!({
+        "command": "skapa_dokument",
+        "payload": {
+            "slag": "offert",
+            "kund_id": kund_id,
+            "datum": "2025-03-01",
+            "giltig_dagar": 30,
+            "rader": [{ "beskrivning": "Projekt A", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 50000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let offert_id = o_res["result"]["id"].as_i64().unwrap();
+
+    let (st, d_list) = get_json("/documents?slag=offert".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d_list.as_array().unwrap().len(), 1);
+    let (st, d_det) = get_json(format!("/documents/{offert_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d_det["rader"].as_array().unwrap().len(), 1);
+
+    let pdf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/documents/{offert_id}/pdf"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), StatusCode::OK);
+    let pdf_bytes = axum::body::to_bytes(pdf_resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+
+    // 4. Förslag
+    let forslag_req = serde_json::json!({
+        "motivering": "Kontorsmaterial",
+        "verifikation": {
+            "datum": "2025-03-05",
+            "text": "Papper",
+            "motpart": "Handel AB",
+            "rader": [
+                { "konto": 6110, "ore": 10000 },
+                { "konto": 1930, "ore": -10000 }
+            ]
+        }
+    });
+    let fp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/proposals"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(forslag_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fp.status(), StatusCode::CREATED);
+    let fp_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(fp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let forslag_id = fp_json["id"].as_i64().unwrap();
+
+    let (st, p_list) = get_json("/proposals?status=vantar".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_list.as_array().unwrap().len(), 1);
+    let (st, p_one) = get_json(format!("/proposals/{forslag_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_one["status"], "vantar");
+
+    // 5. Inventarie
+    let (st, i_res) = post_cmd(serde_json::json!({
+        "command": "skapa_inventarie",
+        "payload": { "namn": "Arbetsdator", "konto": 1220, "anskaffad": "2025-02-01", "anskaffning_ore": 2500000, "anvandningstid": 5 }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_id = i_res["result"]["id"].as_i64().unwrap();
+    let (st, i_list) = get_json("/assets".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(i_list.as_array().unwrap().len(), 1);
+    let (st, i_one) = get_json(format!("/assets/{inv_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(i_one["namn"], "Arbetsdator");
+
+    // 6. Systemdokumentation (tom lista + 404 på saknat id)
+    let (st, sd_list) = get_json("/system-docs".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sd_list.is_array());
+    let (st, _) = get_json("/system-docs/9999".into()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 7. Delägare, avstämningar och ändringslogg
+    let (st, del_list) = get_json("/partners".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(del_list.is_array());
+
+    let (st, avst_list) = get_json("/bank/reconciliations".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(avst_list.is_array());
+
+    let (st, logg) = get_json("/audit-log?limit=10".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(logg.is_array());
+}

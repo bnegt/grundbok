@@ -3,10 +3,11 @@
 use qrcode::QrCode;
 
 use crate::arsbokslut::ForenklatArsbokslut;
+use crate::dokument::{Dokument, DokumentRad};
 use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
 use crate::foretag::Foretag;
 use crate::k2_ab::K2Arsredovisning;
-use crate::types::Result;
+use crate::types::{avrunda_kvot, Ore, Result};
 
 /// Kodar UTF-8-text till PDF WinAnsiEncoding (ISO-8859-1 / CP1252 för svenska tecken) och escape:ar PDF-parenteser.
 fn pdf_str(s: &str) -> Vec<u8> {
@@ -219,6 +220,122 @@ pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[F
         foretag.namn,
         foretag.orgnr,
         foretag.bankgiro,
+        if foretag.f_skatt { "Godkänd för F-skatt" } else { "" }
+    );
+    c.text("F1", 8.5, 50.0, 45.0, &fot);
+
+    Ok(build_single_page_pdf(&c.buf))
+}
+
+/// Genererar offert eller följesedel som PDF.
+pub fn dokument_pdf(
+    foretag: &Foretag,
+    kund: &Kund,
+    dok: &Dokument,
+    rader: &[DokumentRad],
+) -> Result<Vec<u8>> {
+    let mut c = PdfCanvas::new();
+    let ar_offert = dok.slag == "offert";
+    let rubrik = match (ar_offert, dok.nummer) {
+        (true, Some(n)) => format!("Offert {n}"),
+        (true, None) => "Offert (utkast)".to_string(),
+        (false, Some(n)) => format!("Följesedel {n}"),
+        (false, None) => "Följesedel (utkast)".to_string(),
+    };
+
+    c.text("F2", 18.0, 50.0, 790.0, &foretag.namn);
+    c.text("F2", 16.0, 380.0, 790.0, &rubrik);
+    c.text(
+        "F1",
+        10.0,
+        380.0,
+        770.0,
+        &format!("Datum: {}", dok.datum.as_deref().unwrap_or("-")),
+    );
+    if ar_offert {
+        c.text(
+            "F1",
+            10.0,
+            380.0,
+            756.0,
+            &format!("Giltig till: {}", dok.giltig_till.as_deref().unwrap_or("-")),
+        );
+    } else if !dok.fraktsatt.is_empty() {
+        c.text("F1", 10.0, 380.0, 756.0, &format!("Fraktsätt: {}", dok.fraktsatt));
+    }
+
+    c.text("F2", 10.0, 50.0, 730.0, "Kund");
+    c.text("F1", 10.0, 50.0, 716.0, &kund.namn);
+    if !dok.leveransadress.is_empty() {
+        c.text("F1", 10.0, 50.0, 702.0, &dok.leveransadress);
+    } else {
+        c.text("F1", 10.0, 50.0, 702.0, &kund.adress);
+        c.text("F1", 10.0, 50.0, 688.0, format!("{} {}", kund.postnr, kund.ort).trim());
+    }
+
+    let mut y = 640.0;
+    c.text("F2", 10.0, 50.0, y, "Beskrivning");
+    c.text("F2", 10.0, 340.0, y, "Antal");
+    if ar_offert {
+        c.text("F2", 10.0, 410.0, y, "Moms");
+        c.text("F2", 10.0, 470.0, y, "Belopp (kr)");
+    }
+    y -= 6.0;
+    c.hline(50.0, 545.0, y);
+    y -= 16.0;
+
+    let mut netto_sum = Ore::ZERO;
+    let mut moms_sum = Ore::ZERO;
+    for r in rader {
+        c.text("F1", 10.0, 50.0, y, &r.beskrivning);
+        let antal = format!("{:.2} {}", r.antal_tusendelar as f64 / 1000.0, r.enhet);
+        c.text("F1", 10.0, 340.0, y, antal.trim());
+        if ar_offert {
+            let rad_netto = Ore(avrunda_kvot(
+                i128::from(r.antal_tusendelar) * i128::from(r.apris_ore),
+                1000,
+            ));
+            let rad_moms = Ore(avrunda_kvot(
+                i128::from(rad_netto.raw()) * i128::from(r.momssats),
+                100,
+            ));
+            netto_sum += rad_netto;
+            moms_sum += rad_moms;
+            c.text("F1", 10.0, 410.0, y, &format!("{} %", r.momssats));
+            c.text("F1", 10.0, 470.0, y, &rad_netto.kr());
+        }
+        y -= 16.0;
+    }
+
+    if ar_offert {
+        let total = netto_sum + moms_sum;
+        y -= 6.0;
+        c.hline(340.0, 545.0, y);
+        y -= 16.0;
+        c.text("F1", 10.0, 340.0, y, "Netto:");
+        c.text("F1", 10.0, 470.0, y, &format!("{} kr", netto_sum.kr()));
+        y -= 15.0;
+        c.text("F1", 10.0, 340.0, y, "Moms:");
+        c.text("F1", 10.0, 470.0, y, &format!("{} kr", moms_sum.kr()));
+        y -= 17.0;
+        c.text("F2", 11.0, 340.0, y, "Totalt:");
+        c.text("F2", 11.0, 470.0, y, &format!("{} kr", total.kr()));
+    } else if !dok.kolli.is_empty() || !dok.vikt.is_empty() {
+        y -= 12.0;
+        c.text(
+            "F1",
+            10.0,
+            50.0,
+            y,
+            &format!("Kolli: {}   Vikt: {}", dok.kolli, dok.vikt),
+        );
+    }
+
+    c.hline(50.0, 545.0, 60.0);
+    let fot = format!(
+        "{}  |  Org.nr: {}  |  {}",
+        foretag.namn,
+        foretag.orgnr,
         if foretag.f_skatt { "Godkänd för F-skatt" } else { "" }
     );
     c.text("F1", 8.5, 50.0, 45.0, &fot);

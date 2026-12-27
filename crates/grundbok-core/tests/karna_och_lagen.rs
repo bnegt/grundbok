@@ -1436,6 +1436,14 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     .unwrap();
     let regel_id = skapad.result["id"].as_i64().unwrap();
 
+    // Samma regel en gång till ger ett begripligt fel, både när den skapas och när en annan ändras till den
+    let dubblett = bank::skapa_regel(&db, &ctx, "månadsavgift", "ut", 6570, "", "", Ore(9_900)).await;
+    assert!(matches!(dubblett, Err(grundbok_core::Fel::Konflikt(_))), "{dubblett:?}");
+    let annan = bank::skapa_regel(&db, &ctx, "hyra", "ut", 5010, "", "", Ore::ZERO).await.unwrap();
+    let krock = bank::andra_regel(&db, &ctx, annan.id, "månadsavgift", "ut", 6570, "", "", Ore(9_900)).await;
+    assert!(matches!(krock, Err(grundbok_core::Fel::Konflikt(_))), "{krock:?}");
+    bank::ta_bort_regel(&db, &ctx, annan.id).await.unwrap();
+
     // 2. Förslag ska matcha exakt den utgående raden
     let forslag = bank::foresla_fran_regler(&db, ctx.id()).await.unwrap();
     assert_eq!(forslag.len(), 1);

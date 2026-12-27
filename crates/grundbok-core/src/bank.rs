@@ -341,7 +341,6 @@ pub struct BankradForslag {
     pub regel: Regel,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn validera_regel(
     db: &Db,
     foretag_id: i64,
@@ -364,6 +363,15 @@ async fn validera_regel(
         return Err(Fel::regel(format!("Konto {konto} finns inte i kontoplanen")));
     }
     Ok(())
+}
+
+fn regel_finns_redan(e: sqlx::Error) -> Fel {
+    match e.as_database_error() {
+        Some(d) if d.is_unique_violation() => {
+            Fel::konflikt("Det finns redan en regel med samma text, riktning och belopp")
+        }
+        _ => e.into(),
+    }
 }
 
 /// Listar alla standardregler för bankrader i företaget.
@@ -402,7 +410,8 @@ pub async fn skapa_regel(
     .bind(motpart.trim())
     .bind(ore.raw())
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(regel_finns_redan)?;
     let r: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ?")
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
@@ -439,7 +448,8 @@ pub async fn andra_regel(
     .bind(regel_id)
     .bind(ctx.id())
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(regel_finns_redan)?;
     if res.rows_affected() == 0 {
         return Err(Fel::saknas("Regeln finns inte"));
     }

@@ -1066,3 +1066,186 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(ok_body["verifikation"]["skapad_av_id"], uid_aktiv);
 }
+
+#[tokio::test]
+async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Bokför en enkel post under 2025 (skapar räkenskapsår 2025 utan moms)
+    let (st, v_res) = post_cmd(serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2025-05-10",
+            "text": "Kontorsmaterial",
+            "motpart": "Handel AB",
+            "rader": [
+                { "konto": 6110, "ore": 10000 },
+                { "konto": 1930, "ore": -10000 }
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ar_id = v_res["result"]["verifikation"]["ar_id"].as_i64().unwrap();
+
+    // 2. K1 PDF kan alltid genereras
+    let k1_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/closing/k1/pdf?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k1_pdf.status(), StatusCode::OK);
+    let k1_bytes = axum::body::to_bytes(k1_pdf.into_body(), 1024 * 1024).await.unwrap();
+    assert!(k1_bytes.starts_with(b"%PDF-1.4"));
+
+    // 3. Upprätta årsbokslut innan året är stängt -> 400
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "uppratta_arsbokslut",
+        "payload": { "ar_id": ar_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Stäm av bank 1930 per 2025-12-31 och stäng året
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "skapa_avstamning",
+        "payload": {
+            "ar_id": ar_id,
+            "konto": 1930,
+            "datum": "2025-12-31",
+            "bank_ore": -10000
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "arsavslut",
+        "payload": { "ar_id": ar_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Upprätta årsbokslut med U1–U4 -> 201 + verifierbar PDF
+    let (st, stmt_res) = post_cmd(serde_json::json!({
+        "command": "uppratta_arsbokslut",
+        "payload": {
+            "ar_id": ar_id,
+            "upplysningar": {
+                "u1": "Ingen ersättning från näringsfastighet",
+                "u2": "Varulager under 5 000 kr har inte tagits upp"
+            }
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stmt_id = stmt_res["result"]["id"].as_i64().unwrap();
+    assert_eq!(stmt_res["result"]["pdf_sha256"].as_str().unwrap().len(), 64);
+
+    let pdf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/closing/statements/{stmt_id}/pdf"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), StatusCode::OK);
+    let pdf_bytes = axum::body::to_bytes(pdf_resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+
+    // 6. Ladda upp undertecknat exemplar och lås årsbokslutet
+    let boundary = "----grundbok88";
+    let mp_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"undertecknat.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\r\n\
+         %PDF-1.4 signerat\r\n\
+         --{boundary}--\r\n"
+    );
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/receipts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(up.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let uid = up_json["id"].as_i64().unwrap();
+
+    let (st, sign_res) = post_cmd(serde_json::json!({
+        "command": "underteckna_arsbokslut",
+        "payload": { "arsbokslut_id": stmt_id, "underlag_id": uid }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sign_res["result"]["undertecknat_id"], uid);
+
+    // 7. Nytt försök efter undertecknande -> 409 Conflict
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "uppratta_arsbokslut",
+        "payload": { "ar_id": ar_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 8. Systemdokumentation: version 1 -> samma text ger version 1 -> ny text ger version 2
+    let (st, d1) = post_cmd(serde_json::json!({
+        "command": "spara_systemdokumentation",
+        "payload": { "text": "Systemdokumentation v1" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(d1["result"]["version"], 1);
+
+    let (st, d2) = post_cmd(serde_json::json!({
+        "command": "spara_systemdokumentation",
+        "payload": { "text": "Systemdokumentation v2" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(d2["result"]["version"], 2);
+}

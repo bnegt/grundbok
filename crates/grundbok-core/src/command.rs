@@ -208,6 +208,18 @@ pub enum Command {
     Arsavslut {
         ar_id: i64,
     },
+    UpprattaArsbokslut {
+        ar_id: i64,
+        #[serde(default)]
+        upplysningar: Option<crate::arsbokslut::UpplysningarK1>,
+    },
+    UndertecknaArsbokslut {
+        arsbokslut_id: i64,
+        underlag_id: i64,
+    },
+    SparaSystemdokumentation {
+        text: String,
+    },
     BokforBokslutsfordringar {
         ar_id: i64,
     },
@@ -365,6 +377,9 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::UpprattaArsbokslut { .. } => "uppratta_arsbokslut",
+            Self::UndertecknaArsbokslut { .. } => "underteckna_arsbokslut",
+            Self::SparaSystemdokumentation { .. } => "spara_systemdokumentation",
             Self::BokforBokslutsfordringar { .. } => "bokfor_bokslutsfordringar",
             Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
             Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
@@ -425,6 +440,9 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
+            CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
+            CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
             CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
@@ -769,6 +787,21 @@ pub async fn execute_med_filer(
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::UpprattaArsbokslut { ar_id, upplysningar } => {
+            let store = store.ok_or_else(|| Fel::regel("uppratta_arsbokslut kräver tillgång till fillagringen"))?;
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(
+                crate::arsbokslut::uppratta(db, store, ctx, &ar, upplysningar.as_ref()).await?,
+            )?
+        }
+        Command::UndertecknaArsbokslut { arsbokslut_id, underlag_id } => {
+            serde_json::to_value(
+                crate::arsbokslut::koppla_undertecknat(db, ctx, arsbokslut_id, underlag_id).await?,
+            )?
+        }
+        Command::SparaSystemdokumentation { text } => {
+            serde_json::to_value(bokslut::spara_dokumentation(db, ctx, &text).await?)?
         }
         Command::BokforBokslutsfordringar { ar_id } => {
             if dry_run {

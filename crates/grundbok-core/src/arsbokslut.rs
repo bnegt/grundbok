@@ -3,11 +3,16 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
 
+use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::{alla_konton, Rakenskapsar};
+use crate::filstore::FileStore;
+use crate::foretag::{alla_konton, hamta_foretag, Rakenskapsar};
+use crate::k2_ab;
+use crate::pdf;
 use crate::tjanst;
-use crate::types::{avrunda_kvot, Ore, Result};
+use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
 
 const TILLGANGAR: &[&str] = &["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9"];
 const SKULDER: &[&str] = &["B13", "B14", "B15", "B16"];
@@ -21,6 +26,19 @@ pub struct K1KontoPost {
     pub ore: Ore,
 }
 
+/// Tilläggsupplysningar U1–U4 för förenklat årsbokslut (enskild firma, BFNAR 2006:1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpplysningarK1 {
+    #[serde(default)]
+    pub u1: String,
+    #[serde(default)]
+    pub u2: String,
+    #[serde(default)]
+    pub u3: String,
+    #[serde(default)]
+    pub u4: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForenklatArsbokslut {
     pub ar: String,
@@ -28,6 +46,22 @@ pub struct ForenklatArsbokslut {
     pub rutor: BTreeMap<String, i64>,
     pub konton: BTreeMap<String, Vec<K1KontoPost>>,
     pub fel: Vec<String>,
+    #[serde(default)]
+    pub upplysningar: UpplysningarK1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SparatArsbokslut {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub slag: String,
+    pub ar_id: i64,
+    pub rutor: String,
+    pub pdf: String,
+    pub pdf_sha256: String,
+    pub undertecknat_id: Option<i64>,
+    pub skapad: String,
+    pub skapad_av_id: i64,
 }
 
 /// Koppling konto → K1/NE-ruta. `None` betyder att kontot inte får användas i ett förenklat årsbokslut.
@@ -198,5 +232,177 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<ForenklatArsbokslut> 
         rutor,
         konton,
         fel,
+        upplysningar: UpplysningarK1::default(),
     })
+}
+
+/// Upprättar och sparar årsbokslut/årsredovisning för ett stängt räkenskapsår med PDF och SHA-256.
+pub async fn uppratta(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    upplysningar: Option<&UpplysningarK1>,
+) -> Result<SparatArsbokslut> {
+    if ar.foretag_id != ctx.id() {
+        return Err(Fel::saknas("Räkenskapsåret finns inte"));
+    }
+    if !ar.stangt {
+        return Err(Fel::regel(
+            "Räkenskapsåret måste stängas med årsavslut innan årsbokslut kan upprättas.",
+        ));
+    }
+
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let (slag, rutor_json, pdf_bytes) = match foretag.bolagsform() {
+        Bolagsform::Ab => {
+            let k2 = k2_ab::berakna(db, ar).await?;
+            let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
+            ("arsredovisning", serde_json::to_string(&k2)?, bytes)
+        }
+        Bolagsform::Enskild => {
+            let mut k1 = berakna(db, ar).await?;
+            if !k1.fel.is_empty() {
+                return Err(Fel::regel(k1.fel.join(" ")));
+            }
+            if let Some(u) = upplysningar {
+                k1.upplysningar = u.clone();
+            }
+            let bytes = pdf::arsbokslut_pdf(&foretag, &k1)?;
+            ("forenklat", serde_json::to_string(&k1)?, bytes)
+        }
+        Bolagsform::Hb | Bolagsform::Kb => {
+            let mut k1 = berakna(db, ar).await?;
+            if let Some(u) = upplysningar {
+                k1.upplysningar = u.clone();
+            }
+            let bytes = pdf::arsbokslut_pdf(&foretag, &k1)?;
+            ("arsbokslut", serde_json::to_string(&k1)?, bytes)
+        }
+    };
+
+    let rel_path = format!(
+        "foretag_{}/arsbokslut/arsbokslut_{}_{}.pdf",
+        ctx.id(),
+        ar.id,
+        chrono::Utc::now().timestamp_millis()
+    );
+    let sparad = store.write_atomic(&rel_path, &pdf_bytes)?;
+
+    let mut tx = db.begin_write().await?;
+    let last: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM arsbokslut WHERE foretag_id = ? AND ar_id = ? AND undertecknat_id IS NOT NULL LIMIT 1",
+    )
+    .bind(ctx.id())
+    .bind(ar.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if last.is_some() {
+        return Err(Fel::konflikt(
+            "Årsbokslutet för räkenskapsåret är redan undertecknat och låst.",
+        ));
+    }
+
+    let res = sqlx::query(
+        "INSERT INTO arsbokslut (foretag_id, slag, ar_id, rutor, pdf, pdf_sha256, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(slag)
+    .bind(ar.id)
+    .bind(&rutor_json)
+    .bind(&sparad.rel_path)
+    .bind(&sparad.sha256)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let row: SparatArsbokslut = sqlx::query_as("SELECT * FROM arsbokslut WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Arsbokslut",
+        row.id,
+        "ny",
+        &format!("{slag} {}", ar.etikett()),
+        &serde_json::json!({ "slag": slag, "ar_id": ar.id, "pdf_sha256": row.pdf_sha256 }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Kopplar det uppladdade, undertecknade exemplaret till ett upprättat årsbokslut och låser det.
+pub async fn koppla_undertecknat(
+    db: &Db,
+    ctx: &ForetagCtx,
+    arsbokslut_id: i64,
+    underlag_id: i64,
+) -> Result<SparatArsbokslut> {
+    let mut tx = db.begin_write().await?;
+    let bef: SparatArsbokslut =
+        sqlx::query_as("SELECT * FROM arsbokslut WHERE id = ? AND foretag_id = ?")
+            .bind(arsbokslut_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Årsbokslutet finns inte"))?;
+    if bef.undertecknat_id.is_some() {
+        return Err(Fel::konflikt("Årsbokslutet är redan undertecknat och låst."));
+    }
+
+    let underlag_finns: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if underlag_finns.is_none() {
+        return Err(Fel::saknas("Underlaget finns inte"));
+    }
+
+    sqlx::query("UPDATE arsbokslut SET undertecknat_id = ? WHERE id = ?")
+        .bind(underlag_id)
+        .bind(bef.id)
+        .execute(&mut *tx)
+        .await?;
+    let uppd: SparatArsbokslut = sqlx::query_as("SELECT * FROM arsbokslut WHERE id = ?")
+        .bind(bef.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Arsbokslut",
+        uppd.id,
+        "andrad",
+        "Undertecknat årsbokslut",
+        &serde_json::json!({ "undertecknat_id": underlag_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Listar upprättade årsbokslut för ett företag.
+pub async fn lista(db: &Db, foretag_id: i64) -> Result<Vec<SparatArsbokslut>> {
+    let rows: Vec<SparatArsbokslut> =
+        sqlx::query_as("SELECT * FROM arsbokslut WHERE foretag_id = ? ORDER BY id DESC")
+            .bind(foretag_id)
+            .fetch_all(db.pool())
+            .await?;
+    Ok(rows)
+}
+
+/// Hämtar ett enskilt upprättat årsbokslut.
+pub async fn hamta(db: &Db, foretag_id: i64, id: i64) -> Result<SparatArsbokslut> {
+    sqlx::query_as("SELECT * FROM arsbokslut WHERE id = ? AND foretag_id = ?")
+        .bind(id)
+        .bind(foretag_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Årsbokslutet finns inte"))
 }

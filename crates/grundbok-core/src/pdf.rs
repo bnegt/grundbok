@@ -245,6 +245,24 @@ pub fn arsbokslut_pdf(foretag: &Foretag, k1: &ForenklatArsbokslut) -> Result<Vec
             break;
         }
     }
+
+    let upplysningar = [
+        ("U1", k1.upplysningar.u1.trim()),
+        ("U2", k1.upplysningar.u2.trim()),
+        ("U3", k1.upplysningar.u3.trim()),
+        ("U4", k1.upplysningar.u4.trim()),
+    ];
+    if upplysningar.iter().any(|(_, v)| !v.is_empty()) && y > 90.0 {
+        y -= 10.0;
+        c.text("F2", 11.0, 50.0, y, "Tilläggsupplysningar");
+        y -= 15.0;
+        for (kod, text) in upplysningar {
+            if !text.is_empty() && y >= 50.0 {
+                c.text("F1", 9.5, 50.0, y, &format!("{kod}: {text}"));
+                y -= 14.0;
+            }
+        }
+    }
     Ok(build_single_page_pdf(&c.buf))
 }
 

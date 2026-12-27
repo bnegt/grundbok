@@ -1,6 +1,5 @@
 use chrono::NaiveDate;
 use grundbok_core::arsbokslut;
-use grundbok_core::avlasning::{self, TolkningSvar};
 use grundbok_core::dokument;
 use grundbok_core::faktura::{self, FakturaRad, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
@@ -11,7 +10,6 @@ use grundbok_core::pdf;
 use grundbok_core::planenlig;
 use grundbok_core::reskontra;
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
-use grundbok_core::underlag;
 use grundbok_core::webhooks;
 use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod, Ore};
 
@@ -225,7 +223,7 @@ async fn hb_planenlig_overavskrivning_och_ink4() {
 
 #[tokio::test]
 async fn reskontra_oversikt_dokument_pdf_ai_och_webhooks() {
-    let (db, store, _dir, ctx) = setup(Bolagsform::Enskild, Metod::Faktura).await;
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Enskild, Metod::Faktura).await;
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Storgatan 1", "Göteborg", "556123-4567")
         .await
         .unwrap();
@@ -285,35 +283,6 @@ async fn reskontra_oversikt_dokument_pdf_ai_och_webhooks() {
     assert_eq!(kort.resultat, Ore(100_000));
     let man = oversikt::manadsoversikt(&db, &ar).await.unwrap();
     assert_eq!(man.manader[4].in_ore, Ore(125_000)); // maj = index 4
-
-    // AI-tolkning: spara resultat uppdaterar orört underlag
-    let u = underlag::spara(&db, &store, &ctx, "f.pdf", "application/pdf", b"%PDF-1.4 kvitto")
-        .await
-        .unwrap();
-    let uppd = avlasning::spara_resultat(
-        &db,
-        &ctx,
-        u.id,
-        "lokal",
-        "qwen3-vl",
-        &TolkningSvar {
-            leverantor: "Jula AB".into(),
-            typ: "kvitto".into(),
-            datum: "2025-05-10".into(),
-            forfallodatum: "".into(),
-            valuta: "SEK".into(),
-            total: Some(125.0),
-            moms_total: Some(25.0),
-            beskrivning: "Skruv".into(),
-            kategori: "Förbrukningsmaterial".into(),
-        },
-        &serde_json::json!({"ok": true}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(uppd.status, "klar");
-    assert_eq!(uppd.leverantor, "Jula AB");
-    assert_eq!(uppd.total_ore, Some(12_500));
 
     // HMAC-SHA256 webhook-signering
     let sig = webhooks::hmac_sha256_hex(b"hemlig", b"{\"test\":1}");

@@ -1,0 +1,345 @@
+//! AI-avläsning mot en låtsasserver. Inga anrop lämnar datorn.
+
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use grundbok_core::ai_providers::{Anslutning, Protokoll};
+use grundbok_core::avlasning::{self, las_av_med};
+use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::{reskontra, types, underlag};
+use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
+use serde_json::{json, Value};
+
+struct Miljo {
+    db: Db,
+    store: FileStore,
+    ctx: ForetagCtx,
+    uid: i64,
+    _dir: tempfile::TempDir,
+}
+
+async fn foretag(db: &Db, uid: i64, orgnr: &str, momsregistrerad: bool) -> ForetagCtx {
+    let f = foretag::skapa_foretag(
+        db,
+        uid,
+        NyttForetag {
+            namn: "Snickeri Test".into(),
+            orgnr: orgnr.into(),
+            form: Bolagsform::Enskild,
+            metod: Metod::Faktura,
+            momsregistrerad,
+            momsperiod: momsregistrerad.then(|| "ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    ForetagCtx::new(f.id, Actor::new(uid, "karin", "test"))
+}
+
+async fn miljo(momsregistrerad: bool) -> Miljo {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "karin", "Karin", "k@example.se", "hemligt123").await.unwrap();
+    let ctx = foretag(&db, uid, "559000-0001", momsregistrerad).await;
+    Miljo { db, store, ctx, uid, _dir: dir }
+}
+
+impl Miljo {
+    async fn ladda_upp(&self, data: &[u8]) -> i64 {
+        underlag::spara(&self.db, &self.store, &self.ctx, "kvitto.bin", "application/octet-stream", data)
+            .await
+            .unwrap()
+            .id
+    }
+    async fn las(&self, id: i64, a: &Anslutning) -> grundbok_core::Result<avlasning::Avlasningsresultat> {
+        las_av_med(&self.db, &self.store, &self.ctx, id, a).await
+    }
+    async fn underlag(&self, id: i64) -> underlag::Underlag {
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ?").bind(id).fetch_one(self.db.pool()).await.unwrap()
+    }
+    async fn avlasningar(&self) -> Vec<(String, String, bool, Option<i64>)> {
+        sqlx::query_as("SELECT status, fel, anvand, tokens_in FROM avlasning ORDER BY id")
+            .fetch_all(self.db.pool())
+            .await
+            .unwrap()
+    }
+    async fn bokfor(&self, id: i64) {
+        let dag = types::idag();
+        underlag::bokfor_underlag(
+            &self.db, &self.ctx, id, dag, "Järnia", "Skruv", 5460, Ore(10_000), Ore(2_000), None,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn bild(bredd: u32, hojd: u32) -> Vec<u8> {
+    let mut ut = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(bredd, hojd, image::Rgb([250, 250, 250]))
+        .write_to(&mut ut, image::ImageFormat::Png)
+        .unwrap();
+    ut.into_inner()
+}
+
+/// (huvud, kropp) för varje anrop som kommit in.
+type Anrop = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn server(status: u16, svar: Value, vanta: Duration) -> (String, Anrop) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let anrop: Anrop = Arc::default();
+    let logg = anrop.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = Vec::new();
+            let mut del = [0u8; 65536];
+            let (huvud, start, langd) = loop {
+                let n = s.read(&mut del).unwrap();
+                buf.extend_from_slice(&del[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let huvud = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                    let langd: usize = huvud
+                        .lines()
+                        .find_map(|r| r.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    break (huvud, i + 4, langd);
+                }
+            };
+            while buf.len() < start + langd {
+                let n = s.read(&mut del).unwrap();
+                buf.extend_from_slice(&del[..n]);
+            }
+            logg.lock().unwrap().push((huvud, serde_json::from_slice(&buf[start..]).unwrap()));
+            std::thread::sleep(vanta);
+            let kropp = svar.to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{kropp}",
+                kropp.len()
+            );
+        }
+    });
+    (url, anrop)
+}
+
+fn anslutning(protokoll: Protokoll, url: String) -> Anslutning {
+    let (motor, modell) = match protokoll {
+        Protokoll::Ollama => ("ollama", "qwen3-vl:8b"),
+        Protokoll::OpenAiKompatibel => ("strata", "vision-7b"),
+        Protokoll::Claude => ("claude", "claude-opus-5-6"),
+    };
+    Anslutning {
+        motor: motor.into(),
+        modell: modell.into(),
+        url,
+        protokoll,
+        nyckel: (protokoll == Protokoll::Claude).then(|| "test-nyckel".to_string().into()),
+    }
+}
+
+fn kvitto(andringar: Value) -> Value {
+    let mut k = json!({
+        "leverantor": "Järnia", "typ": "kvitto", "datum": "2026-03-10", "forfallodatum": "",
+        "valuta": "SEK", "total": 125.0, "moms_total": 25.0, "beskrivning": "Skruv",
+        "kategori": "Förbrukningsmaterial (skruv, lim, elmaterial)"
+    });
+    for (f, v) in andringar.as_object().unwrap() {
+        k[f] = v.clone();
+    }
+    k
+}
+
+fn ollama(k: &Value) -> Value {
+    json!({ "message": { "content": k.to_string() }, "done_reason": "stop", "prompt_eval_count": 900, "eval_count": 80 })
+}
+
+fn claude(k: &Value) -> Value {
+    json!({
+        "stop_reason": "end_turn",
+        "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text": k.to_string() }],
+        "usage": { "input_tokens": 1500, "output_tokens": 90 }
+    })
+}
+
+const DIREKT: Duration = Duration::ZERO;
+
+#[tokio::test]
+async fn ollama_fyller_i_ett_forslag_men_bokfor_inget() {
+    let m = miljo(true).await;
+    let svar = kvitto(json!({ "typ": "faktura", "forfallodatum": "2026-04-09" }));
+    let (url, anrop) = server(200, ollama(&svar), DIREKT);
+    let id = m.ladda_upp(&bild(3000, 1500)).await;
+    let r = m.las(id, &anslutning(Protokoll::Ollama, url)).await.unwrap();
+
+    assert!(r.anvand);
+    assert_eq!(r.kontoforslag, Some(5460));
+    let u = m.underlag(id).await;
+    assert_eq!((u.status.as_str(), u.leverantor.as_str()), ("klar", "Järnia"));
+    assert_eq!((u.total_ore, u.moms_ore), (Some(12_500), 2_500));
+    assert_eq!(u.forfallodatum.as_deref(), Some("2026-04-09"));
+    assert_eq!(u.konto_id, None, "kontot väljs av en person");
+    assert_eq!(u.varningar, "[]");
+    assert_eq!(m.avlasningar().await, [("klar".to_string(), String::new(), true, Some(900))]);
+
+    let (antal,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation").fetch_one(m.db.pool()).await.unwrap();
+    assert_eq!(antal, 0);
+    let skuld = reskontra::reskontra(&m.db, m.ctx.id(), "leverantor", types::idag()).await.unwrap();
+    assert_eq!(skuld.summa, Ore::ZERO, "en tolkad faktura är ingen skuld förrän den bokförs");
+
+    let anrop = anrop.lock().unwrap();
+    assert!(anrop[0].0.starts_with("post /api/chat"));
+    let b64 = anrop[0].1["messages"][0]["images"][0].as_str().unwrap();
+    let skickad = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let skickad = image::load_from_memory(&skickad).unwrap();
+    assert_eq!((skickad.width(), skickad.height()), (2200, 1100));
+}
+
+#[tokio::test]
+async fn claude_laser_pdf_och_hoppar_over_tankeblocket() {
+    let m = miljo(true).await;
+    let (url, anrop) = server(200, claude(&kvitto(json!({}))), DIREKT);
+    let id = m.ladda_upp(b"%PDF-1.4 kvitto").await;
+    m.las(id, &anslutning(Protokoll::Claude, url)).await.unwrap();
+    assert_eq!(m.underlag(id).await.total_ore, Some(12_500));
+    assert_eq!(m.avlasningar().await[0].3, Some(1500));
+
+    let anrop = anrop.lock().unwrap();
+    let (huvud, kropp) = &anrop[0];
+    assert!(huvud.starts_with("post /v1/messages") && huvud.contains("x-api-key: test-nyckel"));
+    assert_eq!(kropp["messages"][0]["content"][0]["type"], "document");
+    assert_eq!(kropp["output_config"]["format"]["type"], "json_schema");
+}
+
+#[tokio::test]
+async fn openai_kompatibel_server_fungerar() {
+    let m = miljo(true).await;
+    let svar = json!({
+        "choices": [{ "finish_reason": "stop", "message": { "content": kvitto(json!({})).to_string() } }],
+        "usage": { "prompt_tokens": 700, "completion_tokens": 60 }
+    });
+    let (url, anrop) = server(200, svar, DIREKT);
+    let id = m.ladda_upp(&bild(80, 40)).await;
+    m.las(id, &anslutning(Protokoll::OpenAiKompatibel, url)).await.unwrap();
+    assert_eq!(m.underlag(id).await.leverantor, "Järnia");
+    let anrop = anrop.lock().unwrap();
+    assert!(anrop[0].0.starts_with("post /v1/chat/completions"));
+    let bild = anrop[0].1["messages"][0]["content"][0]["image_url"]["url"].as_str().unwrap();
+    assert!(bild.starts_with("data:image/jpeg;base64,"));
+}
+
+#[tokio::test]
+async fn misslyckat_anrop_gors_inte_om_och_ror_inte_underlaget() {
+    let avbojt = json!({ "stop_reason": "refusal", "content": [], "usage": { "input_tokens": 1500 } });
+    let kapat = json!({ "stop_reason": "max_tokens", "content": [{ "type": "text", "text": "{\"lever" }] });
+    for (status, svar) in [(500, json!({ "error": { "message": "fel" } })), (200, avbojt), (200, kapat)] {
+        let m = miljo(true).await;
+        let (url, anrop) = server(status, svar, DIREKT);
+        let id = m.ladda_upp(b"%PDF-1.4 kvitto").await;
+        let a = anslutning(Protokoll::Claude, url);
+        assert!(m.las(id, &a).await.is_err());
+        assert_eq!(anrop.lock().unwrap().len(), 1, "betalda anrop körs aldrig om");
+        let u = m.underlag(id).await;
+        assert_eq!((u.status.as_str(), u.total_ore, u.tolkning), ("ny", None, None));
+        let rader = m.avlasningar().await;
+        assert!(rader[0].0 == "fel" && !rader[0].1.is_empty() && !rader[0].1.contains("test-nyckel"));
+        // Användaren kan själv försöka igen
+        assert!(m.las(id, &a).await.is_err());
+        assert_eq!(anrop.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn otillatna_underlag_skickas_aldrig() {
+    let m = miljo(true).await;
+    let (url, anrop) = server(200, ollama(&kvitto(json!({}))), DIREKT);
+    let a = anslutning(Protokoll::Ollama, url);
+
+    let pdf = m.ladda_upp(b"%PDF-1.4 kvitto").await;
+    assert!(matches!(m.las(pdf, &a).await, Err(Fel::Regel(_))), "lokala modeller läser inte PDF");
+    let text = m.ladda_upp(b"bara text").await;
+    assert!(m.las(text, &a).await.is_err());
+
+    let bokford = m.ladda_upp(&bild(20, 20)).await;
+    m.bokfor(bokford).await;
+    assert!(matches!(m.las(bokford, &a).await, Err(Fel::Konflikt(_))));
+
+    let annat = foretag(&m.db, m.uid, "559000-0002", true).await;
+    let mitt = m.ladda_upp(&bild(30, 30)).await;
+    assert!(matches!(las_av_med(&m.db, &m.store, &annat, mitt, &a).await, Err(Fel::Saknas(_))));
+    assert!(anrop.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn samtidiga_avlasningar_och_bokforing_under_tiden() {
+    let m = miljo(true).await;
+    let (url, anrop) = server(200, ollama(&kvitto(json!({ "leverantor": "Fel AB" }))), Duration::from_millis(600));
+    let a = anslutning(Protokoll::Ollama, url);
+    let id = m.ladda_upp(&bild(20, 20)).await;
+    let (forsta, (andra, ())) = tokio::join!(m.las(id, &a), async {
+        for _ in 0..1000 {
+            if !anrop.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let andra = m.las(id, &a).await;
+        (andra, m.bokfor(id).await)
+    });
+    assert!(matches!(andra, Err(Fel::Konflikt(_))), "samma underlag läses bara av en gång åt gången");
+    assert_eq!(anrop.lock().unwrap().len(), 1);
+    assert!(!forsta.unwrap().anvand);
+    let u = m.underlag(id).await;
+    assert_eq!((u.status.as_str(), u.leverantor.as_str()), ("bokford", "Järnia"), "bokfört underlag ändras inte");
+}
+
+#[tokio::test]
+async fn avbruten_avlasning_sparrar_inte_for_alltid() {
+    let m = miljo(true).await;
+    let (url, _) = server(200, ollama(&kvitto(json!({}))), DIREKT);
+    let a = anslutning(Protokoll::Ollama, url);
+    let id = m.ladda_upp(&bild(20, 20)).await;
+    let lagg_in = |minuter: &'static str| {
+        sqlx::query(
+            "INSERT INTO avlasning (foretag_id, underlag_id, filnamn, sha256, motor, modell, satt, skapad_av_id, skapad) \
+             SELECT foretag_id, id, filnamn, sha256, 'ollama', 'm', 'en', skapad_av_id, \
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) FROM underlag WHERE id = ?",
+        )
+        .bind(minuter)
+        .bind(id)
+        .execute(m.db.pool())
+    };
+    lagg_in("-20 minutes").await.unwrap();
+    m.las(id, &a).await.unwrap();
+    lagg_in("-5 minutes").await.unwrap();
+    assert!(matches!(m.las(id, &a).await, Err(Fel::Konflikt(_))));
+}
+
+#[tokio::test]
+async fn orimliga_uppgifter_fylls_inte_i() {
+    let fall = [
+        // (momsregistrerad, ändring, total, moms, fält som varnas)
+        (true, json!({ "valuta": "EUR", "total": 100.0, "moms_total": 20.0 }), None, 0, vec!["total"]),
+        (true, json!({ "total": null }), None, 0, vec!["total"]),
+        (true, json!({ "total": 1e300 }), None, 0, vec!["total"]),
+        (true, json!({ "moms_total": 100.0 }), Some(12_500), 0, vec!["moms"]),
+        (true, json!({ "datum": "2026-13-45" }), Some(12_500), 2_500, vec!["datum"]),
+        (false, json!({}), Some(12_500), 0, vec![]),
+    ];
+    for (momsregistrerad, andring, total, moms, varnade) in fall {
+        let m = miljo(momsregistrerad).await;
+        let (url, _) = server(200, ollama(&kvitto(andring.clone())), DIREKT);
+        let id = m.ladda_upp(&bild(20, 20)).await;
+        let u = m.las(id, &anslutning(Protokoll::Ollama, url)).await.unwrap().underlag;
+        assert_eq!((u.total_ore, u.moms_ore), (total, moms), "{andring}");
+        let varningar: Vec<(String, String)> = serde_json::from_str(&u.varningar).unwrap();
+        let falt: Vec<&str> = varningar.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(falt, varnade, "{andring}");
+    }
+}

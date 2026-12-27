@@ -570,7 +570,7 @@ async fn dispatch_command(
         }
     }
 
-    let exec_res = command::execute(&state.db, &state.moduler, &ctx, cmd, dry_run).await;
+    let exec_res = command::execute_med_filer(&state.db, Some(&state.store), &state.moduler, &ctx, cmd, dry_run).await;
     let resp = match exec_res {
         Ok(r) => r,
         Err(e) => {
@@ -627,7 +627,11 @@ async fn kor_kommando_ep(
 ) -> ApiResult<(StatusCode, Json<CommandResponse>)> {
     let cmd: Command = serde_json::from_value(raw)
         .map_err(|e| Fel::regel(format!("Ogiltigt kommando eller fält: {e}")))?;
-    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, q.dry_run).await?;
+    // Körs klart även om klienten kopplar ner, så att ett betalt AI-svar sparas och nyckeln inte blir hängande.
+    let (status, resp) =
+        tokio::spawn(async move { dispatch_command(&state, &headers, company_id, cmd, q.dry_run).await })
+            .await
+            .map_err(|_| Fel::regel("Kommandot avbröts av ett internt fel"))??;
     Ok((status, Json(resp)))
 }
 

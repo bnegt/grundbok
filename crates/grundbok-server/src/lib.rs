@@ -1,6 +1,7 @@
 //! Grundbok HTTP-API-tjänst (Axum + OpenAPI 3.1 + säkerhetshärdning + realtids-SSE).
 
 pub mod events;
+pub mod webb;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -58,6 +59,8 @@ pub struct AppState {
     /// Lokal start-token (används i `--local` eller som tjänstetoken för betrodda klienter).
     pub service_token_hash: String,
     pub local_mode: bool,
+    /// Inloggade webbläsare.
+    pub sessioner: webb::Sessioner,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -214,6 +217,10 @@ fn default_version() -> String {
         lista_kommandon_ep,
         kor_kommando_ep,
         skapa_anvandare_ep,
+        webb::hamta_session_ep,
+        webb::logga_in_ep,
+        webb::logga_ut_ep,
+        webb::forsta_start_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
@@ -282,6 +289,11 @@ fn default_version() -> String {
         GodkannReq,
         SkapaWebhookReq,
         RegistreraModulReq,
+        webb::SessionSvar,
+        webb::SessionAnvandare,
+        webb::SessionForetag,
+        webb::LoggaInReq,
+        webb::ForstaStartReq,
     ))
 )]
 pub struct ApiDoc;
@@ -330,13 +342,20 @@ async fn local_origin_guard(
     next.run(req).await
 }
 
-/// Vem som anropar: betrodd klient med tjänstetoken, eller en API-nyckel för ett visst företag.
+/// Vem som anropar: betrodd klient med tjänstetoken, en API-nyckel för ett visst företag, eller en användare
+/// som har loggat in i webbklienten.
 enum Inloggad {
     Tjanst,
     Nyckel { foretag_id: i64, actor: Actor, ratter: Vec<String> },
+    Session(Actor),
 }
 
 async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        if let Some(actor) = webb::session_actor(state, headers).await? {
+            return Ok(Inloggad::Session(actor));
+        }
+    }
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -432,6 +451,13 @@ async fn authenticate(
             krav_ratt(&ratter, kravd_ratt)?;
             Ok(ForetagCtx::new(company_id, actor))
         }
+        Inloggad::Session(actor) => {
+            let ratter = webb::ratter(state, company_id, actor.user_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Du har inte tillgång till företaget"))?;
+            krav_ratt(&ratter, kravd_ratt)?;
+            Ok(ForetagCtx::new(company_id, actor))
+        }
     }
 }
 
@@ -504,6 +530,9 @@ async fn skapa_anvandare_ep(
             krav_ratt(&ratter, "admin")?;
             (actor, Some(foretag_id))
         }
+        Inloggad::Session(_) => {
+            return Err(Fel::obehorig("Fler användare skapas med tjänstetoken eller en API-nyckel").into());
+        }
     };
     let id = foretag::skapa_anvandare(&state.db, &req.anvandarnamn, &req.namn, &req.epost, &req.losenord).await?;
     // Ändringsloggen hör till ett företag. Med tjänstetoken finns inget, så då hamnar uppgiften i serverloggen.
@@ -531,6 +560,12 @@ async fn skapa_foretag_ep(
             krav_ratt(&ratter, "admin")?;
             if req.user_id != actor.user_id {
                 return Err(Fel::obehorig("Med en API-nyckel kan företaget bara skapas åt nyckelns egen användare").into());
+            }
+            actor
+        }
+        Inloggad::Session(actor) => {
+            if req.user_id != actor.user_id || !webb::far_skapa_foretag(&state, actor.user_id).await? {
+                return Err(Fel::obehorig("Bara en administratör kan skapa ett nytt företag, och bara åt sig själv").into());
             }
             actor
         }
@@ -913,11 +948,19 @@ async fn ladda_ner_underlag_ep(
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let (u, bytes) = underlag::hamta_fil(&state.db, &state.store, ctx.id(), receipt_id).await?;
-    let disp = format!("inline; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
+    // Filtypen kommer från den som laddade upp. En webbsida som visades härifrån skulle kunna göra anrop som den
+    // inloggade användaren, så bara bilder och PDF visas i webbläsaren. Resten laddas ner.
+    let visas = matches!(
+        u.mime.as_str(),
+        "application/pdf" | "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/heic"
+    );
+    let satt = if visas { "inline" } else { "attachment" };
+    let disp = format!("{satt}; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
     Ok((
         [
             (header::CONTENT_TYPE, u.mime),
             (header::CONTENT_DISPOSITION, disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         bytes,
     )
@@ -2082,6 +2125,8 @@ async fn events_sse_ep(
 /// Bygger hela Axum-routern med säkerhetsmiddleware och storleksgränser.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/", get(webb::startsida))
+        .route("/webb/{fil}", get(webb::webbfil))
         .route("/health", get(health))
         .route("/openapi.json", get(openapi_json))
         .route("/docs", get(docs_html))
@@ -2089,6 +2134,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/commands", post(kor_kommando_ep))
         .route("/api/v1/companies/{company_id}/events", get(events_sse_ep))
         .route("/api/v1/auth/users", post(skapa_anvandare_ep))
+        .route(
+            "/api/v1/auth/session",
+            get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
+        )
+        .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))
@@ -2195,6 +2245,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/companies/{company_id}/ai/discover", get(ai_discover_ep))
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
+        .layer(middleware::from_fn(webb::sessionsskydd))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
         .with_state(state)
 }

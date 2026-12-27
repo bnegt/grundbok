@@ -133,11 +133,41 @@ pub async fn skapa_anvandare(
     epost: &str,
     losenord: &str,
 ) -> Result<i64> {
+    spara_anvandare(db, anvandarnamn, namn, epost, losenord, false).await
+}
+
+/// Som [`skapa_anvandare`], men bara om det inte finns någon användare än.
+pub async fn skapa_forsta_anvandare(
+    db: &Db,
+    anvandarnamn: &str,
+    namn: &str,
+    epost: &str,
+    losenord: &str,
+) -> Result<i64> {
+    spara_anvandare(db, anvandarnamn, namn, epost, losenord, true).await
+}
+
+async fn spara_anvandare(
+    db: &Db,
+    anvandarnamn: &str,
+    namn: &str,
+    epost: &str,
+    losenord: &str,
+    bara_forsta: bool,
+) -> Result<i64> {
     let uname = anvandarnamn.trim();
     if uname.is_empty() {
         return Err(Fel::regel("Ange ett användarnamn"));
     }
     let hash = hash_password(losenord)?;
+    let mut tx = db.begin_write().await?;
+    if bara_forsta {
+        let (finns,): (bool,) =
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM anvandare)").fetch_one(&mut *tx).await?;
+        if finns {
+            return Err(Fel::konflikt("Det finns redan en användare. Logga in i stället."));
+        }
+    }
     let res = sqlx::query(
         "INSERT INTO anvandare (anvandarnamn, namn, epost, losenord_hash, aktiv) VALUES (?, ?, ?, ?, 1)",
     )
@@ -145,7 +175,7 @@ pub async fn skapa_anvandare(
     .bind(namn.trim())
     .bind(epost.trim())
     .bind(hash)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if e.to_string().contains("UNIQUE") {
@@ -154,6 +184,7 @@ pub async fn skapa_anvandare(
             Fel::Databas(e)
         }
     })?;
+    tx.commit().await?;
     Ok(res.last_insert_rowid())
 }
 

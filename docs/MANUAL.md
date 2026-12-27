@@ -43,6 +43,15 @@ Vid start skriver servern ut:
 
 Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas automatiskt i `--data-dir`.
 
+### Använda Grundbok i webbläsaren
+
+Öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
+
+- Än så länge visar webbklienten översikten. Bokföring, fakturor och bank görs genom API:et tills de sidorna finns.
+- Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
+- Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
+- Glömt lösenord går inte att återställa i webbläsaren än.
+
 ### Prova med ett demoföretag
 
 ```bash
@@ -52,7 +61,8 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
 
 - Demon har ett avslutat år och innevarande år fram till i dag, med fakturor, kvitton, bankrader, moms, en inventarie och ett årsbokslut. Allt är påhittat.
 - Den ligger i `./demo-data`, eller i katalogen du anger med `--demo-dir`, skild från din egen bokföring. `--demo` går inte att kombinera med `--data-dir`.
-- Företaget har id 1. Skicka `X-Actor-Id: 1` när du ändrar något. Demoanvändaren heter `demo` med lösenordet `demo-grundbok`.
+- Logga in i webbläsaren med `demo` och lösenordet `demo-grundbok`.
+- Företaget har id 1. Skicka `X-Actor-Id: 1` när du ändrar något genom API:et.
 - Innevarande år fylls inte på av sig självt. Återställ demon för att få den aktuell.
 - Återställningen tar bara bort databasen och filerna i en katalog som innehåller `GRUNDBOK-DEMO.txt`. En katalog med annat innehåll nekas.
 
@@ -93,7 +103,8 @@ Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPriv
 
 - **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
 - **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
-- **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma.
+- **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut.
+- **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma. Bara bilder och PDF visas i webbläsaren, andra filtyper laddas ner.
 - **AI-nycklar:** Anthropic-nyckeln hanteras via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
 - **Webhooks:** Alla utgående webhooks signeras med HMAC-SHA256 i headern `X-Grundbok-Signature: sha256=<hex>`.
 
@@ -101,10 +112,11 @@ Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPriv
 
 ## 4. Kom igång med HTTP-API:et
 
-Alla adresser utom `/health`, `/docs`, `/openapi.json` och `GET /api/v1/commands` kräver headern:
+Alla adresser utom webbklienten (`/` och `/webb/`), inloggningen, `/health`, `/docs`, `/openapi.json` och `GET /api/v1/commands` kräver headern:
 ```http
 Authorization: Bearer <din-token-eller-api-nyckel>
 ```
+Webbklienten använder i stället en sessionscookie: `POST /api/v1/auth/session` loggar in, `GET` visar vem som är inloggad och `DELETE` loggar ut. `POST /api/v1/auth/setup` skapar den första användaren.
 
 ### Steg 1: Skapa användare och företag
 ```bash

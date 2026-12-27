@@ -153,7 +153,7 @@ pub(crate) async fn uppdatera_betalstatus_tx(
     } else {
         reglerat > 0 && total.is_some_and(|t| reglerat < t)
     };
-    sqlx::query("UPDATE underlag SET status = ? WHERE id = ? AND foretag_id = ?")
+    sqlx::query("UPDATE underlag SET status = ? WHERE id = ? AND foretag_id = ? AND status <> 'bilaga'")
         .bind(if aterstar { "obetald" } else { "bokford" })
         .bind(underlag_id)
         .bind(foretag_id)
@@ -511,6 +511,9 @@ pub async fn betala_leverantorsfaktura(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    if u.status == "bilaga" {
+        return Err(Fel::regel("Underlaget är markerat som bilaga. Spara uppgifterna först."));
+    }
 
     let bank_konto =
         valj_bankkonto_tx(&mut tx, ctx.id(), bankrad_id, bankkonto, datum, -belopp).await?;

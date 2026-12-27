@@ -452,7 +452,8 @@ pub async fn las_av_med(
         anvand = sqlx::query(
             "UPDATE underlag SET status = 'klar', leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, \
              moms_ore = ?, valuta = ?, beskrivning = ?, tolkning = ?, varningar = ? \
-             WHERE id = ? AND foretag_id = ? AND status <> 'bokford' \
+             WHERE id = ? AND foretag_id = ? AND status IN ('ny', 'klar') \
+               AND EXISTS (SELECT 1 FROM avlasning a WHERE a.id = ? AND a.status = 'vantar') \
                AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.underlag_id = underlag.id AND k.makulerad = 0)",
         )
         .bind(&f.leverantor)
@@ -466,6 +467,7 @@ pub async fn las_av_med(
         .bind(serde_json::to_string(&f.varningar)?)
         .bind(underlag_id)
         .bind(ctx.id())
+        .bind(avlasning_id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -515,6 +517,11 @@ async fn paborja(db: &Db, ctx: &ForetagCtx, underlag_id: i64, a: &Anslutning) ->
         .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
     if u.status == "bokford" {
         return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    if !matches!(u.status.as_str(), "ny" | "klar") {
+        return Err(Fel::konflikt(
+            "Underlaget är redan godkänt eller markerat som bilaga. Spara uppgifterna på nytt för att läsa av det igen.",
+        ));
     }
     underlag::kontrollera_ej_kopplat(&mut tx, u.id).await?;
     // En avläsning som avbröts av en omstart ska inte spärra underlaget för alltid.

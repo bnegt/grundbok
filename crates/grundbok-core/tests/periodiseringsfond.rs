@@ -86,3 +86,58 @@ async fn forlust_ger_inget_utrymme() {
     let ar = hamta_ar(&db, v.verifikation.ar_id).await;
     assert!(ab::bokfor_periodiseringsfond(&db, &ctx, &ar, Ore(100)).await.is_err());
 }
+
+/// Vinst 100 000 kr varje år. Avsätter 20 000 kr för 2024 och returnerar åren 2024 och 2025.
+async fn fond_fran_2024(db: &Db, ctx: &ForetagCtx) -> (Rakenskapsar, Rakenskapsar) {
+    let vinst = [(1930, 10_000_000), (3001, -10_000_000)];
+    let v24 = bokfor(db, ctx, dag(2024, 5, 1), &vinst).await;
+    let ar24 = hamta_ar(db, v24.verifikation.ar_id).await;
+    ab::bokfor_periodiseringsfond(db, ctx, &ar24, Ore(2_000_000)).await.unwrap();
+    let v25 = bokfor(db, ctx, dag(2025, 5, 1), &vinst).await;
+    (ar24, hamta_ar(db, v25.verifikation.ar_id).await)
+}
+
+#[tokio::test]
+async fn aterforing_kontrollerar_kvarvarande_saldo_och_fungerar_via_kommando() {
+    let (db, ctx) = setup().await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+    let (_, ar) = fond_fran_2024(&db, &ctx).await;
+    let via_kommando = async |belopp: i64| {
+        let cmd = grundbok_core::command::Command::AbAterforPeriodiseringsfond {
+            ar_id: ar.id,
+            belopp: Ore(belopp),
+        };
+        grundbok_core::command::execute(&db, &moduler, &ctx, cmd, false).await
+    };
+
+    assert!(via_kommando(2_000_100).await.is_err(), "återföring över kvarvarande saldo ska nekas");
+    via_kommando(1_500_000).await.unwrap();
+    assert!(via_kommando(600_000).await.is_err(), "bara 5 000 kr är kvar");
+    via_kommando(500_000).await.unwrap();
+    let ub = tjanst::utgaende(&db, &ar).await.unwrap();
+    assert_eq!(ub.get(&2110).copied().unwrap_or(Ore::ZERO), Ore::ZERO);
+}
+
+#[tokio::test]
+async fn arets_egen_avsattning_kan_inte_aterforas() {
+    let (db, ctx) = setup().await;
+    let (_, ar25) = fond_fran_2024(&db, &ctx).await;
+    ab::bokfor_periodiseringsfond(&db, &ctx, &ar25, Ore(1_000_000)).await.unwrap();
+    // Annars höjer återföringen underlaget, så att mer än 25 % går att sätta av
+    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_100)).await.is_err());
+    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_000)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fond_som_aterforts_ett_senare_ar_kan_inte_aterforas_igen() {
+    let (db, ctx) = setup().await;
+    let ar23 = bokfor(&db, &ctx, dag(2023, 5, 1), &[(1930, 10_000_000), (3001, -10_000_000)]).await;
+    let ar23 = hamta_ar(&db, ar23.verifikation.ar_id).await;
+    ab::bokfor_periodiseringsfond(&db, &ctx, &ar23, Ore(1_000_000)).await.unwrap();
+    let v24 = bokfor(&db, &ctx, dag(2024, 5, 1), &[(1930, 100), (3001, -100)]).await;
+    let ar24 = hamta_ar(&db, v24.verifikation.ar_id).await;
+    let v25 = bokfor(&db, &ctx, dag(2025, 5, 1), &[(1930, 100), (3001, -100)]).await;
+    let ar25 = hamta_ar(&db, v25.verifikation.ar_id).await;
+    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(1_000_000)).await.unwrap();
+    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar24, Ore(1_000_000)).await.is_err());
+}

@@ -335,6 +335,185 @@ pub async fn bokfor_bankrad(
     Ok(ver)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BankradForslag {
+    pub bankrad: Banktransaktion,
+    pub regel: Regel,
+}
+
+async fn validera_regel(
+    db: &Db,
+    foretag_id: i64,
+    innehaller: &str,
+    riktning: &str,
+    konto: u16,
+    ore: Ore,
+) -> Result<()> {
+    if innehaller.trim().is_empty() {
+        return Err(Fel::regel("Ange text som bankraden ska innehålla"));
+    }
+    if !matches!(riktning, "ut" | "in") {
+        return Err(Fel::regel("Riktning måste vara 'ut' eller 'in'"));
+    }
+    if ore.raw() < 0 {
+        return Err(Fel::regel("Belopp på regel får inte vara negativt (ange 0 för valfritt belopp)"));
+    }
+    let konton = crate::foretag::alla_konton(db, foretag_id).await?;
+    if !konton.contains_key(&konto) {
+        return Err(Fel::regel(format!("Konto {konto} finns inte i kontoplanen")));
+    }
+    Ok(())
+}
+
+fn regel_finns_redan(e: sqlx::Error) -> Fel {
+    match e.as_database_error() {
+        Some(d) if d.is_unique_violation() => {
+            Fel::konflikt("Det finns redan en regel med samma text, riktning och belopp")
+        }
+        _ => e.into(),
+    }
+}
+
+/// Listar alla standardregler för bankrader i företaget.
+pub async fn lista_regler(db: &Db, foretag_id: i64) -> Result<Vec<Regel>> {
+    let rows: Vec<Regel> =
+        sqlx::query_as("SELECT * FROM regel WHERE foretag_id = ? ORDER BY id")
+            .bind(foretag_id)
+            .fetch_all(db.pool())
+            .await?;
+    Ok(rows)
+}
+
+/// Skapar en standardregel för bankrader.
+#[allow(clippy::too_many_arguments)]
+pub async fn skapa_regel(
+    db: &Db,
+    ctx: &ForetagCtx,
+    innehaller: &str,
+    riktning: &str,
+    konto: u16,
+    namn: &str,
+    motpart: &str,
+    ore: Ore,
+) -> Result<Regel> {
+    validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
+    let mut tx = db.begin_write().await?;
+    let res = sqlx::query(
+        "INSERT INTO regel (foretag_id, innehaller, riktning, konto_id, namn, motpart, ore) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(innehaller.trim())
+    .bind(riktning)
+    .bind(i64::from(konto))
+    .bind(namn.trim())
+    .bind(motpart.trim())
+    .bind(ore.raw())
+    .execute(&mut *tx)
+    .await
+    .map_err(regel_finns_redan)?;
+    let r: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(r)
+}
+
+/// Ändrar en befintlig standardregel.
+#[allow(clippy::too_many_arguments)]
+pub async fn andra_regel(
+    db: &Db,
+    ctx: &ForetagCtx,
+    regel_id: i64,
+    innehaller: &str,
+    riktning: &str,
+    konto: u16,
+    namn: &str,
+    motpart: &str,
+    ore: Ore,
+) -> Result<Regel> {
+    validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
+    let mut tx = db.begin_write().await?;
+    let res = sqlx::query(
+        "UPDATE regel SET innehaller = ?, riktning = ?, konto_id = ?, namn = ?, motpart = ?, ore = ? \
+         WHERE id = ? AND foretag_id = ?",
+    )
+    .bind(innehaller.trim())
+    .bind(riktning)
+    .bind(i64::from(konto))
+    .bind(namn.trim())
+    .bind(motpart.trim())
+    .bind(ore.raw())
+    .bind(regel_id)
+    .bind(ctx.id())
+    .execute(&mut *tx)
+    .await
+    .map_err(regel_finns_redan)?;
+    if res.rows_affected() == 0 {
+        return Err(Fel::saknas("Regeln finns inte"));
+    }
+    let r: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ?")
+        .bind(regel_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(r)
+}
+
+/// Tar bort en standardregel.
+pub async fn ta_bort_regel(db: &Db, ctx: &ForetagCtx, regel_id: i64) -> Result<()> {
+    let res = sqlx::query("DELETE FROM regel WHERE id = ? AND foretag_id = ?")
+        .bind(regel_id)
+        .bind(ctx.id())
+        .execute(db.pool())
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(Fel::saknas("Regeln finns inte"));
+    }
+    Ok(())
+}
+
+/// Matchar ohanterade bankrader (`status = 'ny'`) mot företagets standardregler.
+/// Regler med specifikt belopp (`ore > 0`) och längre matchtext har företräde.
+pub async fn foresla_fran_regler(db: &Db, foretag_id: i64) -> Result<Vec<BankradForslag>> {
+    let rader: Vec<Banktransaktion> = sqlx::query_as(
+        "SELECT t.* FROM banktransaktion t \
+         JOIN bankimport i ON i.id = t.imp_id \
+         WHERE i.foretag_id = ? AND t.status = 'ny' \
+         ORDER BY t.datum, t.id",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let mut regler = lista_regler(db, foretag_id).await?;
+    regler.sort_by(|a, b| {
+        (b.ore > 0)
+            .cmp(&(a.ore > 0))
+            .then_with(|| b.innehaller.len().cmp(&a.innehaller.len()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut forslag = Vec::new();
+    for rad in rader {
+        let riktning = if rad.ore < 0 { "ut" } else { "in" };
+        let text_low = rad.text.to_lowercase();
+        let abs_ore = rad.ore.abs();
+        if let Some(regel) = regler.iter().find(|r| {
+            r.riktning == riktning
+                && (r.ore == 0 || r.ore == abs_ore)
+                && text_low.contains(&r.innehaller.to_lowercase())
+        }) {
+            forslag.push(BankradForslag {
+                bankrad: rad,
+                regel: regel.clone(),
+            });
+        }
+    }
+    Ok(forslag)
+}
+
 /// Registrerar en bankavstämning (låst av BFL-trigger efter skapande).
 ///
 /// Det bokförda saldot räknas alltid ut här. Skickar klienten med `vantat_bokfort` måste det

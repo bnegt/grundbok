@@ -1401,3 +1401,86 @@ async fn kreditfaktura_skapas_bokfors_och_nollar_kundfordran() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn bankregler_skapa_andra_foresla_och_ta_bort() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    // Importera två bankrader (en utgift, en inkomst)
+    let rader = bank::tolka_klistrad(
+        "2025-04-10\tSwedbank månadsavgift\t-99,00\t901,00\n\
+         2025-04-12\tInbetalning Kund\t1500,00\t2401,00",
+    )
+    .unwrap();
+    bank::spara_bankimport(&db, &store, &ctx, "bank.txt", 1930, b"raw", &rader, true)
+        .await
+        .unwrap();
+
+    // 1. Skapa bankregel via Command
+    let skapad = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::SkapaBankregel {
+            innehaller: "månadsavgift".into(),
+            riktning: "ut".into(),
+            konto: 6570,
+            namn: "Bankavgift".into(),
+            motpart: "Swedbank".into(),
+            ore: Ore(9_900),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let regel_id = skapad.result["id"].as_i64().unwrap();
+
+    // Samma regel en gång till ger ett begripligt fel, både när den skapas och när en annan ändras till den
+    let dubblett = bank::skapa_regel(&db, &ctx, "månadsavgift", "ut", 6570, "", "", Ore(9_900)).await;
+    assert!(matches!(dubblett, Err(grundbok_core::Fel::Konflikt(_))), "{dubblett:?}");
+    let annan = bank::skapa_regel(&db, &ctx, "hyra", "ut", 5010, "", "", Ore::ZERO).await.unwrap();
+    let krock = bank::andra_regel(&db, &ctx, annan.id, "månadsavgift", "ut", 6570, "", "", Ore(9_900)).await;
+    assert!(matches!(krock, Err(grundbok_core::Fel::Konflikt(_))), "{krock:?}");
+    bank::ta_bort_regel(&db, &ctx, annan.id).await.unwrap();
+
+    // 2. Förslag ska matcha exakt den utgående raden
+    let forslag = bank::foresla_fran_regler(&db, ctx.id()).await.unwrap();
+    assert_eq!(forslag.len(), 1);
+    assert_eq!(forslag[0].regel.id, regel_id);
+    assert_eq!(forslag[0].regel.konto_id, 6570);
+
+    // 3. Ändra regeln till annat konto och valfritt belopp (ore = 0)
+    grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AndraBankregel {
+            regel_id,
+            innehaller: "månadsavgift".into(),
+            riktning: "ut".into(),
+            konto: 6540,
+            namn: "IT/Bank".into(),
+            motpart: "Swedbank".into(),
+            ore: Ore::ZERO,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let forslag2 = bank::foresla_fran_regler(&db, ctx.id()).await.unwrap();
+    assert_eq!(forslag2.len(), 1);
+    assert_eq!(forslag2[0].regel.konto_id, 6540);
+
+    // 4. Ta bort regeln -> inga förslag längre
+    grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::TaBortBankregel { regel_id },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(bank::foresla_fran_regler(&db, ctx.id()).await.unwrap().is_empty());
+}

@@ -136,7 +136,38 @@ pub async fn bokfor_periodiseringsfond(
     .await
 }
 
+/// Tidigare års periodiseringsfonder som inte har återförts, räknat för `ar` och alla senare år.
+///
+/// Årets egen avsättning räknas inte: den ångras med en rättelse. En återföring av den skulle höja
+/// underlaget, så att mer än 25 % gick att sätta av. Senare år räknas med så att samma fond inte
+/// kan återföras både ett senare år och i efterhand ett tidigare.
+async fn kvar_att_aterfora(db: &Db, ar: &Rakenskapsar) -> Result<Ore> {
+    let aren: Vec<Rakenskapsar> =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? AND start >= ? ORDER BY start")
+            .bind(ar.foretag_id)
+            .bind(&ar.start)
+            .fetch_all(db.pool())
+            .await?;
+    let mut minst: Option<Ore> = None;
+    for a in &aren {
+        let fond = -tjanst::ingaende(db, a)
+            .await?
+            .get(&kontoplan::PERIODISERINGSFOND)
+            .copied()
+            .unwrap_or(Ore::ZERO);
+        let aterfort = -tjanst::rorelser(db, a.id, None, None, true)
+            .await?
+            .get(&kontoplan::PFOND_ATERFORING)
+            .copied()
+            .unwrap_or(Ore::ZERO);
+        let kvar = fond - aterfort;
+        minst = Some(minst.map_or(kvar, |m| m.min(kvar)));
+    }
+    Ok(minst.unwrap_or(Ore::ZERO).max(Ore::ZERO))
+}
+
 /// Bokför återföring av periodiseringsfond (2110 debet mot 8819 kredit).
+/// Nekas om beloppet överstiger det som är kvar från tidigare års avsättningar.
 pub async fn aterfor_periodiseringsfond(
     db: &Db,
     ctx: &ForetagCtx,
@@ -146,6 +177,13 @@ pub async fn aterfor_periodiseringsfond(
     krav_ab(db, ctx.id()).await?;
     if belopp.raw() <= 0 {
         return Err(Fel::regel("Återföringen måste vara större än noll"));
+    }
+    let kvar = kvar_att_aterfora(db, ar).await?;
+    if belopp > kvar {
+        return Err(Fel::regel(format!(
+            "Återföringen är för stor. Det finns {} kr kvar från tidigare års periodiseringsfonder (konto 2110).",
+            kvar.kr()
+        )));
     }
     tjanst::bokfor(
         db,

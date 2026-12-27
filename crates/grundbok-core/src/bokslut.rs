@@ -289,6 +289,12 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
     Ok(hinder)
 }
 
+#[derive(Clone, Copy)]
+enum Reskontrapost {
+    Faktura(i64),
+    Underlag(i64),
+}
+
 enum BokslutsPost {
     Kund { faktura_id: i64, ver: NyVerifikation },
     Lev { underlag_id: i64, ver: NyVerifikation },
@@ -426,26 +432,19 @@ async fn samla_obokforda_kontant_poster(
         });
     }
 
-    // 2. Obetalda leverantörsfakturor per bokslutsdagen (även sådana som betalats efter årsskiftet)
-    //    som inte ännu bokförts på 2440.
+    // 2. Leverantörsfakturor som var obetalda på bokslutsdagen och inte bokförts på 2440, även de som betalats sedan dess
     let lev_underlag: Vec<Underlag> = sqlx::query_as(
         "SELECT * FROM underlag \
-         WHERE foretag_id = ? AND ( \
-             (status = 'obetald' AND (datum IS NULL OR datum <= ?)) \
-             OR (status = 'bokford' AND datum IS NOT NULL AND datum <= ? AND EXISTS ( \
-                 SELECT 1 FROM koppling k \
-                 JOIN verifikation v ON v.id = k.verifikation_id \
+         WHERE foretag_id = ?1 AND ( \
+             (status = 'obetald' AND (datum IS NULL OR datum <= ?2)) \
+             OR (status = 'bokford' AND datum <= ?2 AND EXISTS ( \
+                 SELECT 1 FROM koppling k JOIN verifikation v ON v.id = k.verifikation_id \
                  JOIN verifikationrad r ON r.verifikation_id = v.id \
-                 WHERE k.underlag_id = underlag.id AND k.makulerad = 0 \
-                   AND v.kalla <> 'bokslut' AND v.datum > ? \
-                   AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0 \
-             )) \
-         ) \
+                 WHERE k.underlag_id = underlag.id AND k.makulerad = 0 AND v.datum > ?2 \
+                   AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0))) \
          ORDER BY datum, id",
     )
     .bind(foretag_id)
-    .bind(&ar.slut)
-    .bind(&ar.slut)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
     .await?;
@@ -522,80 +521,14 @@ async fn samla_obokforda_kontant_poster(
             ver: NyVerifikation {
                 datum: ar_slut,
                 text: format!("Leverantörsskuld vid bokslut ({motpart})"),
-                motpart: motpart.clone(),
-                hanvisning: u.filnamn.clone(),
+                motpart,
+                hanvisning: u.filnamn,
                 kalla: "bokslut".to_string(),
                 rader: vrader,
                 rattar_id: None,
                 i_last_period: false,
             },
         });
-
-        // Om leverantörsfakturan redan betalats efter årsskiftet (direkt mot kostnad/moms enligt kontantmetoden):
-        // flytta betalningen från kostnad/moms till 2440 så kostnad och moms bara hamnar i bokslutsåret.
-        let efter_betalningar: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT DISTINCT v.id, v.datum FROM verifikation v \
-             JOIN koppling k ON k.verifikation_id = v.id \
-             JOIN verifikationrad rb ON rb.verifikation_id = v.id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 \
-               AND v.kalla <> 'bokslut' AND v.datum > ? \
-               AND rb.konto_id BETWEEN 1900 AND 1999 AND rb.ore < 0 \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM verifikationrad r2 \
-                   WHERE r2.verifikation_id = v.id AND r2.konto_id = ? \
-               ) \
-             ORDER BY v.datum, v.id",
-        )
-        .bind(u.id)
-        .bind(&ar.slut)
-        .bind(i64::from(kontoplan::LEVSKULD))
-        .fetch_all(&mut *conn)
-        .await?;
-
-        for (bet_vid, bet_datum_str) in efter_betalningar {
-            let bet_rader: Vec<(i64, i64)> = sqlx::query_as(
-                "SELECT konto_id, ore FROM verifikationrad \
-                 WHERE verifikation_id = ? \
-                   AND NOT (konto_id BETWEEN 1900 AND 1999) \
-                   AND konto_id NOT IN (?, ?, ?) \
-                 ORDER BY id",
-            )
-            .bind(bet_vid)
-            .bind(i64::from(kontoplan::KURSVINST))
-            .bind(i64::from(kontoplan::KURSFORLUST))
-            .bind(i64::from(kontoplan::LEVSKULD))
-            .fetch_all(&mut *conn)
-            .await?;
-            let summa_omfor: i64 = bet_rader.iter().map(|(_, o)| *o).sum();
-            if summa_omfor <= 0 {
-                continue;
-            }
-            let bet_datum = NaiveDate::parse_from_str(&bet_datum_str, "%Y-%m-%d")
-                .map_err(|_| Fel::regel(format!("Ogiltigt betalningsdatum: {bet_datum_str}")))?;
-            let mut omfor_rader = vec![NyRad {
-                konto: kontoplan::LEVSKULD,
-                ore: Ore(summa_omfor),
-            }];
-            for (k_id, o) in bet_rader {
-                omfor_rader.push(NyRad {
-                    konto: k_id as u16,
-                    ore: Ore(-o),
-                });
-            }
-            poster.push(BokslutsPost::Lev {
-                underlag_id: u.id,
-                ver: NyVerifikation {
-                    datum: bet_datum,
-                    text: format!("Omföring betalning mot bokslutsskuld ({motpart})"),
-                    motpart: motpart.clone(),
-                    hanvisning: u.filnamn.clone(),
-                    kalla: "bokslut".to_string(),
-                    rader: omfor_rader,
-                    rattar_id: None,
-                    i_last_period: false,
-                },
-            });
-        }
     }
 
     Ok(poster)
@@ -629,27 +562,31 @@ async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_id: i64, dat
     }
 }
 
-/// Fordran har tagits upp på bokslutsdagen. Betalningar som redan bokförts efter den rättas så att de
-/// går mot 1510, annars räknas intäkten och momsen både i det gamla och det nya året.
+/// Fordran eller skulden har tagits upp på bokslutsdagen. Betalningar som redan bokförts efter den rättas så att
+/// de går mot 1510 eller 2440, annars räknas intäkten eller kostnaden och momsen både i det gamla och det nya året.
 async fn flytta_senare_betalningar(
     tx: &mut Transaction<'_, Sqlite>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
-    faktura_id: i64,
+    objekt: Reskontrapost,
     ar_slut: &str,
-    fordran: &VerifikationMedRader,
+    upptagen: &VerifikationMedRader,
 ) -> Result<Vec<VerifikationMedRader>> {
-    let mut intaktskonton: Vec<i64> = fordran.rader.iter().map(|r| r.konto_id).collect();
-    intaktskonton.retain(|&k| k != i64::from(kontoplan::KUNDFORDRAN));
+    let (kolumn, id, reskontrakonto) = match objekt {
+        Reskontrapost::Faktura(id) => ("faktura_id", id, kontoplan::KUNDFORDRAN),
+        Reskontrapost::Underlag(id) => ("underlag_id", id, kontoplan::LEVSKULD),
+    };
+    let mut resultatkonton: Vec<i64> = upptagen.rader.iter().map(|r| r.konto_id).collect();
+    resultatkonton.retain(|&k| k != i64::from(reskontrakonto));
 
-    let senare: Vec<Verifikation> = sqlx::query_as(
+    let senare: Vec<Verifikation> = sqlx::query_as(&format!(
         "SELECT v.* FROM verifikation v \
          WHERE v.datum > ? AND EXISTS (SELECT 1 FROM koppling k \
-             WHERE k.verifikation_id = v.id AND k.faktura_id = ? AND k.makulerad = 0) \
-         ORDER BY v.datum, v.id",
-    )
+             WHERE k.verifikation_id = v.id AND k.{kolumn} = ? AND k.makulerad = 0) \
+         ORDER BY v.datum, v.id"
+    ))
     .bind(ar_slut)
-    .bind(faktura_id)
+    .bind(id)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -660,18 +597,27 @@ async fn flytta_senare_betalningar(
                 .bind(v.id)
                 .fetch_all(&mut **tx)
                 .await?;
-        let (intakt, ovriga): (Vec<_>, Vec<_>) =
-            rader.into_iter().partition(|r| intaktskonton.contains(&r.konto_id));
-        let summa: i64 = intakt.iter().map(|r| r.ore).sum();
+        // Avgifter, öresavrundning och kursskillnader ligger på andra konton och blir kvar på betalningsdagen
+        let (flyttas, ovriga): (Vec<_>, Vec<_>) =
+            rader.into_iter().partition(|r| resultatkonton.contains(&r.konto_id));
+        let summa: i64 = flyttas.iter().map(|r| r.ore).sum();
         if summa == 0 {
+            let mot_reskontra = ovriga.iter().any(|r| r.konto_id == i64::from(reskontrakonto));
+            let betalning = ovriga.iter().any(|r| (1900..=1999).contains(&r.konto_id));
+            if betalning && !mot_reskontra {
+                return Err(Fel::regel(format!(
+                    "{}{} den {} är bokförd på ett annat konto än fakturan. Rätta den först, annars räknas beloppet två gånger.",
+                    v.serie, v.nummer, v.datum
+                )));
+            }
             continue;
         }
-        let (andra,): (i64,) = sqlx::query_as(
+        let (andra,): (i64,) = sqlx::query_as(&format!(
             "SELECT COUNT(*) FROM koppling \
-             WHERE verifikation_id = ? AND makulerad = 0 AND faktura_id IS NOT NULL AND faktura_id <> ?",
-        )
+             WHERE verifikation_id = ? AND makulerad = 0 AND {kolumn} IS NOT NULL AND {kolumn} <> ?"
+        ))
         .bind(v.id)
-        .bind(faktura_id)
+        .bind(id)
         .fetch_one(&mut **tx)
         .await?;
         if andra > 0 {
@@ -682,13 +628,60 @@ async fn flytta_senare_betalningar(
         }
         let mut nya: Vec<NyRad> =
             ovriga.iter().map(|r| NyRad { konto: r.konto_id as u16, ore: Ore(r.ore) }).collect();
-        nya.push(NyRad { konto: kontoplan::KUNDFORDRAN, ore: Ore(summa) });
+        nya.push(NyRad { konto: reskontrakonto, ore: Ore(summa) });
         let datum = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
             .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
         let datum = forsta_oppna_dag(tx, ctx.id(), datum).await?;
         let (vandning, ny) = tjanst::ratta_tx(tx, konton, ctx, v.id, Some(datum), Some(nya), None).await?;
         ut.push(vandning);
         ut.extend(ny);
+    }
+    Ok(ut)
+}
+
+/// Kreditfakturor utfärdade efter bokslutsdagen har inte bokförts, eftersom det inte fanns någon fordran att minska.
+/// Nu finns den, så de bokförs mot 1510. Körs efter `flytta_senare_betalningar()`.
+async fn bokfor_senare_krediter(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    faktura_id: i64,
+    ar_slut: &str,
+) -> Result<Vec<VerifikationMedRader>> {
+    let krediter: Vec<Faktura> = sqlx::query_as(
+        "SELECT * FROM faktura WHERE krediterar_id = ? AND nummer IS NOT NULL AND datum > ? \
+           AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.faktura_id = faktura.id AND k.makulerad = 0) \
+         ORDER BY datum, id",
+    )
+    .bind(faktura_id)
+    .bind(ar_slut)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut ut = Vec::new();
+    for kredit in krediter {
+        let (nr, kund): (i64, String) =
+            sqlx::query_as("SELECT f.nummer, k.namn FROM faktura f JOIN kund k ON k.id = f.kund_id WHERE f.id = ?")
+                .bind(faktura_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        let rader: Vec<FakturaRad> = sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+            .bind(kredit.id)
+            .fetch_all(&mut **tx)
+            .await?;
+        let datum = NaiveDate::parse_from_str(kredit.datum.as_deref().unwrap_or_default(), "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt datum på kreditfakturan"))?;
+        let datum = forsta_oppna_dag(tx, ctx.id(), datum).await?;
+        let ver = crate::faktura::bygg_kredit_verifikation(&kredit, nr, &kund, &rader, datum);
+        let v = tjanst::bokfor_tx(tx, konton, ctx, &ver).await?;
+        for id in [kredit.id, faktura_id] {
+            sqlx::query("INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)")
+                .bind(v.verifikation.id)
+                .bind(id)
+                .bind(ctx.actor.user_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        ut.push(v);
     }
     Ok(ut)
 }
@@ -716,8 +709,8 @@ pub async fn provkor_bokslutsfordringar(
 
 /// Bokför obetalda kund- och leverantörsfakturor mot 1510 och 2440 på bokslutsdagen (kontantmetoden, 5 kap. 2 § BFL).
 ///
-/// Har en kundfaktura redan betalats efter bokslutsdagen rättas betalningen så att den går mot 1510.
-/// Svaret innehåller alla nya verifikationer, även rättelserna.
+/// Har fakturan redan betalats efter bokslutsdagen rättas betalningen så att den går mot 1510 eller 2440.
+/// Kreditfakturor utfärdade efter bokslutsdagen bokförs mot 1510. Svaret innehåller alla nya verifikationer, även rättelserna.
 pub async fn bokfor_bokslutsfordringar(
     db: &Db,
     ctx: &ForetagCtx,
@@ -760,9 +753,9 @@ async fn bokslutsfordringar_tx(
     let poster = samla_obokforda_kontant_poster(tx, ctx.id(), &ar).await?;
     let mut sparade = Vec::with_capacity(poster.len());
     for p in poster {
-        let (faktura_id, underlag_id, ver) = match p {
-            BokslutsPost::Kund { faktura_id, ver } => (Some(faktura_id), None, ver),
-            BokslutsPost::Lev { underlag_id, ver } => (None, Some(underlag_id), ver),
+        let (faktura_id, underlag_id, objekt, ver) = match p {
+            BokslutsPost::Kund { faktura_id, ver } => (Some(faktura_id), None, Reskontrapost::Faktura(faktura_id), ver),
+            BokslutsPost::Lev { underlag_id, ver } => (None, Some(underlag_id), Reskontrapost::Underlag(underlag_id), ver),
         };
         let v = tjanst::bokfor_tx(tx, konton, ctx, &ver).await?;
         sqlx::query("INSERT INTO koppling (verifikation_id, faktura_id, underlag_id, skapad_av_id) VALUES (?, ?, ?, ?)")
@@ -772,12 +765,12 @@ async fn bokslutsfordringar_tx(
             .bind(ctx.actor.user_id)
             .execute(&mut **tx)
             .await?;
-        let rattade = match faktura_id {
-            Some(id) => flytta_senare_betalningar(tx, konton, ctx, id, &ar.slut, &v).await?,
-            None => Vec::new(),
-        };
+        let rattade = flytta_senare_betalningar(tx, konton, ctx, objekt, &ar.slut, &v).await?;
         sparade.push(v);
         sparade.extend(rattade);
+        if let Some(id) = faktura_id {
+            sparade.extend(bokfor_senare_krediter(tx, konton, ctx, id, &ar.slut).await?);
+        }
     }
     Ok(sparade)
 }

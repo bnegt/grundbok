@@ -47,7 +47,9 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 
 Öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
-- Än så länge visar webbklienten översikten. Bokföring, fakturor och bank görs genom API:et tills de sidorna finns.
+- Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
+- En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
+- Kvitton, fakturor, bank och rapporter görs genom API:et tills de sidorna finns.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
 - Glömt lösenord går inte att återställa i webbläsaren än.

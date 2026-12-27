@@ -219,7 +219,7 @@ async fn pa_en_server_kravs_tjanstetoken_for_den_forsta_anvandaren() {
 #[tokio::test]
 async fn sidan_har_strikt_csp_och_uppladdad_html_visas_inte() {
     let s = Server::ny(true).await;
-    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/style.css"] {
+    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/oversikt.js", "/webb/verifikationer.js", "/webb/style.css"] {
         let svar = s.hamta(adress, "").await;
         assert_eq!(svar.status, StatusCode::OK, "{adress}");
         let csp = svar.huvuden[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -241,4 +241,31 @@ async fn sidan_har_strikt_csp_och_uppladdad_html_visas_inte() {
         assert!(svar.huvuden[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with(satt), "{namn}");
         assert_eq!(svar.huvuden[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
+}
+
+#[tokio::test]
+async fn rattelse_kan_provkoras_och_blir_likadan_nar_den_bokfors() {
+    let s = Server::ny(true).await;
+    let c = s.skicka(SETUP, "", anna()).await.cookie();
+    let id = s.skicka("/api/v1/companies", &c, foretaget(1)).await.kropp["id"].clone();
+    let bas = format!("/api/v1/companies/{id}");
+    s.skicka(&format!("{bas}/vouchers"), &c, verifikation()).await;
+    let antal = || async { s.hamta(&format!("{bas}/vouchers"), &c).await.kropp.as_array().unwrap().len() };
+
+    let ratta = json!({ "command": "ratta_verifikation", "payload": { "verifikation_id": 1, "datum": "2025-03-05",
+        "text": "Papper, rätt belopp", "nya_rader": [{ "konto": 6110, "ore": 200 }, { "konto": 1930, "ore": -200 }] } });
+    let prov = s.skicka(&format!("{bas}/commands?dry_run=true"), &c, ratta.clone()).await;
+    assert_eq!(prov.status, StatusCode::OK, "{}", prov.kropp);
+    assert_eq!(antal().await, 1, "provkörningen får inte spara något");
+
+    let gjord = s.skicka(&format!("{bas}/commands"), &c, ratta).await;
+    assert_eq!(gjord.status, StatusCode::CREATED);
+    assert_eq!(antal().await, 3);
+    for (del, vantat) in [("vandning", [-100, 100]), ("ny", [200, -200])] {
+        let (p, g) = (&prov.kropp["result"][del], &gjord.kropp["result"][del]);
+        assert_eq!((&p["datum"], &p["text"]), (&g["verifikation"]["datum"], &g["verifikation"]["text"]), "{del}");
+        let ore = |rader: &Value| rader.as_array().unwrap().iter().map(|r| r["ore"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!((ore(&p["rader"]), ore(&g["rader"])), (vantat.to_vec(), vantat.to_vec()), "{del}");
+    }
+    assert!(!prov.kropp["result"]["ny"]["rader"][0]["kontonamn"].as_str().unwrap().is_empty());
 }

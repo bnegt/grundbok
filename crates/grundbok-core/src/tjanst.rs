@@ -384,6 +384,27 @@ pub async fn ratta(
     Ok(ut)
 }
 
+/// Visar vändningen och den nya verifikationen från [`ratta`] utan att spara något.
+pub async fn provkor_ratta(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ver_id: i64,
+    datum: Option<NaiveDate>,
+    nya_rader: Option<Vec<NyRad>>,
+    ny_text: Option<String>,
+) -> Result<(ProvkorResultat, Option<ProvkorResultat>)> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let (vandning, ny) = ratta_tx(&mut tx, &konton, ctx, ver_id, datum, nya_rader, ny_text).await?;
+    tx.rollback().await?;
+    let visa = |v: VerifikationMedRader| {
+        let datum = NaiveDate::parse_from_str(&v.verifikation.datum, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+        Ok::<_, Fel>(ProvkorResultat::fran(datum, v, &konton))
+    };
+    Ok((visa(vandning)?, ny.map(visa).transpose()?))
+}
+
 /// Som `ratta()`, men inom en pågående transaktion.
 pub(crate) async fn ratta_tx(
     tx: &mut Transaction<'_, Sqlite>,

@@ -15,6 +15,21 @@ const belopp = new Intl.NumberFormat("sv-SE", { minimumFractionDigits: 2, maximu
 /** Belopp i ören som kronor, till exempel 1 234,50. */
 export const kr = (ore) => belopp.format(ore / 100);
 
+/** Kronor som användaren har skrivit, till hela ören. Räknas som heltal, så att inget öre försvinner. */
+export function tillOre(text) {
+  const t = text.replace(/\s/g, "");
+  if (t === "") return 0;
+  const delar = /^(\d{1,12})(?:[.,](\d{1,2}))?$/.exec(t);
+  if (!delar) throw new Error(`”${text}” är inte ett belopp. Skriv till exempel 1234,50.`);
+  return Number(delar[1]) * 100 + Number((delar[2] ?? "").padEnd(2, "0"));
+}
+
+/** Dagens datum på den här datorn, som ÅÅÅÅ-MM-DD. */
+export function idag() {
+  const d = new Date();
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+}
+
 let raknare = 0;
 
 /** Etikett och inmatningsfält. */
@@ -43,6 +58,7 @@ export function formular(knapptext, faltlista, nar) {
   const fel = el("p", { class: "fel", role: "alert", hidden: true });
   const knapp = el("button", { type: "submit" }, knapptext);
   const form = el("form", {}, faltlista, fel, knapp);
+  form.addEventListener("input", () => { fel.hidden = true; });
   form.addEventListener("submit", async (handelse) => {
     handelse.preventDefault();
     fel.hidden = true;

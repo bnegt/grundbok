@@ -1,17 +1,24 @@
 //! Varje kommando som ändrar något ska ge en rad i ändringsloggen, och hemligheter får aldrig hamna där.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
+use grundbok_core::angra::Angra;
 use grundbok_core::command::{execute_med_filer, Command};
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::modul::ModulRegistry;
-use grundbok_core::{bank, demo, dokument, underlag, Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod};
+use grundbok_core::{bank, demo, dokument, underlag, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Result};
 use serde_json::{json, Value};
 
 /// Kommandon som inte provas här, och varför.
 const UNDANTAG: &[(&str, &str)] =
-    &[("las_av_underlag", "kräver en AI-tjänst. Avläsningen loggas i `avlasning::las_av`")];
+    &[
+        ("las_av_underlag", "kräver en AI-tjänst. Avläsningen loggas i `avlasning::las_av`"),
+        ("angra_handelse", "provas efter varje annat kommando"),
+    ];
+
+/// Kommandon som går att ångra men inte att göra om, eftersom loggen inte har deras hemligheter.
+const EJ_GORA_OM: &[&str] = &["registrera_webhook", "registrera_extern_modul"];
 
 struct Miljo {
     db: Db,
@@ -75,6 +82,7 @@ impl Miljo {
             assert_eq!(self.loggrader().await, fore, "provkörning av {kommando} loggade");
             assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser, "provkörning av {kommando} gav en händelse");
         }
+        let innan = self.innehall().await;
         let svar = execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), false)
             .await
             .unwrap_or_else(|e| panic!("{kommando}: {e}"));
@@ -89,7 +97,68 @@ impl Miljo {
         let andringar = self.tal(&format!("SELECT COUNT(*) FROM andring WHERE handelse_id = {id}")).await;
         assert_eq!(fore + andringar, self.loggrader().await, "alla ändringar i {kommando} ska höra till händelsen");
         self.provade.insert(kommando);
+        self.angra_och_gor_om(ctx, kommando, id, innan).await;
         svar.result
+    }
+
+    async fn angra(&self, ctx: &ForetagCtx, handelse: i64, prov: bool) -> Result<Value> {
+        let cmd = Command::AngraHandelse { handelse_id: handelse };
+        Ok(execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd, prov).await?.result)
+    }
+
+    /// Ångra ska ge exakt samma databas som före kommandot, och gör om samma som efter.
+    /// Det som är bokfört ska nekas utan att något ändras.
+    async fn angra_och_gor_om(&self, ctx: &ForetagCtx, kommando: &str, id: i64, innan: BTreeMap<String, Vec<String>>) {
+        let efter = self.innehall().await;
+        let prov = self.angra(ctx, id, true).await.unwrap_or_else(|e| panic!("prova att ångra {kommando}: {e}"));
+        assert_eq!(efter, self.innehall().await, "en provkörning ändrade något: {kommando}");
+        let satt = Command::katalog().iter().find(|k| k.command == kommando).unwrap().angra;
+        if matches!(satt, Angra::Rattelse | Angra::Nej(_)) {
+            assert_eq!(prov["mojligt"], json!(false), "{kommando}: {prov}");
+            assert!(prov["orsak"].as_str().is_some_and(|o| !o.is_empty()), "{kommando}: {prov}");
+            for f in prov["forslag"].as_array().unwrap() {
+                serde_json::from_value::<Command>(f.clone()).unwrap_or_else(|e| panic!("förslaget {f} går inte att köra: {e}"));
+            }
+            assert!(matches!(self.angra(ctx, id, false).await, Err(Fel::Konflikt(_))), "{kommando}");
+            assert_eq!(efter, self.innehall().await, "ett nekat ångra ändrade något: {kommando}");
+            return;
+        }
+        assert_eq!(prov["mojligt"], json!(true), "{kommando}: {prov}");
+        self.angra(ctx, id, false).await.unwrap_or_else(|e| panic!("ångra {kommando}: {e}"));
+        jamfor(&innan, &self.innehall().await, &format!("ångra {kommando}"));
+        let angrat = self.tal("SELECT MAX(id) FROM handelse").await;
+        assert_eq!(self.tal(&format!("SELECT angrar_id FROM handelse WHERE id = {angrat}")).await, id);
+        assert!(self.angra(ctx, id, false).await.is_err(), "{kommando} ångrades två gånger");
+
+        let gor_om = self.angra(ctx, angrat, false).await;
+        if EJ_GORA_OM.contains(&kommando) {
+            assert!(gor_om.unwrap_err().to_string().contains("inte finns kvar i loggen"), "{kommando}");
+        } else {
+            gor_om.unwrap_or_else(|e| panic!("gör om {kommando}: {e}"));
+            jamfor(&efter, &self.innehall().await, &format!("gör om {kommando}"));
+        }
+    }
+
+    /// Allt i databasen utom loggen, löpnumren och den gemensamma kontoplanen.
+    async fn innehall(&self) -> BTreeMap<String, Vec<String>> {
+        let kolumner: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, GROUP_CONCAT('quote(\"' || c.name || '\")', ' || '' '' || ') FROM sqlite_master m \
+             JOIN pragma_table_info(m.name) c WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite%' \
+             AND m.name NOT IN ('handelse', 'andring', 'pagaende_handelse', 'konto') AND c.name NOT LIKE 'nasta_%' \
+             AND NOT (m.name = 'ingaendebalans' AND c.name = 'id') GROUP BY m.name",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap();
+        let mut ut = BTreeMap::new();
+        for (tabell, uttryck) in kolumner {
+            let rader: Vec<(String,)> = sqlx::query_as(&format!("SELECT {uttryck} FROM {tabell} ORDER BY 1"))
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap();
+            ut.insert(tabell, rader.into_iter().map(|(r,)| r).collect());
+        }
+        ut
     }
 
     async fn ladda_upp(&self, ctx: &ForetagCtx, namn: &str) -> i64 {
@@ -271,8 +340,14 @@ impl Miljo {
 const SIE: &str = "#FLAGGA 0\n#SIETYP 4\n#FNAMN \"Prov\"\n#RAR 0 20240101 20241231\n#KONTO 1910 \"Kassa\"\n\
 #KONTO 6110 \"Kontorsmateriel\"\n#VER A 1 20240201 \"Papper\"\n{\n#TRANS 6110 {} 10.00\n#TRANS 1910 {} -10.00\n}\n";
 
+fn jamfor(vantat: &BTreeMap<String, Vec<String>>, nu: &BTreeMap<String, Vec<String>>, vad: &str) {
+    for (tabell, rader) in vantat {
+        assert_eq!(rader, &nu[tabell], "{vad}: {tabell}");
+    }
+}
+
 #[tokio::test]
-async fn alla_kommandon_loggas() {
+async fn alla_kommandon_loggas_och_kan_angras_eller_nekas() {
     let mut m = Miljo::ny().await;
     m.fakturor_och_underlag().await;
     m.bank_och_inventarier().await;

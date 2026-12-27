@@ -46,7 +46,7 @@ use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
 use grundbok_core::underlag;
-use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
+use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
@@ -809,7 +809,14 @@ async fn dispatch_command(
     cmd: Command,
     dry_run: bool,
 ) -> ApiResult<(StatusCode, CommandResponse)> {
-    let ctx = authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?;
+    let ctx = match cmd {
+        // Samma behörighet som för det som ångras
+        Command::AngraHandelse { handelse_id } if !dry_run => {
+            let ratt = angra::kravd_ratt(&state.db, company_id, handelse_id).await?;
+            authenticate(state, headers, company_id, ratt).await?
+        }
+        _ => authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?,
+    };
     let cmd_name = cmd.namn();
 
     let idem_key = headers

@@ -160,7 +160,7 @@ impl Db {
         namn: &str,
     ) -> Result<SkrivTx<'_>> {
         let mut tx = self.begin_write().await?;
-        let handelse_id = skapa_handelse(&mut tx, foretag_id, actor, namn, None).await?;
+        let handelse_id = skapa_handelse(&mut tx, foretag_id, actor, namn, None, None).await?;
         SkrivTx::med_handelse(tx, handelse_id, None).await
     }
 
@@ -229,7 +229,8 @@ impl<'a> SkrivTx<'a> {
             None => {
                 let namn = kommando.as_ref().map_or(namn, |k| &k.namn);
                 let orsakad_av = kommando.as_ref().and_then(|k| k.orsakad_av);
-                skapa_handelse(&mut tx, Some(ctx.id()), &ctx.actor, namn, orsakad_av).await?
+                let angrar = kommando.as_ref().and_then(|k| k.angrar);
+                skapa_handelse(&mut tx, Some(ctx.id()), &ctx.actor, namn, orsakad_av, angrar).await?
             }
         };
         Self::med_handelse(tx, handelse_id, kommando).await
@@ -246,6 +247,10 @@ impl<'a> SkrivTx<'a> {
             .execute(&mut *tx)
             .await?;
         Ok(Self { tx, handelse_id, kommando })
+    }
+
+    pub(crate) fn handelse_id(&self) -> i64 {
+        self.handelse_id
     }
 
     pub async fn commit(mut self) -> Result<()> {
@@ -283,16 +288,19 @@ async fn skapa_handelse(
     actor: &Actor,
     kommando: &str,
     orsakad_av: Option<i64>,
+    angrar: Option<i64>,
 ) -> Result<i64> {
     // Användare 0 är systemet självt, innan någon användare finns
     let res = sqlx::query(
-        "INSERT INTO handelse (foretag_id, anvandare_id, via, kommando, orsakad_av_id) VALUES (?, NULLIF(?, 0), ?, ?, ?)",
+        "INSERT INTO handelse (foretag_id, anvandare_id, via, kommando, orsakad_av_id, angrar_id) \
+         VALUES (?, NULLIF(?, 0), ?, ?, ?, ?)",
     )
     .bind(foretag_id)
     .bind(actor.user_id)
     .bind(&actor.via)
     .bind(kommando)
     .bind(orsakad_av)
+    .bind(angrar)
     .execute(conn)
     .await?;
     Ok(res.last_insert_rowid())

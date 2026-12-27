@@ -4,6 +4,7 @@
 
 pub mod ab;
 pub mod ai_providers;
+pub mod angra;
 pub mod arsbokslut;
 pub mod auth;
 pub mod avlasning;

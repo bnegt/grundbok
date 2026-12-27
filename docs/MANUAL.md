@@ -180,7 +180,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 ### Steg 3: Viktiga endpoints
 | Metod & Sökväg | Beskrivning |
 |---|---|
-| `GET /api/v1/commands` | Katalog över alla 39 stödda kommandon, behörigheter och `dry_run`-stöd |
+| `GET /api/v1/commands` | Katalog över alla kommandon, behörigheter, `dry_run`-stöd och om de kan ångras |
 | `POST /api/v1/companies/{id}/commands` | **Gemensam kommandokanal (Single-Lane):** tar `{"command": "...", "payload": {...}}` med `?dry_run=true` och `Idempotency-Key` |
 | `GET /api/v1/companies/{id}/events` | **Realtidsström (SSE):** strömmar varje utfört kommando & uppladdning i realtid till andra anslutna appar/UI:n för samma företag |
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
@@ -265,6 +265,28 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - **Långa texter**, som systemdokumentationen och AI-svar, loggas med sin längd. Texten finns kvar i posten. Nya verifikationer och bankrader loggas utan innehåll av samma skäl.
 - **Löpnummer**, som nästa fakturanummer, loggas inte.
 - **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
+
+### Ångra
+`angra_handelse` ångrar allt ett kommando ändrade. `handelse_id` står i ändringsloggen.
+
+```json
+{"command": "angra_handelse", "payload": {"handelse_id": 42}}
+```
+
+Skicka den till `POST …/commands?dry_run=true` först. Då får du veta om det går, utan att något ändras: `mojligt`, `satt`, `orsak` och `forslag`.
+
+| `satt` | Betyder |
+|---|---|
+| `aterstall` | Posterna läggs tillbaka som de var |
+| `kommando` | Företagets inställningar och ingående balans ändras tillbaka med samma kommando. Dess regler prövas först när du ångrar på riktigt, så det kan nekas även om `mojligt` är `true` |
+| `rattelse` | Händelsen är bokförd och kan inte ångras. `forslag` innehåller färdiga kommandon som rättar den. Inget körs av sig självt |
+| `nej` | Går inte. `orsak` säger varför |
+
+- Har samma uppgift ändrats senare måste den ändringen ångras först. Felet säger vilken händelse det är.
+- Ångrat blir en ny händelse. Ångra den för att göra om.
+- Det krävs samma behörighet som för kommandot som ångras. Provkörningen kräver bara `las`.
+- En borttagen webhook eller extern modul kan inte läggas tillbaka, eftersom loggen inte har hela adressen eller hemligheten.
+- `GET /api/v1/commands` visar i `angra` vad som gäller för varje kommando.
 
 ### Händelser (SSE)
 

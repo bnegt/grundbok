@@ -11,6 +11,7 @@ use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::ctx::{Actor, ForetagCtx, Kommando};
 use crate::kontoplan::KONTON;
+use crate::loggning;
 use crate::types::{Fel, Result};
 
 /// Schemats versioner i ordning. `PRAGMA user_version` anger hur många som har körts.
@@ -18,6 +19,7 @@ use crate::types::{Fel, Result};
 const MIGRERINGAR: &[&str] = &[
     include_str!("../migrations/sqlite/0001_initial.sql"),
     include_str!("../migrations/sqlite/0002_handelselogg.sql"),
+    include_str!("../migrations/sqlite/0003_logga_allt.sql"),
 ];
 
 /// Huvudpool för Grundbok-motorn.
@@ -75,6 +77,7 @@ impl Db {
         if version != MIGRERINGAR.len() as i64 {
             self.uppgradera_schema().await?;
         }
+        loggning::installera(&mut *self.pool.acquire().await?, loggning::TABELLER).await?;
         self.seed_kontoplan().await?;
         Ok(())
     }
@@ -99,10 +102,12 @@ impl Db {
                 MIGRERINGAR.len()
             ))
         })?;
+        loggning::avinstallera(&mut tx).await?;
         for sql in &MIGRERINGAR[korda..] {
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
         }
         sqlx::raw_sql(&format!("PRAGMA user_version = {}", MIGRERINGAR.len())).execute(&mut *tx).await?;
+        loggning::installera(&mut tx, loggning::TABELLER).await?;
         tx.commit().await?;
         if korda > 0 && korda < MIGRERINGAR.len() {
             tracing::info!("Databasens schema uppgraderat från version {korda} till {}", MIGRERINGAR.len());
@@ -156,50 +161,7 @@ impl Db {
     ) -> Result<SkrivTx<'_>> {
         let mut tx = self.begin_write().await?;
         let handelse_id = skapa_handelse(&mut tx, foretag_id, actor, namn, None).await?;
-        Ok(SkrivTx { tx, handelse_id, kommando: None })
-    }
-
-    /// Skriver en rad i ändringsloggen inom pågående transaktion.
-    pub async fn logga_andring(
-        tx: &mut SkrivTx<'_>,
-        ctx: &ForetagCtx,
-        slag: &str,
-        objekt: i64,
-        handling: &str,
-        namn: &str,
-        falt: &serde_json::Value,
-    ) -> Result<()> {
-        Self::logga_andring_utan_foretag(tx, Some(ctx.id()), &ctx.actor, slag, objekt, handling, namn, falt).await
-    }
-
-    /// Som [`Db::logga_andring`], för det som inte behöver höra till ett företag.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn logga_andring_utan_foretag(
-        tx: &mut SkrivTx<'_>,
-        foretag_id: Option<i64>,
-        actor: &Actor,
-        slag: &str,
-        objekt: i64,
-        handling: &str,
-        namn: &str,
-        falt: &serde_json::Value,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO andring (handelse_id, foretag_id, anvandare_id, via, slag, objekt, handling, namn, falt) \
-             VALUES (?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(tx.handelse_id)
-        .bind(foretag_id)
-        .bind(actor.user_id)
-        .bind(&actor.via)
-        .bind(slag)
-        .bind(objekt)
-        .bind(handling)
-        .bind(namn)
-        .bind(falt.to_string())
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
+        SkrivTx::med_handelse(tx, handelse_id, None).await
     }
 
     /// Listar poster i ändringsloggen för ett företag (senaste först).
@@ -270,10 +232,24 @@ impl<'a> SkrivTx<'a> {
                 skapa_handelse(&mut tx, Some(ctx.id()), &ctx.actor, namn, orsakad_av).await?
             }
         };
+        Self::med_handelse(tx, handelse_id, kommando).await
+    }
+
+    /// Anger händelsen för loggtriggrarna. Utan den stoppar de varje ändring.
+    async fn med_handelse(
+        mut tx: Transaction<'a, Sqlite>,
+        handelse_id: i64,
+        kommando: Option<Arc<Kommando>>,
+    ) -> Result<Self> {
+        sqlx::query("INSERT INTO pagaende_handelse (id, handelse_id) VALUES (1, ?)")
+            .bind(handelse_id)
+            .execute(&mut *tx)
+            .await?;
         Ok(Self { tx, handelse_id, kommando })
     }
 
-    pub async fn commit(self) -> Result<()> {
+    pub async fn commit(mut self) -> Result<()> {
+        sqlx::query("DELETE FROM pagaende_handelse").execute(&mut *self.tx).await?;
         self.tx.commit().await?;
         if let Some(k) = self.kommando {
             // Redan satt om kommandot har fler transaktioner. Då är det samma id.
@@ -339,4 +315,6 @@ pub struct Andring {
     pub falt: String,
     pub anrop: String,
     pub efterhand: i64,
+    /// `bokfort`, `regler` eller `fritt`, se [`loggning::Klass`].
+    pub klass: Option<String>,
 }

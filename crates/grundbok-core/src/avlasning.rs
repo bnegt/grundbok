@@ -555,16 +555,6 @@ async fn paborja(db: &Db, ctx: &ForetagCtx, underlag_id: i64, a: &Anslutning) ->
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Avlasning",
-        id,
-        "ny",
-        &u.filnamn,
-        &json!({ "underlag_id": u.id, "skickat_till": a.motor, "modell": a.modell }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(id)
 }

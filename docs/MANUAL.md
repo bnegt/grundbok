@@ -256,10 +256,14 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 ### Ändringsloggen
 `GET /api/v1/companies/{id}/audit-log` visar vem som ändrade vad, när och på vilket sätt (`via`). Raden sparas i samma transaktion som ändringen och går inte att ändra eller ta bort.
 
-- **Loggas:** alla skrivande kommandon, till exempel verifikationer, kunder, fakturor, offerter, bankimporter, bankregler, avstämningar, ingående balans, bokslut, inventarier, förslag och inställningar. Dessutom nya API-nycklar, webhooks, moduler, lagerartiklar och lagersaldon.
-- **`handling`** är `ny`, `andrad` eller `bort`. Vid en ändring visar `falt` värdet före och efter, `[före, efter]`. När en bankregel tas bort sparas hela regeln.
+- **Allt loggas av databasen själv.** Varje tabell har triggers som sparar en rad när något läggs till, ändras eller tas bort. En ändring som inte hör till ett kommando eller en annan händelse stoppas.
+- **`slag`** och **`objekt`** visar vilken post det gäller, till exempel `Kund` och kundens id. Varje rad i en faktura, bankimport eller ingående balans får en egen loggrad.
+- **`handling`** är `ny`, `andrad` eller `bort`. Vid en ändring visar `falt` bara det som ändrats, `[före, efter]`. När något tas bort sparas hela raden.
 - **`handelse_id`** visar vilka ändringar som hör till samma kommando. Rader från tiden före händelseloggen saknar det.
-- **Hemligheter loggas aldrig.** För en API-nyckel sparas namn, prefix och rättigheter. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
+- **`klass`** är `bokfort` (låsta poster), `regler` (styr hur poster bokförs) eller `fritt` (övrigt). Äldre rader saknar den.
+- **Hemligheter loggas aldrig.** Lösenord, API-nycklar och webhookhemligheter visas som `{"dolt": true}`. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
+- **Långa texter**, som systemdokumentationen och AI-svar, loggas med sin längd. Texten finns kvar i posten. Nya verifikationer och bankrader loggas utan innehåll av samma skäl.
+- **Löpnummer**, som nästa fakturanummer, loggas inte.
 - **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
 
 ### Händelser (SSE)

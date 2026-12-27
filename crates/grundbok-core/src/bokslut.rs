@@ -944,9 +944,6 @@ pub async fn arsavslut(
         .bind(ar.id)
         .execute(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "stangt": [false, true] });
-    Db::logga_andring(&mut tx, ctx, "Rakenskapsar", ar.id, "andrad", &format!("Årsavslut {}", ar.etikett()), &falt)
-        .await?;
     tx.commit().await?;
     Ok(ver)
 }
@@ -987,9 +984,6 @@ pub async fn spara_dokumentation(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "version": version, "sha256": sha });
-    let namn = format!("Systemdokumentation version {version}");
-    Db::logga_andring(&mut tx, ctx, "Systemdokumentation", dok.id, "ny", &namn, &falt).await?;
     tx.commit().await?;
     Ok(dok)
 }

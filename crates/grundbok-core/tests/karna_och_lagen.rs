@@ -1,3 +1,6 @@
+mod common;
+
+use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::bank;
 use grundbok_core::bokslut;
@@ -273,9 +276,8 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(kund.id)
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id))
         .await
         .unwrap();
     let utkast = faktura::skapa_utkast(
@@ -445,20 +447,18 @@ async fn utfarda_faktura_i_last_period_rullar_tillbaka_nummer() {
     let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
 
     // Skapa räkenskapsår 2026 låst till 2026-06-30
-    sqlx::query(
+    andra(&db, sqlx::query(
         "INSERT INTO rakenskapsar (foretag_id, start, slut, last_till, metod) VALUES (?, '2026-01-01', '2026-12-31', '2026-06-30', 'faktura')",
     )
-    .bind(ctx.id())
-    .execute(db.pool())
+    .bind(ctx.id()))
     .await
     .unwrap();
 
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(kund.id)
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id))
         .await
         .unwrap();
     let utkast = faktura::skapa_utkast(
@@ -1048,9 +1048,8 @@ async fn bankrad_aterstalls_eller_foljer_med_vid_rattelse() {
 #[tokio::test]
 async fn momsperiod_bokfor_las_och_aterkalla_med_provkorning() {
     let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
-    sqlx::query("UPDATE foretag SET momsperiod = 'kvartal' WHERE id = ?")
-        .bind(ctx.id())
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE foretag SET momsperiod = 'kvartal' WHERE id = ?")
+        .bind(ctx.id()))
         .await
         .unwrap();
     let moduler = grundbok_core::modul::ModulRegistry::new();
@@ -1207,9 +1206,8 @@ async fn betalning_kundfaktura_leverantorsfaktura_valuta_och_kundforlust() {
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(kund.id)
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id))
         .await
         .unwrap();
     let rad = NyFakturaRad {
@@ -1322,9 +1320,8 @@ async fn betalning_kundfaktura_leverantorsfaktura_valuta_och_kundforlust() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE underlag SET status = 'obetald', valuta = 'EUR' WHERE id = ?")
-        .bind(lev_u.id)
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE underlag SET status = 'obetald', valuta = 'EUR' WHERE id = ?")
+        .bind(lev_u.id))
         .await
         .unwrap();
     let lev_bet = grundbok_core::betalning::betala_leverantorsfaktura(
@@ -1402,9 +1399,8 @@ async fn kreditfaktura_skapas_bokfors_och_nollar_kundfordran() {
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(kund.id)
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id))
         .await
         .unwrap();
     let utkast = faktura::skapa_utkast(
@@ -1913,12 +1909,11 @@ async fn kontantmetoden_bokslutsfordringar_hinder_och_betalning_aret_efter() {
     let lev_u = underlag::spara(&db, &store, &ctx, "lev_kontant.pdf", "application/pdf", b"%PDF-1.4 k")
         .await
         .unwrap();
-    sqlx::query(
+    andra(&db, sqlx::query(
         "UPDATE underlag SET status = 'obetald', leverantor = 'Lev AB', datum = '2025-11-20', \
          total_ore = 50000, moms_ore = 10000, konto_id = 5410 WHERE id = ?",
     )
-    .bind(lev_u.id)
-    .execute(db.pool())
+    .bind(lev_u.id))
     .await
     .unwrap();
 
@@ -2006,12 +2001,7 @@ async fn sie4_verifikation_har_registreringsdatum_och_ursprunglig_signatur() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    let revisor_id: i64 = sqlx::query_scalar(
-        "INSERT INTO anvandare (anvandarnamn, namn) VALUES ('revisorn', 'Revisor Test') RETURNING id",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let revisor_id = foretag::skapa_anvandare(&db, "revisorn", "Revisor Test", "", "hemligt123").await.unwrap();
 
     let ctx_anna = ForetagCtx::new(ctx_base.id(), Actor::new(anna_id, "anna", "test"));
     let ctx_revisor = ForetagCtx::new(ctx_base.id(), Actor::new(revisor_id, "revisorn", "test"));

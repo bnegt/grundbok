@@ -1,3 +1,6 @@
+mod common;
+
+use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::forslag;
@@ -63,14 +66,14 @@ async fn provkorning_nekar_det_som_bokforingen_nekar() {
     let (db, ctx) = setup().await;
     tjanst::bokfor(&db, &ctx, &kop(2025, 3)).await.unwrap();
 
-    sqlx::query("UPDATE rakenskapsar SET last_till = '2025-06-30'").execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("UPDATE rakenskapsar SET last_till = '2025-06-30'")).await.unwrap();
     nekas_lika(&db, &ctx, &kop(2025, 3), "är låst").await;
     tjanst::provkor(&db, &ctx, &kop(2025, 7)).await.unwrap();
 
     // 2023 följer inte direkt på något år som finns
     nekas_lika(&db, &ctx, &kop(2023, 3), "finns inte").await;
 
-    sqlx::query("UPDATE rakenskapsar SET stangt = 1").execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("UPDATE rakenskapsar SET stangt = 1")).await.unwrap();
     nekas_lika(&db, &ctx, &kop(2025, 7), "är avslutat").await;
 }
 

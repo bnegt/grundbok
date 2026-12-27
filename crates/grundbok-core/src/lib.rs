@@ -24,6 +24,7 @@ pub mod ink4;
 pub mod inventarier;
 pub mod k2_ab;
 pub mod kontoplan;
+pub mod loggning;
 pub mod modul;
 pub mod moms;
 pub mod oversikt;

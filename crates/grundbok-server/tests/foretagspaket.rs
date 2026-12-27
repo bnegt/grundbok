@@ -93,6 +93,7 @@ async fn hela_paketet_har_alla_filer() {
         bank::spara_bankimport(&p.db, &p.store, &p.ctx, "bank.csv", 1930, b"Datum;Belopp", &[], false).await.unwrap();
     }
     // Migrerade filer kan heta likadant i olika mappar
+    let mut tx = p.db.begin_handelse(&p.ctx, "test").await.unwrap();
     for mapp in ["2024", "2025"] {
         let sparad = p.store.write_atomic(&format!("{mapp}/kvitto.txt"), mapp.as_bytes()).unwrap();
         sqlx::query("INSERT INTO fil (foretag_id, fil, namn, mime, storlek, sha256, skapad_av_id) VALUES (?, ?, 'kvitto.txt', 'text/plain', 4, ?, ?)")
@@ -100,10 +101,11 @@ async fn hela_paketet_har_alla_filer() {
             .bind(&sparad.rel_path)
             .bind(&sparad.sha256)
             .bind(p.ctx.actor.user_id)
-            .execute(p.db.pool())
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
+    tx.commit().await.unwrap();
 
     assert_eq!(p.kontroll().await, json!({ "antal": 6, "trasiga": [] }));
     let (status, huvuden, zip) = p.hamta("package").await;

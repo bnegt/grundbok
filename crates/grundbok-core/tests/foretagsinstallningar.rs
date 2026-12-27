@@ -1,5 +1,8 @@
 //! Ändringar av företagets inställningar som inte får påverka andra företag eller redan bokförda uppgifter.
 
+mod common;
+
+use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::faktura::{self, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag, UppdateraForetag};
@@ -139,17 +142,15 @@ async fn andringsloggen_visar_gammalt_och_nytt_varde() {
 
 /// Så ser det ut efter en flytt från Hemnod: kontots namn ligger i den gemensamma kontoplanen.
 async fn flyttat_eget_konto(db: &Db, ctx: &ForetagCtx, konto: u16, namn: &str) {
-    sqlx::query("INSERT INTO konto (nummer, namn, kategori, momskod, aktiv, egen) VALUES (?, ?, 'Hemlig kategori', '48', 1, 1)")
+    andra(db, sqlx::query("INSERT INTO konto (nummer, namn, kategori, momskod, aktiv, egen) VALUES (?, ?, 'Hemlig kategori', '48', 1, 1)")
         .bind(i64::from(konto))
-        .bind(namn)
-        .execute(db.pool())
+        .bind(namn))
         .await
         .unwrap();
-    sqlx::query("INSERT INTO kontoval (foretag_id, konto_id, namn, kategori, momskod, aktiv) VALUES (?, ?, ?, 'Hemlig kategori', '48', 1)")
+    andra(db, sqlx::query("INSERT INTO kontoval (foretag_id, konto_id, namn, kategori, momskod, aktiv) VALUES (?, ?, ?, 'Hemlig kategori', '48', 1)")
         .bind(ctx.id())
         .bind(i64::from(konto))
-        .bind(namn)
-        .execute(db.pool())
+        .bind(namn))
         .await
         .unwrap();
 }
@@ -194,9 +195,9 @@ async fn eget_konto_som_redan_ar_bokfort_visas_med_neutralt_namn() {
     let annat = foretaget(&db, uid, "559111-2234").await;
     flyttat_eget_konto(&db, &ctx, 5999, "Hyra Hemlig").await;
     // Bokfört av det andra företaget medan felet fanns. Raden får inte försvinna ur rapporterna.
-    sqlx::query("UPDATE konto SET egen = 0 WHERE nummer = 5999").execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("UPDATE konto SET egen = 0 WHERE nummer = 5999")).await.unwrap();
     boka(&db, &annat, &[(5999, 10_000), (1930, -10_000)]).await.unwrap();
-    sqlx::query("UPDATE konto SET egen = 1 WHERE nummer = 5999").execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("UPDATE konto SET egen = 1 WHERE nummer = 5999")).await.unwrap();
 
     let deras = foretag::alla_konton(&db, annat.id()).await.unwrap();
     assert_eq!((deras[&5999].namn.as_str(), deras[&5999].kategori.as_str()), ("Eget konto 5999", ""));

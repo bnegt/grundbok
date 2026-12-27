@@ -145,6 +145,14 @@ async fn databasens_sparrar_forklaras_for_anvandaren() {
     let bytes = to_bytes(svar.into_body(), 1 << 20).await.unwrap();
     let svar: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(svar, json!({ "fel": "Konflikt: Får inte ändras." }));
+
+    // Men en ändring som inte hör till någon händelse är ett programfel
+    let fel = sqlx::query("INSERT INTO anvandare (anvandarnamn) VALUES ('prov')").execute(db.pool()).await.unwrap_err();
+    let fel = match fel {
+        sqlx::Error::Database(e) if e.code().as_deref() == Some("1811") => sqlx::Error::Database(e),
+        annat => panic!("spärren slog inte till: {annat}"),
+    };
+    assert_eq!(ApiError(Fel::Databas(fel)).into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[test]

@@ -53,17 +53,6 @@ pub fn hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Bara protokoll och server. Sökväg, fråga och inloggning i adressen kan vara hemliga och ska inte loggas.
-pub(crate) fn server_i_adress(url: &str) -> String {
-    reqwest::Url::parse(url.trim())
-        .ok()
-        .and_then(|u| {
-            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-            Some(format!("{}://{}{port}", u.scheme(), u.host_str()?))
-        })
-        .unwrap_or_default()
-}
-
 /// Registrerar en ny webhook för ett företag.
 pub async fn skapa(
     db: &Db,
@@ -89,8 +78,6 @@ pub async fn skapa(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "handelser": handelser });
-    Db::logga_andring(&mut tx, ctx, "Webhook", wh.id, "ny", &server_i_adress(url), &falt).await?;
     tx.commit().await?;
     Ok(wh)
 }

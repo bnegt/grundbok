@@ -95,7 +95,11 @@ impl IntoResponse for ApiError {
             Fel::Obehorig(_) => StatusCode::UNAUTHORIZED,
             Fel::Saknas(_) => StatusCode::NOT_FOUND,
             Fel::Konflikt(_) => StatusCode::CONFLICT,
-            Fel::Databas(sqlx::Error::Database(e)) if e.code().as_deref() == Some(SQLITE_CONSTRAINT_TRIGGER) => {
+            // En ändring utanför en händelse är ett programfel och inget användaren kan rätta
+            Fel::Databas(sqlx::Error::Database(e))
+                if e.code().as_deref() == Some(SQLITE_CONSTRAINT_TRIGGER)
+                    && !e.message().starts_with("Ändring utanför en händelse") =>
+            {
                 return Self(Fel::konflikt(e.message())).into_response();
             }
             Fel::Databas(_) | Fel::Io(_) | Fel::Json(_) => return logg::internt_fel(&self.0),

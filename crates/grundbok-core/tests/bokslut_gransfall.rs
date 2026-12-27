@@ -248,3 +248,305 @@ async fn undertecknat_arsbokslut_ar_en_bilaga_och_galler_ensamt_for_aret() {
     let hinder = bokslut::arsavslut_hinder(&db, ctx.id(), ar2.id).await.unwrap();
     assert!(hinder.is_empty(), "det undertecknade exemplaret ska inte hindra nästa år: {hinder:?}");
 }
+
+/// Faktura på 1 250 kr från 2025 som ännu inte tagits upp i bokslutet (kontantmetoden).
+async fn faktura_fore_bokslut() -> (Db, ForetagCtx, Rakenskapsar, Faktura) {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let ar = boka(&db, &ctx, dag(2025, 1, 15), &[(1930, 100_000), (2018, -100_000)]).await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "", "", "").await.unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let u = faktura::skapa_utkast(&db, &ctx, kund.id, 30, &[rad]).await.unwrap();
+    let f = faktura::utfarda(&db, &ctx, u.id, dag(2025, 3, 10)).await.unwrap();
+    (db, ctx, ar, f)
+}
+
+async fn saldo_ar(db: &Db, konto: i64, ar: &str) -> i64 {
+    let (s,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE r.konto_id = ? AND substr(v.datum, 1, 4) = ?",
+    )
+    .bind(konto)
+    .bind(ar)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    s
+}
+
+async fn antal_ver(db: &Db) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation").fetch_one(db.pool()).await.unwrap();
+    n
+}
+
+#[tokio::test]
+async fn betalning_fore_bokslutet_flyttas_till_fordran() {
+    let (db, ctx, ar, f) = faktura_fore_bokslut().await;
+    betala_kundfaktura(&db, &ctx, f.id, dag(2026, 1, 15), Ore(125_000), Some(1930), None, false).await.unwrap();
+
+    let fore = antal_ver(&db).await;
+    let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(antal_ver(&db).await, fore, "provkörningen ska inte spara något");
+    let sparade = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(sparade.len(), 3, "fordran, vändning och ny betalning");
+    for (p, v) in prov.iter().zip(&sparade) {
+        assert_eq!(p.text, v.verifikation.text);
+        assert_eq!(p.datum.to_string(), v.verifikation.datum);
+        assert_eq!(
+            p.rader.iter().map(|r| (i64::from(r.konto), r.ore.raw())).collect::<Vec<_>>(),
+            v.rader.iter().map(|r| (r.konto_id, r.ore)).collect::<Vec<_>>()
+        );
+    }
+
+    assert_eq!(saldo(&db, 1510).await, 0);
+    for (konto, summa) in [(3001, -100_000), (2611, -25_000)] {
+        assert_eq!(saldo_ar(&db, konto, "2025").await, summa, "{konto} 2025");
+        assert_eq!(saldo_ar(&db, konto, "2026").await, 0, "{konto} 2026");
+    }
+    assert_eq!(saldo_ar(&db, 1930, "2026").await, 125_000);
+    assert!(bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap().is_empty(), "går att köra om");
+    assert!(betala_kundfaktura(&db, &ctx, f.id, dag(2026, 2, 1), Ore(100), Some(1930), None, false).await.is_err());
+}
+
+#[tokio::test]
+async fn delbetalningar_runt_arsskiftet_flyttas_var_for_sig() {
+    let (db, ctx, ar, f) = faktura_fore_bokslut().await;
+    for (d, ore) in [(dag(2025, 12, 1), 25_000), (dag(2026, 1, 10), 40_000), (dag(2026, 2, 10), 30_000)] {
+        betala_kundfaktura(&db, &ctx, f.id, d, Ore(ore), Some(1930), None, false).await.unwrap();
+    }
+    bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(saldo_ar(&db, 1510, "2025").await, 100_000);
+    assert_eq!(saldo(&db, 1510).await, 30_000, "det som ännu är obetalt");
+    assert_eq!(saldo_ar(&db, 3001, "2025").await, -100_000);
+    assert_eq!(saldo_ar(&db, 3001, "2026").await, 0);
+    assert_eq!(saldo_ar(&db, 2611, "2026").await, 0);
+    betala_kundfaktura(&db, &ctx, f.id, dag(2026, 3, 1), Ore(30_000), Some(1930), None, false).await.unwrap();
+    assert_eq!(saldo(&db, 1510).await, 0);
+}
+
+#[tokio::test]
+async fn betalning_i_last_period_rattas_forsta_oppna_dag() {
+    let (db, ctx, ar, f) = faktura_fore_bokslut().await;
+    betala_kundfaktura(&db, &ctx, f.id, dag(2026, 1, 15), Ore(125_000), Some(1930), None, false).await.unwrap();
+    sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let sparade = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    let datum: Vec<_> = sparade.iter().map(|v| v.verifikation.datum.as_str()).collect();
+    assert_eq!(datum, ["2025-12-31", "2026-02-01", "2026-02-01"]);
+    assert_eq!(saldo(&db, 1510).await, 0);
+    assert_eq!(saldo(&db, 3001).await, -100_000);
+}
+
+#[tokio::test]
+async fn kontantmetoden_levfaktura_betald_i_januari_tas_upp_i_bokslutet_och_omfors_mot_2440() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+
+    // Skapa räkenskapsår 2025 med en enkel insättning
+    let ar2025 = boka(&db, &ctx, dag(2025, 1, 10), &[(1930, 500_000), (2018, -500_000)]).await;
+
+    // Leverantörsfaktura 1 250 kr (250 kr moms, 1 000 kr på 6110) daterad 2025-12-01
+    let fil = underlag::spara(&db, &store, &ctx, "lev_dec.pdf", "application/pdf", b"%PDF-1.4 lev").await.unwrap();
+    underlag::spara_uppgifter(
+        &db,
+        &ctx,
+        fil.id,
+        &underlag::UnderlagUppgifter {
+            datum: Some(dag(2025, 12, 1)),
+            leverantor: Some("Kontorsleverantören AB".into()),
+            total_ore: Some(Ore(125_000)),
+            moms_ore: Some(Ore(25_000)),
+            konto: Some(6110),
+            obetald: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Betalas 2026-01-15 INNAN bokslutet för 2025 görs
+    grundbok_core::betalning::betala_leverantorsfaktura(
+        &db,
+        &ctx,
+        fil.id,
+        dag(2026, 1, 15),
+        Ore(125_000),
+        Some(1930),
+        None,
+        false,
+        Some(6110),
+    )
+    .await
+    .unwrap();
+
+    // provkor_bokslutsfordringar för 2025 måste hitta fakturan (upptagning 2025-12-31 + rättad betalning 2026-01-15)
+    let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(prov.len(), 3, "skulden 2025, vändning och ny betalning 2026");
+
+    // Årsavslut 2025 måste nekas innan bokslutsfordringar bokförts
+    assert!(bokslut::arsavslut(&db, &ctx, ar2025.id).await.is_err());
+
+    // Bokför bokslutsfordringar -> kostnad + moms i 2025, 2440 nollas i 2026
+    let vers = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(vers.len(), 3);
+
+    let ror_2025 = tjanst::rorelser(&db, ar2025.id, None, None, false).await.unwrap();
+    assert_eq!(ror_2025.get(&6110).copied().unwrap_or(Ore::ZERO), Ore(100_000));
+    assert_eq!(ror_2025.get(&2641).copied().unwrap_or(Ore::ZERO), Ore(25_000));
+    assert_eq!(ror_2025.get(&2440).copied().unwrap_or(Ore::ZERO), Ore(-125_000));
+
+    let ar2026: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? AND start = '2026-01-01'")
+            .bind(ctx.id())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    let ror_2026 = tjanst::rorelser(&db, ar2026.id, None, None, false).await.unwrap();
+    assert_eq!(ror_2026.get(&6110).copied().unwrap_or(Ore::ZERO), Ore::ZERO, "ingen kostnad i 2026");
+    assert_eq!(ror_2026.get(&2641).copied().unwrap_or(Ore::ZERO), Ore::ZERO, "ingen moms i 2026");
+    assert_eq!(ror_2026.get(&2440).copied().unwrap_or(Ore::ZERO), Ore(125_000), "2440 regleras i 2026");
+    assert_eq!(saldo(&db, 2440).await, 0);
+}
+
+#[tokio::test]
+async fn kontantmetoden_kreditfaktura_i_januari_fore_bokslut_bokfors_mot_1510() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let ar2025 = boka(&db, &ctx, dag(2025, 3, 1), &[(1910, 10_000), (2018, -10_000)]).await;
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Storgatan 1", "Stockholm", "").await.unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Tjänst".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000,
+            momssats: 25,
+            extern_artikel_ref: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    let f = faktura::utfarda(&db, &ctx, utkast.id, dag(2025, 3, 15)).await.unwrap();
+
+    // Kreditera hela fakturan 15 januari 2026 INNAN bokfor_bokslutsfordringar för 2025
+    faktura::kreditera(&db, &ctx, f.id, dag(2026, 1, 15), None, "").await.unwrap();
+
+    // Provkör och bokför bokslutsfordringar för 2025 -> både fordran (2025-12-31) och kredit (2026-01-15)
+    let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(prov.len(), 2);
+
+    let vers = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(vers.len(), 2);
+
+    // Sammanlagt över båda åren ska 1510, 3001 och 2611 vara 0
+    assert_eq!(saldo(&db, 1510).await, 0, "1510 ska nollas av kreditfakturan");
+    assert_eq!(saldo(&db, 3001).await, 0, "3001 ska nollas av kreditfakturan");
+    assert_eq!(saldo(&db, 2611).await, 0, "2611 ska nollas av kreditfakturan");
+}
+
+/// Leverantörsfaktura på 1 000 kr + 250 kr moms från december 2025, betald i januari 2026.
+async fn levfaktura_betald_i_januari(db: &Db, ctx: &ForetagCtx) -> (Rakenskapsar, i64) {
+    let ar = boka(db, ctx, dag(2025, 11, 1), &[(1930, 1_000_000), (2018, -1_000_000)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let id = underlag::spara(db, &store, ctx, "l.pdf", "application/pdf", b"%PDF-1.4 l").await.unwrap().id;
+    let uppgifter = underlag::UnderlagUppgifter {
+        leverantor: Some("Leverantören AB".into()),
+        datum: Some(dag(2025, 12, 1)),
+        total_ore: Some(Ore(125_000)),
+        moms_ore: Some(Ore(25_000)),
+        konto: Some(5460),
+        obetald: Some(true),
+        ..Default::default()
+    };
+    underlag::spara_uppgifter(db, ctx, id, &uppgifter).await.unwrap();
+    (ar, id)
+}
+
+/// Betalningen bokförd för hand, med en bankavgift på samma verifikation.
+async fn betala_med_avgift(db: &Db, ctx: &ForetagCtx, underlag_id: i64, konto: u16) {
+    boka(db, ctx, dag(2026, 1, 15), &[(konto, 100_000), (2641, 25_000), (6570, 3_000), (1930, -128_000)]).await;
+    sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
+        .bind(underlag_id)
+        .bind(ctx.actor.user_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?").bind(underlag_id).execute(db.pool()).await.unwrap();
+}
+
+#[tokio::test]
+async fn bankavgift_i_betalningen_blir_kvar_nar_leverantorsskulden_tas_upp() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let (ar, id) = levfaktura_betald_i_januari(&db, &ctx).await;
+    betala_med_avgift(&db, &ctx, id, 5460).await;
+
+    bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(saldo(&db, 2440).await, 0, "skulden är betald");
+    assert_eq!(saldo_ar(&db, 5460, "2025").await, 100_000);
+    assert_eq!(saldo(&db, 5460).await, 100_000);
+    assert_eq!(saldo(&db, 2641).await, 25_000);
+    assert_eq!(saldo_ar(&db, 6570, "2026").await, 3_000);
+    // Andra gången finns inget kvar att ta upp
+    assert!(bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn betalning_pa_annat_konto_nekas_i_stallet_for_att_raknas_tva_ganger() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let (ar, id) = levfaktura_betald_i_januari(&db, &ctx).await;
+    boka(&db, &ctx, dag(2026, 1, 15), &[(6110, 125_000), (1930, -125_000)]).await;
+    sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
+        .bind(id)
+        .bind(ctx.actor.user_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let fore = antal_ver(&db).await;
+    assert!(bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.is_err());
+    assert_eq!(antal_ver(&db).await, fore, "inget får sparas");
+}
+
+#[tokio::test]
+async fn delvis_betald_och_sedan_krediterad_faktura_gar_jamnt_ut() {
+    let (db, ctx, ar, f) = faktura_fore_bokslut().await;
+    // Hela fakturan är 1 250 kr. Halva betalas i januari och resten krediteras i februari, före bokslutet.
+    let total = grundbok_core::faktura::fakturasummor(
+        &sqlx::query_as::<_, grundbok_core::faktura::FakturaRad>("SELECT * FROM fakturarad WHERE faktura_id = ?")
+            .bind(f.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap(),
+    )
+    .total;
+    betala_kundfaktura(&db, &ctx, f.id, dag(2026, 1, 15), Ore(total.raw() / 2), Some(1930), None, false).await.unwrap();
+    let halva = NyFakturaRad {
+        beskrivning: "Avdrag".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: total.raw() * 4 / 5 / 2,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    faktura::kreditera(&db, &ctx, f.id, dag(2026, 2, 1), Some(&[halva]), "").await.unwrap();
+
+    bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(saldo(&db, 1510).await, 0);
+    let intakt = total.raw() * 4 / 5;
+    assert_eq!(saldo_ar(&db, 3001, "2025").await, -intakt, "hela intäkten hör till 2025");
+    assert_eq!(saldo(&db, 3001).await, -intakt / 2, "krediteringen minskar 2026");
+    assert_eq!(saldo(&db, 2611).await, -(total.raw() - intakt) / 2);
+}

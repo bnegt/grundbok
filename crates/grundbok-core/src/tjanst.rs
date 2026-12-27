@@ -759,7 +759,7 @@ pub async fn resultat(db: &Db, ar_id: i64) -> Result<Ore> {
         .sum())
 }
 
-/// Beräknar momsdeklarationens rutor (i hela kronor, avrundade enligt Skatteverket) för en period.
+/// Beräknar momsdeklarationens rutor (i hela kronor, öretal strukna mot noll enligt 22 kap. 1 § SFF) för en period.
 pub async fn momsrutor(
     db: &Db,
     foretag_id: i64,
@@ -813,8 +813,8 @@ pub(crate) async fn momsrutor_fran(
             continue;
         }
         let ore = *ore_per_ruta.get(kod).unwrap_or(&0);
-        // Avrunda till hela kronor (Skatteverket)
-        let kr = avrunda_kvot(i128::from(ore), 100);
+        // Stryk öretal mot noll (22 kap. 1 § skatteförfarandeförordningen)
+        let kr = ore / 100;
         rutor.insert(kod.to_string(), kr);
     }
     let utgaende_moms: i64 = ["10", "11", "12", "30", "31", "32"]

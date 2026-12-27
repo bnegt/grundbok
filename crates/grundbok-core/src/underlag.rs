@@ -114,12 +114,9 @@ pub async fn spara(
     Ok(u)
 }
 
-/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
 #[allow(clippy::too_many_arguments)]
-pub async fn bokfor_underlag(
-    db: &Db,
-    ctx: &ForetagCtx,
-    underlag_id: i64,
+fn bygg_underlag_verifikation(
+    u: &Underlag,
     datum: NaiveDate,
     leverantor: &str,
     text: &str,
@@ -127,24 +124,13 @@ pub async fn bokfor_underlag(
     total_ore: Ore,
     moms_ore: Ore,
     motkonto: Option<u16>,
-) -> Result<VerifikationMedRader> {
+) -> Result<NyVerifikation> {
     if total_ore.raw() <= 0 {
         return Err(Fel::regel("Beloppet måste vara större än noll"));
     }
     if moms_ore.raw() < 0 || moms_ore.raw() >= total_ore.raw() {
         return Err(Fel::regel("Ogiltigt momsbelopp"));
     }
-
-    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
-
-    let u: Underlag =
-        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
     if u.status == "bokford" {
         return Err(Fel::konflikt("Underlaget är redan bokfört"));
     }
@@ -166,22 +152,88 @@ pub async fn bokfor_underlag(
         ore: -total_ore,
     });
 
-    let ver = tjanst::bokfor_tx(
-        &mut tx,
-        &konton,
-        ctx,
-        &NyVerifikation {
-            datum,
-            text: text.to_string(),
-            motpart: leverantor.to_string(),
-            hanvisning: u.filnamn.clone(),
-            kalla: "kvitto".to_string(),
-            rader,
-            rattar_id: None,
-            i_last_period: false,
-        },
-    )
-    .await?;
+    Ok(NyVerifikation {
+        datum,
+        text: text.to_string(),
+        motpart: leverantor.to_string(),
+        hanvisning: u.filnamn.clone(),
+        kalla: "kvitto".to_string(),
+        rader,
+        rattar_id: None,
+        i_last_period: false,
+    })
+}
+
+/// Provkör bokföring av ett underlag utan att spara något i databasen.
+#[allow(clippy::too_many_arguments)]
+pub async fn provkor_bokfor_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    leverantor: &str,
+    text: &str,
+    kostnadskonto: u16,
+    total_ore: Ore,
+    moms_ore: Ore,
+    motkonto: Option<u16>,
+) -> Result<tjanst::ProvkorResultat> {
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let ny_ver = bygg_underlag_verifikation(
+        &u,
+        datum,
+        leverantor,
+        text,
+        kostnadskonto,
+        total_ore,
+        moms_ore,
+        motkonto,
+    )?;
+    tjanst::provkor(db, ctx, &ny_ver).await
+}
+
+/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
+#[allow(clippy::too_many_arguments)]
+pub async fn bokfor_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    leverantor: &str,
+    text: &str,
+    kostnadskonto: u16,
+    total_ore: Ore,
+    moms_ore: Ore,
+    motkonto: Option<u16>,
+) -> Result<VerifikationMedRader> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let ny_ver = bygg_underlag_verifikation(
+        &u,
+        datum,
+        leverantor,
+        text,
+        kostnadskonto,
+        total_ore,
+        moms_ore,
+        motkonto,
+    )?;
+
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
 
     sqlx::query(
         "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",

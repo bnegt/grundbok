@@ -622,3 +622,103 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
         serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(vers.len(), 1);
 }
+
+#[tokio::test]
+async fn bokfor_underlag_via_kommando_med_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Ladda upp kvitto via multipart
+    let boundary = "----grundboktest31";
+    let body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"kvitto31.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\r\n\
+         %PDF-1.4 kvitto31\r\n\
+         --{boundary}--\r\n"
+    );
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/receipts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let up_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(up.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let uid = up_body["id"].as_i64().unwrap();
+
+    // 2. Provkör bokfor_underlag (?dry_run=true) -> räknar ut netto 10 000 + moms 2 500 mot 1930
+    let cmd = serde_json::json!({
+        "command": "bokfor_underlag",
+        "payload": {
+            "underlag_id": uid,
+            "datum": "2025-05-01",
+            "leverantor": "Programvaru AB",
+            "text": "Licens",
+            "kostnadskonto": 5420,
+            "total_ore": 12500,
+            "moms_ore": 2500
+        }
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["result"]["omslutning"], 12500);
+
+    // 3. Bokför kvittot på riktigt
+    let save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CREATED);
+    let save_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(save.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let ver_id = save_body["result"]["verifikation"]["id"].as_i64().unwrap();
+
+    // 4. Verifiera att kvittot är kopplat till verifikationen
+    let bilagor = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{ver_id}/attachments"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bilagor.status(), StatusCode::OK);
+    let list: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(bilagor.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], uid);
+}

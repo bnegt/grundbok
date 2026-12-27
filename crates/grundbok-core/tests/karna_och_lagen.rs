@@ -1047,3 +1047,153 @@ async fn dagens_datum_foljer_svensk_tid_efter_midnatt() {
     assert!(res_idag.is_ok(), "2026-12-28 ska tillåtas kl 00:30 svensk tid: {res_idag:?}");
     assert!(res_imorgon.is_err(), "2026-12-29 ska nekas som framtida datum");
 }
+
+#[tokio::test]
+async fn momsperiod_bokfor_las_och_aterkalla_med_provkorning() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    // Försäljning 10 000 kr + 2 500 kr moms i Q1 2025
+    let v1 = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 2, 15).unwrap(),
+            text: "Försäljning Q1".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(1_250_000) },
+                NyRad { konto: 3001, ore: Ore(-1_000_000) },
+                NyRad { konto: 2611, ore: Ore(-250_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let q1_start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let q1_slut = NaiveDate::from_ymd_opt(2025, 3, 31).unwrap();
+
+    // 1. Provkör momsperiod via Command (dry_run = true) -> sparar inget
+    let prov = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforMomsperiod {
+            start: q1_start,
+            slut: q1_slut,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prov.dry_run);
+    assert_eq!(prov.result["rutor"]["49"], 2500);
+    assert!(grundbok_core::moms::lista(&db, ctx.id()).await.unwrap().is_empty());
+
+    // 2. Bokför momsperiod via Command -> låser last_till = 2025-03-31 och tömmer 2611 mot 2650
+    let bokf = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforMomsperiod {
+            start: q1_start,
+            slut: q1_slut,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let mp_id = bokf.result["momsperiod"]["id"].as_i64().unwrap();
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(ar.last_till.as_deref(), Some("2025-03-31"));
+
+    // Försök att bokföra i den låsta perioden måste nekas
+    let nekas = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+            text: "Sent kvitto".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await;
+    assert!(nekas.is_err(), "bokföring i låst momsperiod ska nekas");
+
+    // 3. Provkör återkallande (dry_run = true) -> sparar inget
+    let prov_ater = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AterkallaMomsperiod {
+            momsperiod_id: mp_id,
+            datum: None,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prov_ater.dry_run);
+    assert!(prov_ater.result["ny_last_till"].is_null());
+
+    // 4. Återkalla momsperioden -> vändande verifikation skapas och last_till blir NULL
+    let ater = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AterkallaMomsperiod {
+            momsperiod_id: mp_id,
+            datum: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ater.result["momsperiod"]["aterkallad"], 1);
+    assert!(ater.result["verifikation"].is_object());
+
+    let ar_efter: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(ar_efter.last_till, None);
+
+    // Nu går det åter att bokföra i Q1
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+            text: "Sent kvitto efter återkallande".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+}

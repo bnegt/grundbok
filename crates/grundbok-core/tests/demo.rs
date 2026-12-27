@@ -111,6 +111,15 @@ async fn riktig_bokforing_kan_inte_bli_demo_eller_aterstallas() {
     let riktig = dir.path().join("riktig");
     let db = Db::connect_sqlite(riktig.join(demo::DATABASFIL)).await.unwrap();
     db.pool().close().await;
+    // SQLite stänger filen i en egen tråd och flyttar då över WAL-filen till databasen
+    let wal = riktig.join(format!("{}-wal", demo::DATABASFIL));
+    for _ in 0..1000 {
+        if !wal.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!wal.exists(), "databasen stängdes inte");
     let fore = innehall(&riktig);
     for aterstall in [false, true] {
         assert!(demo::oppna(&riktig, aterstall).await.is_err());

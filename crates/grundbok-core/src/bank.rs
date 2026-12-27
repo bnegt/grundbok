@@ -232,8 +232,6 @@ pub async fn spara_bankimport(
         .bind(imp_id)
         .execute(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "konto": konto, "sha256": sha, "nya": nya, "dubbletter": dubb });
-    Db::logga_andring(&mut tx, ctx, "Bankimport", imp_id, "ny", filnamn, &falt).await?;
     tx.commit().await?;
     Ok((imp_id, nya, dubb))
 }
@@ -368,16 +366,6 @@ pub async fn ignorera_bankrad(
         .bind(rad.id)
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Banktransaktion",
-        uppd.id,
-        "andrad",
-        &uppd.text,
-        &serde_json::json!({ "status": ["ny", "ignorerad"] }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -413,16 +401,6 @@ pub async fn aterstall_bankrad(
         .bind(rad.id)
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Banktransaktion",
-        uppd.id,
-        "andrad",
-        &uppd.text,
-        &serde_json::json!({ "status": ["ignorerad", "ny"] }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -431,14 +409,14 @@ pub async fn aterstall_bankrad(
 /// Returnerar antal borttagna bankrader.
 pub async fn angra_bankimport(db: &Db, ctx: &ForetagCtx, import_id: i64) -> Result<usize> {
     let mut tx = db.begin_handelse(ctx, "angra_bankimport").await?;
-    let imp: Option<(i64, String, i64)> = sqlx::query_as(
-        "SELECT id, filnamn, konto_id FROM bankimport WHERE id = ? AND foretag_id = ?",
+    let imp: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM bankimport WHERE id = ? AND foretag_id = ?",
     )
     .bind(import_id)
     .bind(ctx.id())
     .fetch_optional(&mut *tx)
     .await?;
-    let (id, filnamn, konto_id) = imp.ok_or_else(|| Fel::saknas("Bankimporten finns inte"))?;
+    let (id,) = imp.ok_or_else(|| Fel::saknas("Bankimporten finns inte"))?;
 
     let (antal_bokforda,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM banktransaktion \
@@ -463,16 +441,6 @@ pub async fn angra_bankimport(db: &Db, ctx: &ForetagCtx, import_id: i64) -> Resu
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Bankimport",
-        id,
-        "bort",
-        &filnamn,
-        &serde_json::json!({ "konto_id": konto_id, "borttagna_rader": antal }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(antal)
 }
@@ -558,7 +526,6 @@ pub async fn skapa_regel(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(&mut tx, ctx, "Bankregel", r.id, "ny", &r.innehaller, &serde_json::to_value(&r)?).await?;
     tx.commit().await?;
     Ok(r)
 }
@@ -578,13 +545,7 @@ pub async fn andra_regel(
 ) -> Result<Regel> {
     validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
     let mut tx = db.begin_handelse(ctx, "andra_bankregel").await?;
-    let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
-        .bind(regel_id)
-        .bind(ctx.id())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Fel::saknas("Regeln finns inte"))?;
-    sqlx::query(
+    let andrad = sqlx::query(
         "UPDATE regel SET innehaller = ?, riktning = ?, konto_id = ?, namn = ?, motpart = ?, ore = ? \
          WHERE id = ? AND foretag_id = ?",
     )
@@ -599,12 +560,13 @@ pub async fn andra_regel(
     .execute(&mut *tx)
     .await
     .map_err(regel_finns_redan)?;
+    if andrad.rows_affected() == 0 {
+        return Err(Fel::saknas("Regeln finns inte"));
+    }
     let r: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ?")
         .bind(regel_id)
         .fetch_one(&mut *tx)
         .await?;
-    let falt = crate::foretag::andrade_falt(&fore, &r)?;
-    Db::logga_andring(&mut tx, ctx, "Bankregel", r.id, "andrad", &r.innehaller, &falt).await?;
     tx.commit().await?;
     Ok(r)
 }
@@ -612,14 +574,14 @@ pub async fn andra_regel(
 /// Tar bort en standardregel.
 pub async fn ta_bort_regel(db: &Db, ctx: &ForetagCtx, regel_id: i64) -> Result<()> {
     let mut tx = db.begin_handelse(ctx, "ta_bort_bankregel").await?;
-    let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
+    let borttagen = sqlx::query("DELETE FROM regel WHERE id = ? AND foretag_id = ?")
         .bind(regel_id)
         .bind(ctx.id())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Fel::saknas("Regeln finns inte"))?;
-    sqlx::query("DELETE FROM regel WHERE id = ?").bind(fore.id).execute(&mut *tx).await?;
-    Db::logga_andring(&mut tx, ctx, "Bankregel", fore.id, "bort", &fore.innehaller, &serde_json::to_value(&fore)?).await?;
+        .execute(&mut *tx)
+        .await?;
+    if borttagen.rows_affected() == 0 {
+        return Err(Fel::saknas("Regeln finns inte"));
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -734,9 +696,6 @@ pub async fn skapa_avstamning(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let namn = format!("Avstämning {konto} per {datum}");
-    let falt = serde_json::json!({ "bank_ore": bank_ore, "bokfort_ore": bokfort, "forklaring": forklaring });
-    Db::logga_andring(&mut tx, ctx, "Avstamning", avst.id, "ny", &namn, &falt).await?;
     tx.commit().await?;
     Ok(avst)
 }

@@ -135,7 +135,8 @@ async fn forsta_anvandaren_skapas_med_tjanstetoken_och_darefter_kravs_vem() {
     let logg = db.lista_andringar(svar["id"].as_i64().unwrap(), Some("Foretag"), None, None).await.unwrap();
     assert_eq!(logg.len(), 1);
     assert_eq!((logg[0].handling.as_str(), logg[0].anvandare_id), ("ny", Some(1)));
-    assert!(logg[0].falt.contains(r#""administrator":2"#));
+    let logg = db.lista_andringar(svar["id"].as_i64().unwrap(), Some("Medlemskap"), None, None).await.unwrap();
+    assert!(logg.len() == 1 && logg[0].falt.contains(r#""anvandare_id":2,"admin":1"#), "{logg:?}");
 }
 
 #[tokio::test]
@@ -160,7 +161,9 @@ async fn api_nyckel_maste_ha_admin_och_skapar_bara_foretag_at_sig_sjalv() {
     assert_eq!(status, StatusCode::CREATED);
     let logg = db.lista_andringar(fid, Some("Anvandare"), None, None).await.unwrap();
     assert_eq!((logg[0].objekt, logg[0].anvandare_id), (ny["id"].as_i64().unwrap(), Some(1)));
-    assert!(!logg[0].falt.contains("losenord"));
+    let falt: serde_json::Value = serde_json::from_str(&logg[0].falt).unwrap();
+    assert_eq!(falt["losenord_hash"], json!({ "dolt": true }), "varken lösenordet eller dess hash får loggas");
+    assert!(!logg[0].falt.contains("argon2"));
 }
 
 #[tokio::test]

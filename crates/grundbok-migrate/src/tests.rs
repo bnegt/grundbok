@@ -5,7 +5,7 @@ use tempfile::TempDir;
 use super::*;
 
 /// Tabeller som bara finns i Grundbok och inte har någon förlaga i källan.
-const BARA_GRUNDBOK: &[&str] = &["anvandare", "api_nyckel", "idempotency_post", "webhook", "extern_modul"];
+const BARA_GRUNDBOK: &[&str] = &["anvandare", "api_nyckel", "idempotency_post", "webhook", "extern_modul", "pagaende_handelse"];
 /// Kolumner som bara finns i Grundbok och får sitt standardvärde.
 const NYA_KOLUMNER: &[(&str, &str)] = &[
     ("delagare", "roll"),
@@ -19,6 +19,7 @@ const NYA_KOLUMNER: &[(&str, &str)] = &[
     ("handelse", "angrar_id"),
     ("handelse", "orsakad_av_id"),
     ("andring", "handelse_id"),
+    ("andring", "klass"),
 ];
 
 /// Förväntat värde i målet, som text, för varje (tabell, kolumn).
@@ -317,11 +318,9 @@ async fn borttagna_id_ateranvands_inte() {
     let k = kalla().await;
     k.sql("UPDATE sqlite_sequence SET seq = 50 WHERE name = 'bokforing_kund'").await;
     k.kor().await.unwrap();
-    let res = sqlx::query("INSERT INTO kund (foretag_id, namn, adress, ort) VALUES (1, 'Ny', '', '')")
-        .execute(k.mal().await.pool())
-        .await
-        .unwrap();
-    assert_eq!(res.last_insert_rowid(), 51);
+    let ctx = grundbok_core::ForetagCtx::new(1, grundbok_core::Actor::new(1, "anna", "test"));
+    let ny = grundbok_core::faktura::skapa_kund(&k.mal().await, &ctx, "Ny", "", "", "").await.unwrap();
+    assert_eq!(ny.id, 51);
 }
 
 #[tokio::test]

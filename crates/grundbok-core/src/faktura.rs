@@ -145,8 +145,6 @@ pub async fn skapa_kund(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "orgnr": k.orgnr, "adress": k.adress, "ort": k.ort });
-    Db::logga_andring(&mut tx, ctx, "Kund", k.id, "ny", &k.namn, &falt).await?;
     tx.commit().await?;
     Ok(k)
 }
@@ -212,8 +210,6 @@ pub(crate) async fn skapa_utkast_tx(
         .bind(fid)
         .fetch_one(&mut **tx)
         .await?;
-    let falt = serde_json::json!({ "kund_id": f.kund_id, "betalningsvillkor": f.betalningsvillkor, "rader": rader });
-    Db::logga_andring(tx, ctx, "Faktura", f.id, "ny", "Fakturautkast", &falt).await?;
     Ok(f)
 }
 
@@ -295,8 +291,6 @@ pub async fn uppdatera_kund(
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let diff = crate::foretag::andrade_falt(&fore, &uppd)?;
-    Db::logga_andring(&mut tx, ctx, "Kund", uppd.id, "andrad", &uppd.namn, &diff).await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -421,11 +415,6 @@ pub async fn uppdatera_utkast(
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let mut diff = crate::foretag::andrade_falt(&fore, &uppd)?;
-    if let Some(rader) = &andring.rader {
-        diff["nya_rader"] = serde_json::to_value(rader)?;
-    }
-    Db::logga_andring(&mut tx, ctx, "Faktura", uppd.id, "andrad", "Fakturautkast", &diff).await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -447,16 +436,6 @@ pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Resul
         .bind(fore.id)
         .execute(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Faktura",
-        fore.id,
-        "bort",
-        "Fakturautkast",
-        &serde_json::json!({ "faktura_id": fore.id }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -608,8 +587,6 @@ pub async fn utfarda(
         .await?;
     }
 
-    let falt = serde_json::json!({ "nummer": [null, nummer], "datum": [null, utfardad.datum] });
-    Db::logga_andring(&mut tx, ctx, "Faktura", utfardad.id, "andrad", &format!("Faktura {nummer} utfärdad"), &falt).await?;
     tx.commit().await?;
     Ok(utfardad)
 }
@@ -832,9 +809,6 @@ pub async fn kreditera(
         .await?;
     }
 
-    let falt = serde_json::json!({ "nummer": nummer, "datum": utfardad.datum, "krediterar_nummer": orig_nr });
-    let namn = format!("Kreditfaktura {nummer} för faktura {orig_nr}");
-    Db::logga_andring(&mut tx, ctx, "Faktura", utfardad.id, "ny", &namn, &falt).await?;
     tx.commit().await?;
     Ok(utfardad)
 }

@@ -319,16 +319,6 @@ pub async fn uppratta(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Arsbokslut",
-        row.id,
-        "ny",
-        &format!("{slag} {}", ar.etikett()),
-        &serde_json::json!({ "slag": slag, "ar_id": ar.id, "pdf_sha256": row.pdf_sha256 }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -375,16 +365,6 @@ pub async fn koppla_undertecknat(
         .bind(bef.id)
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Arsbokslut",
-        uppd.id,
-        "andrad",
-        "Undertecknat årsbokslut",
-        &serde_json::json!({ "undertecknat_id": underlag_id }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(uppd)
 }

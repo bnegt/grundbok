@@ -200,7 +200,7 @@ impl Miljo {
         self.kor(&c, "spara_kontoval", json!({ "konto": 6110, "namn": "Papper" })).await;
         self.kor(&c, "lagg_till_bankkonto", json!({ "konto": 1940 })).await;
         self.kor(&c, "ta_bort_bankkonto", json!({ "konto": 1940 })).await;
-        self.kor(&c, "uppdatera_mall", json!({ "meddelande": "Hej" })).await;
+        self.kor(&c, "uppdatera_mall", json!({ "fot_text": "Hej" })).await;
         self.kor(&c, "spara_systemdokumentation", json!({ "text": "Så här bokför vi" })).await;
     }
 
@@ -314,6 +314,7 @@ async fn offert_till_faktura_loggas_pa_bada() {
     let offert = m.kor(&c, "skapa_dokument", json!({ "slag": "offert", "kund_id": 1, "datum": "2025-06-10", "rader": rad })).await;
     let fore = m.loggrader().await;
     let f = dokument::till_faktura(&m.db, &c, offert["id"].as_i64().unwrap(), 30).await.unwrap();
-    assert_eq!(m.loggrader().await, fore + 2);
+    // Utkastet, dess rad och offerten
+    assert_eq!(m.loggrader().await, fore + 3);
     assert!(m.senaste().await.contains(&format!("[null,{}]", f.id)), "{}", m.senaste().await);
 }

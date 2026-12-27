@@ -1,5 +1,8 @@
 //! Demoföretaget: innehållet, och att ingen annan katalog än demons egen kan ändras.
 
+mod common;
+
+use common::andra;
 use std::path::Path;
 
 use chrono::NaiveDate;
@@ -127,7 +130,7 @@ async fn demon_bevaras_vid_omstart_och_gar_att_aterstalla() {
     let (db, _) = demo::oppna(&katalog, false).await.unwrap();
     assert!(demo::ar_demokatalog(&katalog));
     let antal_fran_borjan = antal(&db, kunder).await;
-    sqlx::query("INSERT INTO kund (foretag_id, namn, adress, ort) VALUES (1, 'Egen kund', '', '')").execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("INSERT INTO kund (foretag_id, namn, adress, ort) VALUES (1, 'Egen kund', '', '')")).await.unwrap();
     db.pool().close().await;
     std::fs::write(katalog.join("egen-anteckning.txt"), "kvar").unwrap();
 

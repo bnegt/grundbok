@@ -13,6 +13,7 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
+use crate::loggning::{self, LoggTabell};
 use crate::types::{Fel, Result};
 use crate::webhooks;
 
@@ -100,6 +101,11 @@ pub trait Modul: Send + Sync {
         &[]
     }
 
+    /// Hur modulens tabeller loggas. Alla tabeller som heter `mod_<namn>_*` måste finnas med.
+    fn loggade_tabeller(&self) -> &'static [LoggTabell] {
+        &[]
+    }
+
     /// Reagerar på en domänhändelse från Grundbok.
     fn pa_handelse<'a>(
         &'a self,
@@ -124,12 +130,27 @@ impl ModulRegistry {
         self.moduler.push(modul);
     }
 
-    /// Kör samtliga inbyggda modulers SQL-migreringar (idempotent `CREATE TABLE IF NOT EXISTS`).
+    /// Kör samtliga inbyggda modulers SQL-migreringar (idempotent `CREATE TABLE IF NOT EXISTS`)
+    /// och ser till att ändringar i modulernas tabeller loggas.
     pub async fn init_alla(&self, db: &Db) -> Result<()> {
         for m in &self.moduler {
+            let mut tx = db.begin_write().await?;
             for sql in m.migreringar() {
-                sqlx::raw_sql(sql).execute(db.pool()).await?;
+                sqlx::raw_sql(sql).execute(&mut *tx).await?;
             }
+            let prefix = format!("mod_{}_", m.namn());
+            let tabeller: Vec<(String,)> =
+                sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, length(?1)) = ?1")
+                    .bind(&prefix)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for (tabell,) in tabeller {
+                if !m.loggade_tabeller().iter().any(|t| t.tabell == tabell) {
+                    return Err(Fel::regel(format!("Modulen '{}' loggar inte tabellen {tabell}", m.namn())));
+                }
+            }
+            loggning::installera(&mut tx, m.loggade_tabeller()).await?;
+            tx.commit().await?;
         }
         Ok(())
     }
@@ -193,11 +214,6 @@ pub async fn registrera_extern(
         return Err(Fel::regel("Ogiltigt modulnamn (använd a-z, 0-9, - eller _)"));
     }
     let mut tx = db.begin_handelse(ctx, "registrera_extern_modul").await?;
-    let fore: Option<ExternModul> = sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
-        .bind(ctx.id())
-        .bind(&n)
-        .fetch_optional(&mut *tx)
-        .await?;
     sqlx::query(
         "INSERT INTO extern_modul (foretag_id, namn, version, beskrivning, bas_url, aktiv) \
          VALUES (?, ?, ?, ?, ?, 1) \
@@ -217,16 +233,6 @@ pub async fn registrera_extern(
             .bind(&n)
             .fetch_one(&mut *tx)
             .await?;
-    let falt = |m: &ExternModul| {
-        serde_json::json!({
-            "version": m.version, "beskrivning": m.beskrivning, "server": crate::webhooks::server_i_adress(&m.bas_url),
-        })
-    };
-    let (handling, falt) = match &fore {
-        Some(fore) => ("andrad", crate::foretag::andrade_falt(&falt(fore), &falt(&m))?),
-        None => ("ny", falt(&m)),
-    };
-    Db::logga_andring(&mut tx, ctx, "ExternModul", m.id, handling, &m.namn, &falt).await?;
     tx.commit().await?;
     Ok(m)
 }

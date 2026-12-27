@@ -103,16 +103,6 @@ pub async fn spara(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Underlag",
-        u.id,
-        "ny",
-        &u.filnamn,
-        &serde_json::json!({"filnamn": u.filnamn}),
-    )
-    .await?;
     tx.commit().await?;
     Ok(u)
 }
@@ -393,16 +383,6 @@ pub(crate) async fn koppla_underlag_tx(
             .execute(&mut **tx)
             .await?;
     }
-    Db::logga_andring(
-        tx,
-        ctx,
-        "Koppling",
-        kid,
-        "ny",
-        &format!("Verifikation #{verifikation_id} – {}", u.filnamn),
-        &serde_json::json!({ "verifikation_id": verifikation_id, "underlag_id": u.id }),
-    )
-    .await?;
     Ok(kid)
 }
 
@@ -552,7 +532,6 @@ pub async fn spara_uppgifter(
     .execute(&mut *tx)
     .await?;
     u.varningar = "[]".to_string();
-    logga_uppgifter(&mut tx, ctx, &gammalt, &u).await?;
     tx.commit().await?;
     Ok(u)
 }
@@ -589,31 +568,7 @@ pub(crate) async fn markera_bilaga_tx(
         .bind(u.id)
         .execute(&mut **tx)
         .await?;
-    logga_uppgifter(tx, ctx, &gammalt, &u).await?;
     Ok(u)
-}
-
-/// Skriver de ändrade fälten med gammalt och nytt värde till ändringsloggen.
-async fn logga_uppgifter(
-    tx: &mut SkrivTx<'_>,
-    ctx: &ForetagCtx,
-    fore: &Underlag,
-    efter: &Underlag,
-) -> Result<()> {
-    let (fore, efter_json) = (serde_json::to_value(fore)?, serde_json::to_value(efter)?);
-    let mut falt = serde_json::Map::new();
-    for namn in [
-        "status", "leverantor", "datum", "forfallodatum", "total_ore", "moms_ore", "konto_id", "beskrivning",
-        "omvand",
-    ] {
-        if fore[namn] != efter_json[namn] {
-            falt.insert(namn.to_string(), serde_json::json!([fore[namn], efter_json[namn]]));
-        }
-    }
-    if falt.is_empty() {
-        return Ok(());
-    }
-    Db::logga_andring(tx, ctx, "Underlag", efter.id, "andrad", &efter.filnamn, &falt.into()).await
 }
 
 /// Resultatet när ett kvitto kompletterar ett köp som redan bokförts från banken.

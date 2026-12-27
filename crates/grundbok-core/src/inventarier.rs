@@ -157,11 +157,6 @@ pub async fn skapa_inventarie(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({
-        "konto": konto, "anskaffad": inv.anskaffad, "anskaffning_ore": inv.anskaffning_ore,
-        "anvandningstid": inv.anvandningstid,
-    });
-    Db::logga_andring(&mut tx, ctx, "Inventarie", inv.id, "ny", &inv.namn, &falt).await?;
     tx.commit().await?;
     Ok(inv)
 }
@@ -643,14 +638,13 @@ pub async fn avyttra(
     let datum = avyttring.datum.format("%Y-%m-%d").to_string();
     let ver_id = ver.as_ref().map(|v| v.verifikation.id);
     let uppd =
-        satt_avgang(&mut tx, ctx, &inv, &avyttring.slag, Some(&datum), avyttring.ersattning_ore.raw(), ver_id).await?;
+        satt_avgang(&mut tx, &inv, &avyttring.slag, Some(&datum), avyttring.ersattning_ore.raw(), ver_id).await?;
     tx.commit().await?;
     Ok((uppd, ver))
 }
 
 async fn satt_avgang(
     tx: &mut SkrivTx<'_>,
-    ctx: &ForetagCtx,
     inv: &Inventarie,
     slag: &str,
     datum: Option<&str>,
@@ -671,8 +665,6 @@ async fn satt_avgang(
         .bind(inv.id)
         .fetch_one(&mut **tx)
         .await?;
-    let diff = crate::foretag::andrade_falt(inv, &uppd)?;
-    Db::logga_andring(tx, ctx, "Inventarie", uppd.id, "andrad", &uppd.namn, &diff).await?;
     Ok(uppd)
 }
 
@@ -698,7 +690,7 @@ pub async fn angra_avyttring(db: &Db, ctx: &ForetagCtx, inventarie_id: i64) -> R
         if let Some(ar) = ar_med_datum(&mut tx, ctx.id(), &datum).await? {
             krav_fore_avskrivning(&mut tx, &ar).await?;
         }
-        satt_avgang(&mut tx, ctx, &inv, "", None, 0, None).await?;
+        satt_avgang(&mut tx, &inv, "", None, 0, None).await?;
     }
     let uppd: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
         .bind(inv.id)
@@ -737,6 +729,6 @@ pub(crate) async fn aterstall_vid_rattelse(
             )));
         }
     }
-    satt_avgang(tx, ctx, &inv, "", None, 0, None).await?;
+    satt_avgang(tx, &inv, "", None, 0, None).await?;
     Ok(())
 }

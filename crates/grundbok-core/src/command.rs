@@ -142,6 +142,32 @@ pub enum Command {
         text: Option<String>,
         motpart: String,
     },
+    SkapaBankregel {
+        innehaller: String,
+        riktning: String,
+        konto: u16,
+        #[serde(default)]
+        namn: String,
+        #[serde(default)]
+        motpart: String,
+        #[serde(default)]
+        ore: Ore,
+    },
+    AndraBankregel {
+        regel_id: i64,
+        innehaller: String,
+        riktning: String,
+        konto: u16,
+        #[serde(default)]
+        namn: String,
+        #[serde(default)]
+        motpart: String,
+        #[serde(default)]
+        ore: Ore,
+    },
+    TaBortBankregel {
+        regel_id: i64,
+    },
     SkapaAvstamning {
         ar_id: i64,
         konto: u16,
@@ -316,6 +342,9 @@ impl Command {
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::SkapaBankregel { .. } => "skapa_bankregel",
+            Self::AndraBankregel { .. } => "andra_bankregel",
+            Self::TaBortBankregel { .. } => "ta_bort_bankregel",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
             Self::SkapaInventarie { .. } => "skapa_inventarie",
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
@@ -371,6 +400,9 @@ impl Command {
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
+            CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra en befintlig standardregel för bankrader" },
+            CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort en standardregel för bankrader" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
             CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till post i inventarieförteckningen" },
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
@@ -668,6 +700,20 @@ pub async fn execute(
             serde_json::to_value(
                 bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
             )?
+        }
+        Command::SkapaBankregel { innehaller, riktning, konto, namn, motpart, ore } => {
+            serde_json::to_value(
+                bank::skapa_regel(db, ctx, &innehaller, &riktning, konto, &namn, &motpart, ore).await?,
+            )?
+        }
+        Command::AndraBankregel { regel_id, innehaller, riktning, konto, namn, motpart, ore } => {
+            serde_json::to_value(
+                bank::andra_regel(db, ctx, regel_id, &innehaller, &riktning, konto, &namn, &motpart, ore).await?,
+            )?
+        }
+        Command::TaBortBankregel { regel_id } => {
+            bank::ta_bort_regel(db, ctx, regel_id).await?;
+            json!({ "borttagen": regel_id })
         }
         Command::SkapaAvstamning { ar_id, konto, datum, bank_ore, bokfort_ore, forklaring } => {
             serde_json::to_value(

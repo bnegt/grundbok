@@ -1107,6 +1107,24 @@ async fn ai_discover_ep(
     Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
 }
 
+async fn lista_bankregler_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bank::Regel>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bank::lista_regler(&state.db, ctx.id()).await?))
+}
+
+async fn bank_forslag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bank::BankradForslag>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bank::foresla_fran_regler(&state.db, ctx.id()).await?))
+}
+
 async fn lista_momsperioder_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1295,6 +1313,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
+        .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
+        .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
         .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
         .route("/api/v1/companies/{company_id}/proposals", post(skapa_forslag_ep))

@@ -23,6 +23,7 @@ pub mod inventarier;
 pub mod k2_ab;
 pub mod kontoplan;
 pub mod modul;
+pub mod moms;
 pub mod oversikt;
 pub mod paket;
 pub mod pdf;

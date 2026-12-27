@@ -1026,6 +1026,15 @@ async fn ai_discover_ep(
     Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
 }
 
+async fn lista_momsperioder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::moms::Momsperiod>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
+}
+
 /// Realtidsström (Server-Sent Events) för ett företag.
 /// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
 async fn events_sse_ep(
@@ -1086,6 +1095,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/proposals", post(skapa_forslag_ep))
         .route(

@@ -610,6 +610,23 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
     Ok(ut)
 }
 
+/// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
+pub(crate) async fn resultat_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ar_id: i64,
+) -> Result<Ore> {
+    let (summa,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id >= 3000",
+    )
+    .bind(ar_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Ore(summa))
+}
+
 /// Årets resultat som det är bokfört (vinst är minus, före årsavslut).
 pub async fn resultat(db: &Db, ar_id: i64) -> Result<Ore> {
     let ror = rorelser(db, ar_id, None, None, true).await?;

@@ -73,19 +73,22 @@ pub async fn arsavslut(
     ctx: &ForetagCtx,
     ar_id: i64,
 ) -> Result<Option<VerifikationMedRader>> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
             .bind(ar_id)
             .bind(ctx.id())
-            .fetch_optional(db.pool())
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
 
-    let foretag = hamta_foretag(db, ctx.id()).await?;
-    let res = tjanst::resultat(db, ar.id).await?;
+    let res = tjanst::resultat_tx(&mut tx, ar.id).await?;
     let ver = if !res.is_zero() {
         // res < 0 betyder vinst i bokföringen (kredit > debet på 3000-8998).
         // För att nollställa resultaträkningen: debet 8999 (-res), kredit eget kapital (res).
@@ -111,7 +114,7 @@ pub async fn arsavslut(
                     "SELECT * FROM delagare WHERE foretag_id = ? ORDER BY plats",
                 )
                 .bind(ctx.id())
-                .fetch_all(db.pool())
+                .fetch_all(&mut *tx)
                 .await?;
                 if delagare.is_empty() {
                     rader.push(NyRad {
@@ -130,8 +133,9 @@ pub async fn arsavslut(
             }
         }
         Some(
-            tjanst::bokfor(
-                db,
+            tjanst::bokfor_tx(
+                &mut tx,
+                &konton,
                 ctx,
                 &NyVerifikation {
                     datum: ar.slut_date()?,
@@ -152,8 +156,9 @@ pub async fn arsavslut(
 
     sqlx::query("UPDATE rakenskapsar SET stangt = 1 WHERE id = ?")
         .bind(ar.id)
-        .execute(db.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(ver)
 }
 

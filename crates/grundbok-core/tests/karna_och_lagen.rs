@@ -747,3 +747,96 @@ async fn samtidiga_bokfor_underlag_bokfor_bara_en_gang() {
     assert_eq!(antal_ver, 10);
     assert_eq!(antal_kopp, 10);
 }
+
+#[tokio::test]
+async fn arsavslut_ar_atomart_vid_samtidig_bokforing_och_dubbelanrop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("arsavslut_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Bokslutstest AB".to_string(),
+            orgnr: "559123-4571".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let v = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
+            text: "Försäljning".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(100_000) },
+                NyRad { konto: 3001, ore: Ore(-100_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ar_id = v.verifikation.ar_id;
+
+    // Kör två samtidiga årsavslut + en samtidig bokföring mot samma år
+    let extra = NyVerifikation {
+        datum: NaiveDate::from_ymd_opt(2025, 11, 1).unwrap(),
+        text: "Sen försäljning".into(),
+        motpart: "Kund AB".into(),
+        hanvisning: "".into(),
+        kalla: "manuell".into(),
+        rader: vec![
+            NyRad { konto: 1930, ore: Ore(50_000) },
+            NyRad { konto: 3001, ore: Ore(-50_000) },
+        ],
+        rattar_id: None,
+        i_last_period: false,
+    };
+
+    let (a1, a2, _b) = tokio::join!(
+        bokslut::arsavslut(&db, &ctx, ar_id),
+        bokslut::arsavslut(&db, &ctx, ar_id),
+        tjanst::bokfor(&db, &ctx, &extra),
+    );
+
+    let ok_avslut = usize::from(a1.is_ok()) + usize::from(a2.is_ok());
+    assert_eq!(ok_avslut, 1, "årsavslut får bara lyckas exakt en gång");
+    let err = a1.err().or_else(|| a2.err()).unwrap();
+    assert!(matches!(err, grundbok_core::Fel::Konflikt(_)));
+
+    // Oavsett om `extra` bokfördes före eller nekades efter årsavslutet måste 3000–8999 summera till 0
+    let (netto_rr,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND r.konto_id >= 3000",
+    )
+    .bind(ar_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(netto_rr, 0, "resultatkonton måste vara helt nollställda efter årsavslut");
+
+    let (stangt,): (bool,) = sqlx::query_as("SELECT stangt FROM rakenskapsar WHERE id = ?")
+        .bind(ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(stangt);
+}

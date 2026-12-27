@@ -10,7 +10,7 @@ use crate::foretag::{alla_konton, hamta_foretag};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
-use crate::underlag::Underlag;
+use crate::underlag::{kopsrader, Underlag};
 
 /// Högsta tillåtna växelkursskillnad i procent av kvarvarande belopp vid slutbetalning.
 pub const MAX_KURSSKILLNAD_PROCENT: i64 = 3;
@@ -504,6 +504,10 @@ pub async fn betala_leverantorsfaktura(
     }
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
+    let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
 
     let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(underlag_id)
@@ -593,17 +597,7 @@ pub async fn betala_leverantorsfaktura(
         } else {
             0
         };
-        let netto_del = del.raw() - moms_del;
-        vrader.push(NyRad {
-            konto: kk,
-            ore: Ore(netto_del),
-        });
-        if moms_del > 0 {
-            vrader.push(NyRad {
-                konto: kontoplan::INGAENDE_MOMS,
-                ore: Ore(moms_del),
-            });
-        }
+        vrader.extend(kopsrader(&konton, momsregistrerad, &u.omvand, kk, total - kvar, del, Ore(moms_del))?);
         vrader.push(NyRad {
             konto: bank_konto,
             ore: -belopp,

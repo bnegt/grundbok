@@ -404,3 +404,59 @@ async fn misslyckad_rattelse_rullar_tillbaka_allt() {
         .unwrap();
     assert_eq!(nasta, 2, "Nummerserien får inte få någon lucka efter tillbakarullad rättelse");
 }
+
+#[tokio::test]
+async fn misslyckad_rattelse_rullar_tillbaka_allt() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Enskild, Metod::Kontant).await;
+
+    // 1. Bokför 5410 / 1930 på 100 kr (A1)
+    let v1 = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 3, 10).unwrap(),
+            text: "Verktyg".into(),
+            motpart: "Byggmax".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v1.nr, "2026-A1");
+
+    // 2. Rätta med obalanserade nya_rader (50 kr debet, 40 kr kredit) -> måste ge fel
+    let fel = tjanst::ratta(
+        &db,
+        &ctx,
+        v1.verifikation.id,
+        Some(NaiveDate::from_ymd_opt(2026, 3, 11).unwrap()),
+        Some(vec![
+            NyRad { konto: 5410, ore: Ore(5_000) },
+            NyRad { konto: 1930, ore: Ore(-4_000) },
+        ]),
+        None,
+    )
+    .await;
+    assert!(fel.is_err());
+
+    // 3. Ingen vändning får ligga kvar och nummerserien måste vara obruten (nästa nummer är fortfarande 2)
+    let (antal,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal, 1, "Misslyckad rättelse får inte lämna vändningen kvar");
+
+    let (nasta,): (i64,) = sqlx::query_as("SELECT nasta_vernr FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nasta, 2, "Nummerserien får inte få någon lucka efter tillbakarullad rättelse");
+}

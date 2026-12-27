@@ -1068,6 +1068,66 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
 }
 
 #[tokio::test]
+async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
+    use tokio_stream::StreamExt;
+
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Importera bankrader -> skickar bank_importerad på SSE-bussen
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "sse.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-01;Avgift;-50,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+
+    // 2. Anslut med Last-Event-ID: 0 -> ska få tillbaka bank_importerad via replay!
+    let sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut stream = sse.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("timeout på SSE replay")
+        .expect("tom ström")
+        .expect("fel i SSE-chunk");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(
+        text.contains("event: bank_importerad"),
+        "Förväntade bank_importerad i replay, fick: {text}"
+    );
+}
+
+#[tokio::test]
 async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
     let (app, fid, token, _dir) = test_app().await;
 

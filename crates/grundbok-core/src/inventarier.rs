@@ -2,13 +2,13 @@
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqliteConnection};
+use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::Rakenskapsar;
+use crate::foretag::{Foretag, Rakenskapsar};
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
-use crate::types::{Fel, Ore, Result};
+use crate::types::{Bolagsform, Fel, Ore, Result};
 
 /// Prisbasbelopp i hela kronor (uppdatera varje höst).
 pub const PRISBASBELOPP: &[(i32, i64)] = &[
@@ -425,201 +425,311 @@ pub async fn bokfor_avskrivning(
     Ok(ver)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bygg_avyttring_verifikation(
-    inv: &Inventarie,
-    slag: &str,
-    datum: NaiveDate,
-    ersattning_ore: Ore,
-    moms_ore: Ore,
-    betalkonto: u16,
-    motpart: &str,
-) -> Result<NyVerifikation> {
-    if !matches!(slag, "sald" | "utrangerad") {
+/// Försäljning eller utrangering av ett inventarie.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Avyttring {
+    /// `sald` eller `utrangerad`.
+    pub slag: String,
+    pub datum: NaiveDate,
+    /// Ersättning utan moms.
+    #[serde(default)]
+    pub ersattning_ore: Ore,
+    #[serde(default)]
+    pub moms_ore: Ore,
+    /// Kontot som ersättningen kom in på, eller 3970 när försäljningen redan är bokförd som en vanlig försäljning.
+    #[serde(default = "standardkonto")]
+    pub betalkonto: u16,
+    #[serde(default)]
+    pub motpart: String,
+}
+
+fn standardkonto() -> u16 {
+    crate::kontoplan::BANK
+}
+
+async fn ar_med_datum(conn: &mut SqliteConnection, foretag_id: i64, datum: &str) -> Result<Option<Rakenskapsar>> {
+    Ok(sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ?1 AND start <= ?2 AND slut >= ?2 LIMIT 1")
+        .bind(foretag_id)
+        .bind(datum)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
+/// Avskrivningen räknas på inventarierna vid årets slut, så de får inte ändras efter att den bokförts.
+async fn krav_fore_avskrivning(conn: &mut SqliteConnection, ar: &Rakenskapsar) -> Result<()> {
+    if ar.stangt {
+        return Err(Fel::konflikt(format!("Räkenskapsåret {} är avslutat.", ar.etikett())));
+    }
+    if avskrivning_ar_bokford(&mut *conn, ar.id).await? {
+        return Err(Fel::konflikt(format!(
+            "Avskrivningen för {} är redan bokförd. Rätta den först.",
+            ar.etikett()
+        )));
+    }
+    Ok(())
+}
+
+/// Kontrollerar avyttringen och bygger verifikationen. `None` när det inte finns något att bokföra.
+async fn forbered_avyttring(
+    conn: &mut SqliteConnection,
+    ctx: &ForetagCtx,
+    inventarie_id: i64,
+    a: &Avyttring,
+) -> Result<(Inventarie, Option<NyVerifikation>)> {
+    let inv: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+        .bind(inventarie_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *conn)
+        .await?;
+
+    if !matches!(a.slag.as_str(), "sald" | "utrangerad") {
         return Err(Fel::regel("Välj avgångsslag: 'sald' eller 'utrangerad'."));
     }
     if !inv.avgang.is_empty() {
-        return Err(Fel::konflikt(
-            "Inventarien är redan registrerad som såld eller utrangerad.",
-        ));
+        return Err(Fel::konflikt("Inventarien är redan registrerad som såld eller utrangerad."));
     }
-    let ansk = NaiveDate::parse_from_str(&inv.anskaffad, "%Y-%m-%d")
-        .map_err(|_| Fel::regel("Ogiltigt anskaffningsdatum på inventarien"))?;
-    if datum < ansk {
+    let datum = a.datum.format("%Y-%m-%d").to_string();
+    if datum < inv.anskaffad {
         return Err(Fel::regel(format!(
-            "Avgångsdatum ({datum}) kan inte vara tidigare än anskaffningsdatum ({ansk})."
+            "Avgångsdatum ({datum}) kan inte vara tidigare än anskaffningsdatum ({}).",
+            inv.anskaffad
         )));
     }
-    if ersattning_ore.raw() < 0 || moms_ore.raw() < 0 {
+    if a.datum > crate::types::idag() {
+        return Err(Fel::regel("Avgångsdatum kan inte ligga i framtiden."));
+    }
+    let (ersattning, moms) = (a.ersattning_ore.raw(), a.moms_ore.raw());
+    if ersattning < 0 || moms < 0 {
         return Err(Fel::regel("Ersättning och moms kan inte vara negativa."));
     }
-    if slag == "utrangerad" && (!ersattning_ore.is_zero() || !moms_ore.is_zero()) {
-        return Err(Fel::regel(
-            "En utrangerad (skrotad) inventarie kan inte ha ersättning eller moms.",
-        ));
+    if a.slag == "sald" && ersattning == 0 {
+        return Err(Fel::regel("Ange ersättningen utan moms."));
+    }
+    if a.slag == "utrangerad" && (ersattning > 0 || moms > 0) {
+        return Err(Fel::regel("En utrangerad (skrotad) inventarie kan inte ha ersättning eller moms."));
+    }
+    if moms > 0 && !foretag.momsregistrerad {
+        return Err(Fel::regel("Företaget är inte momsregistrerat och kan inte ta ut moms."));
+    }
+    if moms > ersattning / 4 + 100 {
+        return Err(Fel::regel("Momsen kan inte vara mer än 25 % av ersättningen."));
+    }
+    let redan_bokford = a.betalkonto == OMFORING;
+    if redan_bokford && moms > 0 {
+        return Err(Fel::regel("Är försäljningen redan bokförd är momsen det också. Ange 0 i moms."));
+    }
+    if ersattning > 0
+        && !redan_bokford
+        && (!(1000..=2999).contains(&a.betalkonto) || (1200..=1299).contains(&a.betalkonto))
+    {
+        return Err(Fel::regel("Välj ett konto som ersättningen kom in på, till exempel 1930."));
     }
 
-    let hist: std::collections::BTreeMap<String, i64> =
-        serde_json::from_str(&inv.avskrivningar).unwrap_or_default();
-    let ack: i64 = hist.values().sum::<i64>().clamp(0, inv.anskaffning_ore);
-    let restvarde = inv.anskaffning_ore - ack;
-    let resultat = ersattning_ore.raw() - restvarde;
+    let ar = ar_med_datum(&mut *conn, ctx.id(), &datum).await?;
+    if let Some(ar) = &ar {
+        krav_fore_avskrivning(&mut *conn, ar).await?;
+    }
 
+    let konto = inv.konto_id as u16;
     let mut rader = Vec::new();
-    let total_in = ersattning_ore + moms_ore;
-    if !total_in.is_zero() {
-        rader.push(NyRad {
-            konto: betalkonto,
-            ore: total_in,
-        });
+    if ersattning > 0 {
+        rader.push(NyRad { konto: a.betalkonto, ore: Ore(ersattning + moms) });
+        if moms > 0 {
+            rader.push(NyRad { konto: 2611, ore: Ore(-moms) });
+        }
     }
-    if !moms_ore.is_zero() {
-        rader.push(NyRad {
-            konto: 2611,
-            ore: -moms_ore,
-        });
-    }
-    if ack > 0 {
-        rader.push(NyRad {
-            konto: crate::planenlig::ackumulerat_konto(inv.konto_id as u16),
-            ore: Ore(ack),
-        });
-    }
-    rader.push(NyRad {
-        konto: inv.konto_id as u16,
-        ore: Ore(-inv.anskaffning_ore),
-    });
-    if resultat > 0 {
-        rader.push(NyRad {
-            konto: crate::kontoplan::AVYTTRINGSVINST,
-            ore: Ore(-resultat),
-        });
-    } else if resultat < 0 {
-        rader.push(NyRad {
-            konto: crate::kontoplan::AVYTTRINGSFORLUST,
-            ore: Ore(-resultat),
-        });
-    }
-
-    let etikett = if slag == "sald" { "Försäljning" } else { "Utrangering" };
-    let mp = if motpart.trim().is_empty() {
-        INTERN.to_string()
+    if foretag.bolagsform() == Bolagsform::Enskild {
+        // Inventarierna skrivs av gemensamt. Ersättningen minskar det gemensamma värdet, och det som är kvar
+        // dras av genom årets avskrivning. Någon vinst eller förlust för det enskilda inventariet finns inte.
+        if ersattning > 0 {
+            rader.push(NyRad { konto, ore: Ore(-ersattning) });
+        }
     } else {
-        motpart.trim().to_string()
-    };
+        let hist: std::collections::BTreeMap<String, i64> = serde_json::from_str(&inv.avskrivningar)?;
+        // Årets avskrivning är inte bokförd (se ovan). Finns den i historiken har den vänts.
+        let i_ar = ar.as_ref().map(|a| a.id.to_string());
+        let ack = hist.iter().filter(|(ar_id, _)| Some(*ar_id) != i_ar.as_ref()).map(|(_, ore)| ore).sum::<i64>();
+        let ack = ack.clamp(0, inv.anskaffning_ore);
+        let fore: Option<Rakenskapsar> = sqlx::query_as(
+            "SELECT * FROM rakenskapsar WHERE foretag_id = ? AND slut < ? ORDER BY slut DESC LIMIT 1",
+        )
+        .bind(ctx.id())
+        .bind(ar.as_ref().map_or(datum.as_str(), |a| a.start.as_str()))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(fore) = fore.filter(|f| !f.stangt && inv.anskaffad <= f.slut && ack < inv.anskaffning_ore) {
+            if !avskrivning_ar_bokford(&mut *conn, fore.id).await? {
+                return Err(Fel::regel(format!(
+                    "Bokför avskrivningen för {} först, annars blir vinsten eller förlusten fel.",
+                    fore.etikett()
+                )));
+            }
+        }
+        if ack > 0 {
+            rader.push(NyRad { konto: crate::planenlig::ackumulerat_konto(konto), ore: Ore(ack) });
+        }
+        rader.push(NyRad { konto, ore: Ore(-inv.anskaffning_ore) });
+        let resultat = ersattning - (inv.anskaffning_ore - ack);
+        if resultat != 0 {
+            let konto = if resultat > 0 {
+                crate::kontoplan::AVYTTRINGSVINST
+            } else {
+                crate::kontoplan::AVYTTRINGSFORLUST
+            };
+            rader.push(NyRad { konto, ore: Ore(-resultat) });
+        }
+    }
+    if rader.is_empty() {
+        return Ok((inv, None));
+    }
 
-    Ok(NyVerifikation {
-        datum,
+    let etikett = if a.slag == "sald" { "Försäljning" } else { "Utrangering" };
+    let motpart = Some(a.motpart.trim()).filter(|m| !m.is_empty()).unwrap_or(INTERN).to_string();
+    let ver = NyVerifikation {
+        datum: a.datum,
         text: format!("{etikett} inventarie: {}", inv.namn),
-        motpart: mp,
-        hanvisning: format!("Inventarie #{} ({slag})", inv.id),
+        motpart,
+        hanvisning: format!("Inventarie #{} ({})", inv.id, a.slag),
         kalla: "inventarie".to_string(),
         rader,
         rattar_id: None,
         i_last_period: false,
-    })
+    };
+    Ok((inv, Some(ver)))
 }
 
-/// Provkör försäljning eller utrangering av ett inventarie utan att spara något.
-#[allow(clippy::too_many_arguments)]
+/// Provkör försäljning eller utrangering utan att spara något. `None` när inget skulle bokföras.
 pub async fn provkor_avyttra(
     db: &Db,
     ctx: &ForetagCtx,
     inventarie_id: i64,
-    slag: &str,
-    datum: NaiveDate,
-    ersattning_ore: Ore,
-    moms_ore: Ore,
-    betalkonto: u16,
-    motpart: &str,
-) -> Result<tjanst::ProvkorResultat> {
-    let inv: Inventarie =
-        sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
-            .bind(inventarie_id)
-            .bind(ctx.id())
-            .fetch_optional(db.pool())
-            .await?
-            .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
-    let ny_ver = bygg_avyttring_verifikation(
-        &inv,
-        slag,
-        datum,
-        ersattning_ore,
-        moms_ore,
-        betalkonto,
-        motpart,
-    )?;
-    tjanst::provkor(db, ctx, &ny_ver).await
+    avyttring: &Avyttring,
+) -> Result<Option<tjanst::ProvkorResultat>> {
+    let mut conn = db.pool().acquire().await?;
+    let (_, ver) = forbered_avyttring(&mut conn, ctx, inventarie_id, avyttring).await?;
+    drop(conn);
+    match ver {
+        Some(ver) => Ok(Some(tjanst::provkor(db, ctx, &ver).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Registrerar och bokför försäljning eller utrangering av ett inventarie.
-#[allow(clippy::too_many_arguments)]
 pub async fn avyttra(
     db: &Db,
     ctx: &ForetagCtx,
     inventarie_id: i64,
-    slag: &str,
-    datum: NaiveDate,
-    ersattning_ore: Ore,
-    moms_ore: Ore,
-    betalkonto: u16,
-    motpart: &str,
-) -> Result<(Inventarie, VerifikationMedRader)> {
+    avyttring: &Avyttring,
+) -> Result<(Inventarie, Option<VerifikationMedRader>)> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
+    let (inv, ver) = forbered_avyttring(&mut tx, ctx, inventarie_id, avyttring).await?;
+    let ver = match ver {
+        Some(ver) => Some(tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?),
+        None => None,
+    };
+    let datum = avyttring.datum.format("%Y-%m-%d").to_string();
+    let ver_id = ver.as_ref().map(|v| v.verifikation.id);
+    let uppd =
+        satt_avgang(&mut tx, ctx, &inv, &avyttring.slag, Some(&datum), avyttring.ersattning_ore.raw(), ver_id).await?;
+    tx.commit().await?;
+    Ok((uppd, ver))
+}
 
-    let inv: Inventarie =
-        sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
-            .bind(inventarie_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
-
-    let ny_ver = bygg_avyttring_verifikation(
-        &inv,
-        slag,
-        datum,
-        ersattning_ore,
-        moms_ore,
-        betalkonto,
-        motpart,
-    )?;
-    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
-
-    let d_str = datum.format("%Y-%m-%d").to_string();
+async fn satt_avgang(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &ForetagCtx,
+    inv: &Inventarie,
+    slag: &str,
+    datum: Option<&str>,
+    ersattning: i64,
+    ver_id: Option<i64>,
+) -> Result<Inventarie> {
     sqlx::query(
-        "UPDATE inventarie SET avgang = ?, avgang_datum = ?, ersattning_ore = ?, avgang_ver_id = ? \
-         WHERE id = ?",
+        "UPDATE inventarie SET avgang = ?, avgang_datum = ?, ersattning_ore = ?, avgang_ver_id = ? WHERE id = ?",
     )
     .bind(slag)
-    .bind(&d_str)
-    .bind(ersattning_ore.raw())
-    .bind(ver.verifikation.id)
+    .bind(datum)
+    .bind(ersattning)
+    .bind(ver_id)
     .bind(inv.id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
+    let uppd: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
+        .bind(inv.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let diff = crate::foretag::andrade_falt(inv, &uppd)?;
+    Db::logga_andring(tx, ctx, "Inventarie", uppd.id, "andrad", &uppd.namn, &diff).await?;
+    Ok(uppd)
+}
 
+/// Ångrar en registrerad försäljning eller utrangering. Finns en verifikation vänds den.
+pub async fn angra_avyttring(db: &Db, ctx: &ForetagCtx, inventarie_id: i64) -> Result<Inventarie> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let inv: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+        .bind(inventarie_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
+    if inv.avgang.is_empty() {
+        return Err(Fel::konflikt("Inventarien är inte såld eller utrangerad."));
+    }
+    let datum = inv.avgang_datum.clone().unwrap_or_default();
+    if let Some(ver_id) = inv.avgang_ver_id {
+        let dag = NaiveDate::parse_from_str(&datum, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt avgångsdatum"))?;
+        let dag = crate::bokslut::forsta_oppna_dag(&mut tx, ctx.id(), dag).await?;
+        tjanst::ratta_tx(&mut tx, &konton, ctx, ver_id, Some(dag), None, None).await?;
+    } else {
+        if let Some(ar) = ar_med_datum(&mut tx, ctx.id(), &datum).await? {
+            krav_fore_avskrivning(&mut tx, &ar).await?;
+        }
+        satt_avgang(&mut tx, ctx, &inv, "", None, 0, None).await?;
+    }
     let uppd: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
         .bind(inv.id)
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Inventarie",
-        uppd.id,
-        "andrad",
-        &uppd.namn,
-        &serde_json::json!({
-            "avgang": slag,
-            "avgang_datum": d_str,
-            "ersattning_ore": ersattning_ore.raw(),
-            "verifikation_id": ver.verifikation.id,
-        }),
-    )
-    .await?;
-
     tx.commit().await?;
-    Ok((uppd, ver))
+    Ok(uppd)
+}
+
+/// När avyttringens verifikation vänds finns inventariet kvar igen. Anropas av `tjanst::ratta_tx()`.
+pub(crate) async fn aterstall_vid_rattelse(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &ForetagCtx,
+    ver_id: i64,
+    datum: NaiveDate,
+    ersatts: bool,
+) -> Result<()> {
+    let inv: Option<Inventarie> = sqlx::query_as("SELECT * FROM inventarie WHERE avgang_ver_id = ? AND foretag_id = ?")
+        .bind(ver_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(inv) = inv else { return Ok(()) };
+    if ersatts {
+        return Err(Fel::regel(
+            "Verifikationen hör till ett avyttrat inventarie. Ångra avyttringen och registrera den på nytt.",
+        ));
+    }
+    let avgang = inv.avgang_datum.clone().unwrap_or_default();
+    if let Some(ar) = ar_med_datum(&mut *tx, ctx.id(), &avgang).await? {
+        krav_fore_avskrivning(&mut *tx, &ar).await?;
+        if datum > ar.slut_date()? {
+            return Err(Fel::regel(format!(
+                "Avyttringen måste vändas i samma räkenskapsår ({}). Är årets sista momsperiod låst behöver den återkallas först.",
+                ar.etikett()
+            )));
+        }
+    }
+    satt_avgang(tx, ctx, &inv, "", None, 0, None).await?;
+    Ok(())
 }

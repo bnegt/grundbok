@@ -267,55 +267,6 @@ fn env_varde(namn: &[&str]) -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-fn har_env(namn: &[&str]) -> bool {
-    env_varde(namn).is_some()
-}
-
-/// Listar molnleverantörer (Claude, OpenAI/Codex, Gemini/AGY) och om API-nyckel finns konfigurerad.
-/// Exponerar aldrig några nycklar.
-pub fn moln_leverantorer() -> Vec<AiLeverantorInfo> {
-    vec![
-        AiLeverantorInfo {
-            id: "claude".to_string(),
-            namn: "Claude (Anthropic)".to_string(),
-            plats: "moln".to_string(),
-            protokoll: "anthropic".to_string(),
-            url: CLAUDE_URL.to_string(),
-            tillganglig: har_env(CLAUDE_NYCKLAR),
-            modeller: vec![
-                "claude-sonnet-4-6".to_string(),
-                "claude-opus-4-6".to_string(),
-                "claude-haiku-4-5".to_string(),
-            ],
-        },
-        AiLeverantorInfo {
-            id: "codex".to_string(),
-            namn: "OpenAI / Codex".to_string(),
-            plats: "moln".to_string(),
-            protokoll: "openai".to_string(),
-            url: "https://api.openai.com/v1".to_string(),
-            tillganglig: har_env(&["GRUNDBOK_OPENAI_KEY", "OPENAI_API_KEY"]),
-            modeller: vec![
-                "gpt-4.1".to_string(),
-                "gpt-4.1-mini".to_string(),
-                "o4-mini".to_string(),
-            ],
-        },
-        AiLeverantorInfo {
-            id: "agy".to_string(),
-            namn: "Gemini / Antigravity (AGY)".to_string(),
-            plats: "moln".to_string(),
-            protokoll: "gemini".to_string(),
-            url: "https://generativelanguage.googleapis.com".to_string(),
-            tillganglig: har_env(&["GRUNDBOK_GEMINI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]),
-            modeller: vec![
-                "gemini-2.5-pro".to_string(),
-                "gemini-2.5-flash".to_string(),
-            ],
-        },
-    ]
-}
-
 /// Bygger färdiga MCP-konfigurationsblock för Claude, Codex och Antigravity (AGY).
 pub fn agent_mcp_konfig(server_url: &str, company_id: i64) -> AgentKopplingar {
     let mcp_entry = json!({
@@ -424,7 +375,7 @@ pub async fn upptack_moln_leverantorer() -> Vec<AiLeverantorInfo> {
             "anthropic",
             claude_key.as_deref(),
             "GRUNDBOK_CLAUDE_MODELS",
-            &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+            &[CLAUDE_FORVAL, "claude-sonnet-5-6", "claude-haiku-5-5"],
         ),
         hamta_moln_modeller(
             &client,

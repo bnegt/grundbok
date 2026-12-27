@@ -278,7 +278,7 @@ pub async fn uppdatera_kund(
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let diff = serde_json::to_value(andring).unwrap_or_default();
+    let diff = crate::foretag::andrade_falt(&fore, &uppd)?;
     Db::logga_andring(&mut tx, ctx, "Kund", uppd.id, "andrad", &uppd.namn, &diff).await?;
     tx.commit().await?;
     Ok(uppd)
@@ -404,7 +404,10 @@ pub async fn uppdatera_utkast(
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let diff = serde_json::to_value(andring).unwrap_or_default();
+    let mut diff = crate::foretag::andrade_falt(&fore, &uppd)?;
+    if let Some(rader) = &andring.rader {
+        diff["nya_rader"] = serde_json::to_value(rader)?;
+    }
     Db::logga_andring(&mut tx, ctx, "Faktura", uppd.id, "andrad", "Fakturautkast", &diff).await?;
     tx.commit().await?;
     Ok(uppd)
@@ -439,6 +442,40 @@ pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Resul
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Säljarens och köparens uppgifter som de är när fakturan eller dokumentet får sitt nummer.
+pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "foretag": {
+            "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr,
+            "adress": foretag.adress, "postnr": foretag.postnr, "ort": foretag.ort, "sate": foretag.sate,
+            "epost": foretag.epost, "telefon": foretag.telefon, "f_skatt": foretag.f_skatt,
+            "bankgiro": foretag.bankgiro, "plusgiro": foretag.plusgiro, "swish": foretag.swish, "iban": foretag.iban,
+        },
+        "kund": kund,
+    }))
+}
+
+/// Uppgifterna att skriva ut: de sparade i `kopia` när de finns, annars dagens. En utfärdad faktura ändras
+/// därför inte när kunden eller företaget byter adress.
+pub fn uppgifter_vid_utfardandet(foretag: Foretag, kund: Kund, kopia: Option<&str>) -> (Foretag, Kund) {
+    fn med_sparade<T: Serialize + serde::de::DeserializeOwned>(nu: T, sparade: &serde_json::Value) -> T {
+        let Ok(mut v) = serde_json::to_value(&nu) else { return nu };
+        // Äldre kopior saknar postnumret. Då används dagens adress hel, i stället för en blandning.
+        let hel_adress = sparade.get("postnr").is_some();
+        for (namn, varde) in sparade.as_object().into_iter().flatten() {
+            if !hel_adress && matches!(namn.as_str(), "adress" | "ort") {
+                continue;
+            }
+            if let Some(plats) = v.get_mut(namn).filter(|p| std::mem::discriminant(*p) == std::mem::discriminant(varde)) {
+                *plats = varde.clone();
+            }
+        }
+        serde_json::from_value(v).unwrap_or(nu)
+    }
+    let sparat: serde_json::Value = kopia.and_then(|k| serde_json::from_str(k).ok()).unwrap_or_default();
+    (med_sparade(foretag, &sparat["foretag"]), med_sparade(kund, &sparat["kund"]))
 }
 
 /// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510
@@ -488,10 +525,7 @@ pub async fn utfarda(
         .await?;
 
     let forfallodatum = datum + Duration::days(f.betalningsvillkor);
-    let kopia = serde_json::json!({
-        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
-        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort }
-    });
+    let kopia = parternas_uppgifter(&foretag, &kund)?;
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(
@@ -725,11 +759,8 @@ pub async fn kreditera(
         .await?;
 
     let forfallodatum = datum + Duration::days(orig.betalningsvillkor);
-    let kopia = serde_json::json!({
-        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
-        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort },
-        "krediterar_nummer": orig_nr
-    });
+    let mut kopia = parternas_uppgifter(&foretag, &kund)?;
+    kopia["krediterar_nummer"] = orig_nr.into();
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(

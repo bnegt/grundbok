@@ -191,9 +191,10 @@ async fn arsavslut_hinder_fran(
     // 6. Aktiva inventarier utan bokförd avskrivning för året
     let (aktiva_inv,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM inventarie \
-         WHERE foretag_id = ? AND avgang = '' AND anskaffad <= ?",
+         WHERE foretag_id = ? AND (avgang = '' OR avgang_datum >= ?) AND anskaffad <= ?",
     )
     .bind(foretag.id)
+    .bind(&ar.start)
     .bind(&ar.slut)
     .fetch_one(&mut *conn)
     .await?;
@@ -207,7 +208,7 @@ async fn arsavslut_hinder_fran(
         .bind(ar.id)
         .fetch_one(&mut *conn)
         .await?;
-        if ib_12xx.raw() + rorelse > 0 {
+        if ib_12xx.raw() + rorelse != 0 {
             hinder.push(format!(
                 "Det finns aktiva inventarier men ingen avskrivning är bokförd för {}.",
                 ar.etikett()
@@ -535,7 +536,7 @@ async fn samla_obokforda_kontant_poster(
 }
 
 /// `datum`, eller den första dagen efter det som inte ligger i ett stängt år eller en låst period.
-async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_id: i64, datum: NaiveDate) -> Result<NaiveDate> {
+pub(crate) async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_id: i64, datum: NaiveDate) -> Result<NaiveDate> {
     let mut dag = datum;
     loop {
         let ar: Option<Rakenskapsar> = sqlx::query_as(

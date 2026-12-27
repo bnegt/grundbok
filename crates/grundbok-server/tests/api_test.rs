@@ -1140,38 +1140,38 @@ async fn avyttra_och_utrangera_inventarie_med_provkorning() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(dry["dry_run"], true);
 
-    // 3. Bokför försäljningen på riktigt -> avgang = sald, vinst 2 000 kr på 3973
+    // 3. Bokför försäljningen. I enskild firma minskar ersättningen inventariernas gemensamma värde
     let (st, res) = post_cmd(salj_cmd.clone(), false).await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(res["result"]["inventarie"]["avgang"], "sald");
     assert_eq!(res["result"]["inventarie"]["ersattning_ore"], 1200000);
     let rader = res["result"]["verifikation"]["rader"].as_array().unwrap();
-    assert!(rader.iter().any(|r| r["konto_id"] == 3973 && r["ore"] == -200000));
-    assert!(rader.iter().any(|r| r["konto_id"] == 2611 && r["ore"] == -300000));
-    assert!(rader.iter().any(|r| r["konto_id"] == 1930 && r["ore"] == 1500000));
+    let belopp = |konto: i64| rader.iter().find(|r| r["konto_id"] == konto).map(|r| r["ore"].as_i64().unwrap());
+    assert_eq!((belopp(1930), belopp(2611), belopp(1220)), (Some(1500000), Some(-300000), Some(-1200000)));
+    assert_eq!(rader.len(), 3, "ingen vinst eller förlust");
 
     // 4. Sälja samma inventarie igen -> 409 Conflict
     let (st, _) = post_cmd(salj_cmd, false).await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // 5. Utrangera inventarie 2 -> förlust 5 000 kr på 7973
+    // 5. Utrangera inventarie 2 -> bara markerad, värdet dras av genom årets avskrivning
     let (st, utr) = post_cmd(
         serde_json::json!({
             "command": "avyttra_inventarie",
-            "payload": {
-                "inventarie_id": inv2_id,
-                "slag": "utrangerad",
-                "datum": "2025-07-01"
-            }
+            "payload": { "inventarie_id": inv2_id, "slag": "utrangerad", "datum": "2025-07-01" }
         }),
         false,
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(utr["result"]["inventarie"]["avgang"], "utrangerad");
-    let urader = utr["result"]["verifikation"]["rader"].as_array().unwrap();
-    assert!(urader.iter().any(|r| r["konto_id"] == 7973 && r["ore"] == 500000));
-    assert!(urader.iter().any(|r| r["konto_id"] == 1250 && r["ore"] == -500000));
+    assert!(utr["result"]["verifikation"].is_null());
+
+    // 6. Ångra utrangeringen
+    let angra = serde_json::json!({ "command": "angra_avyttring", "payload": { "inventarie_id": inv2_id } });
+    let (st, res) = post_cmd(angra, false).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["avgang"], "");
 }
 
 #[tokio::test]
@@ -2225,7 +2225,7 @@ async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
         .unwrap();
     assert_eq!(imp.status(), StatusCode::OK);
 
-    // 2. Anslut med Last-Event-ID: 0 -> ska få tillbaka bank_importerad via replay!
+    // 2. Ett nummer från före en omstart eller utanför bufferten -> klienten ska läsa om
     let sse = app
         .clone()
         .oneshot(
@@ -2239,17 +2239,45 @@ async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
         .await
         .unwrap();
     assert_eq!(sse.status(), StatusCode::OK);
-    let mut stream = sse.into_body().into_data_stream();
-    let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+    let mut strom = sse.into_body().into_data_stream();
+    let mut nasta = async || {
+        let bit = tokio::time::timeout(std::time::Duration::from_secs(2), strom.next()).await;
+        String::from_utf8_lossy(&bit.expect("timeout").expect("tom ström").expect("fel i strömmen")).into_owned()
+    };
+    assert!(nasta().await.contains("event: resync"));
+
+    // 3. En ny import kommer i strömmen med ett nummer, och återupptagning från numret före ger samma händelse
+    let igen = serde_json::json!({
+        "format": "csv", "filnamn": "sse2.csv", "konto": 1930, "delimiter": ";",
+        "datum_col": 0, "text_col": 1, "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-02;Avgift;-60,00\n"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/companies/{fid}/bank/import"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-actor-id", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(igen.to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let text = nasta().await;
+    assert!(text.contains("event: bank_importerad"), "{text}");
+    let id: u64 = text.lines().find_map(|r| r.strip_prefix("id: ")).unwrap().trim().parse().unwrap();
+    let sse = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("last-event-id", (id - 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
-        .expect("timeout på SSE replay")
-        .expect("tom ström")
-        .expect("fel i SSE-chunk");
-    let text = String::from_utf8_lossy(&chunk);
-    assert!(
-        text.contains("event: bank_importerad"),
-        "Förväntade bank_importerad i replay, fick: {text}"
-    );
+        .unwrap();
+    let bit = tokio::time::timeout(std::time::Duration::from_secs(2), sse.into_body().into_data_stream().next()).await;
+    let text = String::from_utf8_lossy(&bit.unwrap().unwrap().unwrap()).into_owned();
+    assert!(text.contains("event: bank_importerad") && text.contains(&format!("id: {id}")), "{text}");
 }
 
 #[tokio::test]
@@ -2261,7 +2289,8 @@ async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/ai/discover"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::HOST, "bokforing.local:9200")
+                .header(header::HOST, "127.0.0.1:8100")
+                .header("x-forwarded-host", "bokforing.local:9200")
                 .header("x-forwarded-proto", "https")
                 .body(Body::empty())
                 .unwrap(),

@@ -1521,6 +1521,7 @@ async fn dokument_pdf_ep(
             .await
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, dok.kopia.as_deref());
     let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
@@ -1768,6 +1769,7 @@ async fn faktura_pdf_ep(
             .await
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, f.kopia.as_deref());
     let bytes = pdf::faktura_pdf(&foretag, &kund, &f, &rader)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }

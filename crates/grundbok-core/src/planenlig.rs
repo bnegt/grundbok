@@ -123,12 +123,19 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<PlanenligBerakning> {
     let ib_over: i64 = -ib.get(&kontoplan::OVERAVSKRIVNING).map_or(0, |o| o.raw());
     let ib_skatt = ib_plan - ib_over;
 
+    let borta = |i: &&Inventarie| !i.avgang.is_empty() && i.avgang_datum.as_ref().is_some_and(|d| *d <= ar.slut);
     let kopt: i64 = alla
         .iter()
-        .filter(|i| i.anskaffad >= ar.start && i.avgang.is_empty())
+        .filter(|i| i.anskaffad >= ar.start && !borta(i))
         .map(|i| i.anskaffning_ore)
         .sum();
-    let underlag_skatt = (ib_skatt + kopt).max(0);
+    // Ersättningen för det som sålts under året dras av (18 kap. 13 § IL)
+    let salt: i64 = alla
+        .iter()
+        .filter(|i| i.anskaffad < ar.start && borta(i) && i.avgang_datum.as_ref().is_some_and(|d| *d >= ar.start))
+        .map(|i| i.ersattning_ore)
+        .sum();
+    let underlag_skatt = (ib_skatt + kopt - salt).max(0);
     let grans = halvt_prisbasbelopp(ar.slut_date()?.year());
     let skattevarde_huvud = if underlag_skatt <= grans.raw() {
         0

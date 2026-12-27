@@ -1068,6 +1068,113 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
 }
 
 #[tokio::test]
+async fn avyttra_och_utrangera_inventarie_med_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value, dry_run: bool| {
+        let app = app.clone();
+        let token = token.clone();
+        let uri = if dry_run {
+            format!("/api/v1/companies/{fid}/commands?dry_run=true")
+        } else {
+            format!("/api/v1/companies/{fid}/commands")
+        };
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Registrera två inventarier
+    let (st, i1) = post_cmd(
+        serde_json::json!({
+            "command": "skapa_inventarie",
+            "payload": { "namn": "Maskin A", "konto": 1220, "anskaffad": "2025-01-15", "anskaffning_ore": 1000000 }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv1_id = i1["result"]["id"].as_i64().unwrap();
+
+    let (st, i2) = post_cmd(
+        serde_json::json!({
+            "command": "skapa_inventarie",
+            "payload": { "namn": "Skrotad dator", "konto": 1250, "anskaffad": "2025-02-01", "anskaffning_ore": 500000 }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv2_id = i2["result"]["id"].as_i64().unwrap();
+
+    // 2. Provkör försäljning med vinst (12 000 kr exkl. moms + 3 000 kr moms)
+    let salj_cmd = serde_json::json!({
+        "command": "avyttra_inventarie",
+        "payload": {
+            "inventarie_id": inv1_id,
+            "slag": "sald",
+            "datum": "2025-06-15",
+            "ersattning_ore": 1200000,
+            "moms_ore": 300000,
+            "motpart": "Köpare AB"
+        }
+    });
+    let (st, dry) = post_cmd(salj_cmd.clone(), true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dry["dry_run"], true);
+
+    // 3. Bokför försäljningen på riktigt -> avgang = sald, vinst 2 000 kr på 3973
+    let (st, res) = post_cmd(salj_cmd.clone(), false).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["inventarie"]["avgang"], "sald");
+    assert_eq!(res["result"]["inventarie"]["ersattning_ore"], 1200000);
+    let rader = res["result"]["verifikation"]["rader"].as_array().unwrap();
+    assert!(rader.iter().any(|r| r["konto_id"] == 3973 && r["ore"] == -200000));
+    assert!(rader.iter().any(|r| r["konto_id"] == 2611 && r["ore"] == -300000));
+    assert!(rader.iter().any(|r| r["konto_id"] == 1930 && r["ore"] == 1500000));
+
+    // 4. Sälja samma inventarie igen -> 409 Conflict
+    let (st, _) = post_cmd(salj_cmd, false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 5. Utrangera inventarie 2 -> förlust 5 000 kr på 7973
+    let (st, utr) = post_cmd(
+        serde_json::json!({
+            "command": "avyttra_inventarie",
+            "payload": {
+                "inventarie_id": inv2_id,
+                "slag": "utrangerad",
+                "datum": "2025-07-01"
+            }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(utr["result"]["inventarie"]["avgang"], "utrangerad");
+    let urader = utr["result"]["verifikation"]["rader"].as_array().unwrap();
+    assert!(urader.iter().any(|r| r["konto_id"] == 7973 && r["ore"] == 500000));
+    assert!(urader.iter().any(|r| r["konto_id"] == 1250 && r["ore"] == -500000));
+}
+
+#[tokio::test]
 async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
     let (app, fid, token, _dir) = test_app().await;
 

@@ -8,6 +8,7 @@ pub mod arsbokslut;
 pub mod auth;
 pub mod avlasning;
 pub mod bank;
+pub mod betalning;
 pub mod bokslut;
 pub mod command;
 pub mod ctx;

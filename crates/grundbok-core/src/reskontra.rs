@@ -95,8 +95,8 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             let total = fakturasummor(&rader).total;
 
             // Bokfört saldo på 1510 för den här fakturan fram till och med `dag`
-            let (bokf_1510,): (Option<i64>,) = sqlx::query_as(
-                "SELECT SUM(r.ore) FROM verifikationrad r \
+            let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
                  WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
@@ -120,7 +120,7 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             .fetch_one(db.pool())
             .await?;
             let betalt = Ore(betalt_bank.unwrap_or(0));
-            let kvar = if !bokfort.is_zero() {
+            let kvar = if antal_1510 > 0 {
                 bokfort
             } else {
                 total - betalt

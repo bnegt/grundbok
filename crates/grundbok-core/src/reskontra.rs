@@ -146,11 +146,20 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             }
         }
     } else {
+        // Vid kontantmetoden finns skulden inte på 2440. Där räknas fakturor som betalades från banken efter `dag`,
+        // med samma villkor som när bokslutet tar upp obetalda leverantörsfakturor.
         let underlag: Vec<Underlag> = sqlx::query_as(
             "SELECT * FROM underlag u \
              WHERE u.foretag_id = ? \
                AND ( \
                  (u.status = 'obetald' AND (u.datum IS NULL OR u.datum <= ?)) \
+                 OR (u.status = 'bokford' AND u.datum <= ? AND EXISTS ( \
+                   SELECT 1 FROM koppling k \
+                   JOIN verifikation v ON v.id = k.verifikation_id \
+                   JOIN verifikationrad r ON r.verifikation_id = v.id \
+                   WHERE k.underlag_id = u.id AND k.makulerad = 0 AND v.datum > ? \
+                     AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0 \
+                 )) \
                  OR EXISTS ( \
                    SELECT 1 FROM koppling k \
                    JOIN verifikation v ON v.id = k.verifikation_id \
@@ -161,6 +170,8 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
              ORDER BY u.datum, u.id",
         )
         .bind(foretag_id)
+        .bind(&dag_str)
+        .bind(&dag_str)
         .bind(&dag_str)
         .bind(i64::from(kontoplan::LEVSKULD))
         .bind(&dag_str)

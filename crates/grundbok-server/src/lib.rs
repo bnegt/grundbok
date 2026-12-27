@@ -156,6 +156,13 @@ fn default_kalla() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+struct PaketQuery {
+    /// Exportera även om filer saknas eller är skadade. De listas då i manifestet.
+    #[serde(default)]
+    tillat_trasiga: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct DryRunQuery {
     #[serde(default)]
     pub dry_run: bool,
@@ -1131,17 +1138,28 @@ async fn export_package_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
+    Query(q): Query<PaketQuery>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
-    let zip = paket::exportera_paket(&state.db, &state.store, &ctx).await?;
+    let paket = paket::exportera_paket(&state.db, &state.store, &ctx, q.tillat_trasiga).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip"),
             (header::CONTENT_DISPOSITION, "attachment; filename=\"grundbok-paket.zip\""),
         ],
-        zip,
+        [("X-Grundbok-Trasiga-Filer", paket.trasiga.len().to_string())],
+        paket.zip,
     )
         .into_response())
+}
+
+async fn kontrollera_filer_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<paket::Filkontroll>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(paket::kontrollera_filer(&state.db, &state.store, &ctx).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/overview", responses((status = 200)))]
@@ -2231,6 +2249,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/system-docs", get(lista_dokumentation_ep))
         .route("/api/v1/companies/{company_id}/system-docs/{doc_id}", get(hamta_dokumentation_ep))
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
+        .route("/api/v1/companies/{company_id}/files/check", get(kontrollera_filer_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
         .route("/api/v1/companies/{company_id}/closing/k1/pdf", get(k1_pdf_ep))

@@ -219,7 +219,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
 | `POST /api/v1/companies/{id}/webhooks` | Registrera signerad webhook (kräver `admin`) |
-| `GET /api/v1/companies/{id}/package` | Exportera komplett företagspaket + kvitton som `.zip` |
+| `GET /api/v1/companies/{id}/package` | Exportera komplett företagspaket med alla filer som `.zip`. Nekas om någon fil saknas eller är skadad, se [avsnitt 8](#8-säkerhetskopiering-7-årsregeln-i-bfl) |
+| `GET /api/v1/companies/{id}/files/check` | Kontrollera att bokföringens alla filer finns och är oförändrade, utan att exportera |
 
 Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för att provköra API:et grafiskt.
 
@@ -394,7 +395,11 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
-2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår och alla kvittofiler).
+2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler och undertecknade årsbokslut).
+
+Saknas en fil eller stämmer den inte med sin kontrollsumma nekas exporten med `409` och en lista på filerna. Leta då upp filen i en äldre säkerhetskopia. Behöver du paketet ändå lägger du till `?tillat_trasiga=true`. Filerna som fattas står då under `trasiga_filer` i manifestet, och antalet i svarshuvudet `X-Grundbok-Trasiga-Filer`.
+
+Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler och sparade dokument har ingen kontrollsumma, så för dem märks bara om filen saknas.
 
 ---
 

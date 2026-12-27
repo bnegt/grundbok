@@ -12,13 +12,13 @@ use chrono::NaiveDate;
 use grundbok_core::ab;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
+use grundbok_core::command::{self, Command, CommandResponse};
 use grundbok_core::faktura::{Faktura, FakturaRad, Kund};
 use grundbok_core::foretag::{self, Foretag, Konto, NyttForetag, Rakenskapsar};
-use grundbok_core::forslag::{self, Forslag};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier;
-use grundbok_core::modul::{self, ModulRegistry};
+use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
 use grundbok_core::paket;
 use grundbok_core::pdf;
@@ -26,9 +26,8 @@ use grundbok_core::planenlig;
 use grundbok_core::rapporter::{self, BalansRapport, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
-use grundbok_core::tjanst::{self, NyRad, NyVerifikation, Verifikation};
+use grundbok_core::tjanst::{NyRad, Verifikation};
 use grundbok_core::underlag;
-use grundbok_core::webhooks;
 use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
@@ -193,6 +192,8 @@ fn default_version() -> String {
     ),
     paths(
         health,
+        lista_kommandon_ep,
+        kor_kommando_ep,
         skapa_anvandare_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
@@ -450,18 +451,18 @@ async fn lista_verifikationer_ep(
     Ok(Json(vers))
 }
 
-#[utoipa::path(post, path = "/api/v1/companies/{company_id}/vouchers", request_body = BokforReq, responses((status = 201), (status = 200)))]
-async fn bokfor_ep(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(company_id): Path<i64>,
-    Query(q): Query<DryRunQuery>,
-    Json(req): Json<BokforReq>,
-) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let krav = if q.dry_run { "las" } else { "skriv" };
-    let ctx = authenticate(&state, &headers, company_id, krav).await?;
+/// Den gemensamma kommandokanalen för både `POST /commands` och alla REST-endpoints.
+/// Hanterar autentisering, `Idempotency-Key`, `dry_run` och domänhändelser på ett enda ställe.
+async fn dispatch_command(
+    state: &AppState,
+    headers: &HeaderMap,
+    company_id: i64,
+    cmd: Command,
+    dry_run: bool,
+) -> ApiResult<(StatusCode, CommandResponse)> {
+    let ctx = authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?;
+    let cmd_name = cmd.namn();
 
-    // Idempotency-Key (Princip #4): om nyckeln redan använts returneras det tidigare svaret
     let idem_key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -469,7 +470,7 @@ async fn bokfor_ep(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    if !q.dry_run {
+    if !dry_run {
         if let Some(ref key) = idem_key {
             let existing: Option<(i64, String)> = sqlx::query_as(
                 "SELECT statuskod, svar_json FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
@@ -481,15 +482,66 @@ async fn bokfor_ep(
             .map_err(Fel::Databas)?;
             if let Some((code, body)) = existing {
                 let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
-                let val: serde_json::Value = serde_json::from_str(&body).map_err(Fel::Json)?;
-                return Ok((status, Json(val)));
+                let resp: CommandResponse = serde_json::from_str(&body).map_err(Fel::Json)?;
+                return Ok((status, resp));
             }
         }
     }
 
+    let resp = command::execute(&state.db, &state.moduler, &ctx, cmd, dry_run).await?;
+    let status = if dry_run { StatusCode::OK } else { StatusCode::CREATED };
+
+    if !dry_run {
+        if let Some(ref key) = idem_key {
+            let body = serde_json::to_string(&resp).map_err(Fel::Json)?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
+                 VALUES (?, ?, 'COMMAND', ?, '', ?, ?)",
+            )
+            .bind(ctx.id())
+            .bind(key)
+            .bind(cmd_name)
+            .bind(i64::from(status.as_u16()))
+            .bind(&body)
+            .execute(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+        }
+    }
+
+    Ok((status, resp))
+}
+
+#[utoipa::path(get, path = "/api/v1/commands", responses((status = 200, description = "Katalog över alla kommandon")))]
+async fn lista_kommandon_ep() -> Json<serde_json::Value> {
+    Json(serde_json::json!(Command::katalog()))
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/commands", request_body = serde_json::Value, responses((status = 201), (status = 200)))]
+async fn kor_kommando_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<DryRunQuery>,
+    Json(raw): Json<serde_json::Value>,
+) -> ApiResult<(StatusCode, Json<CommandResponse>)> {
+    let cmd: Command = serde_json::from_value(raw)
+        .map_err(|e| Fel::regel(format!("Ogiltigt kommando eller fält: {e}")))?;
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, q.dry_run).await?;
+    Ok((status, Json(resp)))
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/vouchers", request_body = BokforReq, responses((status = 201), (status = 200)))]
+async fn bokfor_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<DryRunQuery>,
+    Json(req): Json<BokforReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let datum = NaiveDate::parse_from_str(&req.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt datum (ange ÅÅÅÅ-MM-DD)"))?;
-    let indata = NyVerifikation {
+    let cmd = Command::BokforVerifikation {
         datum,
         text: req.text,
         motpart: req.motpart,
@@ -500,32 +552,9 @@ async fn bokfor_ep(
             .into_iter()
             .map(|r| NyRad { konto: r.konto, ore: Ore(r.ore) })
             .collect(),
-        rattar_id: None,
-        i_last_period: false,
     };
-
-    if q.dry_run {
-        let prov = tjanst::provkor(&state.db, &ctx, &indata).await?;
-        return Ok((StatusCode::OK, Json(serde_json::to_value(prov).map_err(Fel::Json)?)));
-    }
-
-    let ver = tjanst::bokfor(&state.db, &ctx, &indata).await?;
-    let val = serde_json::to_value(&ver).map_err(Fel::Json)?;
-
-    if let Some(ref key) = idem_key {
-        sqlx::query(
-            "INSERT OR IGNORE INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
-             VALUES (?, ?, 'POST', '/vouchers', '', 201, ?)",
-        )
-        .bind(ctx.id())
-        .bind(key)
-        .bind(val.to_string())
-        .execute(state.db.pool())
-        .await
-        .map_err(Fel::Databas)?;
-    }
-
-    Ok((StatusCode::CREATED, Json(val)))
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, q.dry_run).await?;
+    Ok((status, Json(resp.result)))
 }
 
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/vouchers/{voucher_id}/correct", request_body = RattaReq, responses((status = 201)))]
@@ -535,7 +564,6 @@ async fn ratta_ep(
     Path((company_id, voucher_id)): Path<(i64, i64)>,
     Json(req): Json<RattaReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let ctx = authenticate(&state, &headers, company_id, "skriv").await?;
     let datum = req
         .datum
         .as_deref()
@@ -547,11 +575,14 @@ async fn ratta_ep(
             .map(|r| NyRad { konto: r.konto, ore: Ore(r.ore) })
             .collect()
     });
-    let (vandning, ny) = tjanst::ratta(&state.db, &ctx, voucher_id, datum, nya_rader, req.text).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({ "vandning": vandning, "ny": ny })),
-    ))
+    let cmd = Command::RattaVerifikation {
+        verifikation_id: voucher_id,
+        datum,
+        nya_rader,
+        text: req.text,
+    };
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    Ok((status, Json(resp.result)))
 }
 
 async fn upload_receipt_ep(
@@ -640,11 +671,11 @@ async fn skapa_forslag_ep(
     headers: HeaderMap,
     Path(company_id): Path<i64>,
     Json(req): Json<ForslagReq>,
-) -> ApiResult<(StatusCode, Json<Forslag>)> {
-    let ctx = authenticate(&state, &headers, company_id, "forslag").await?;
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let datum = NaiveDate::parse_from_str(&req.verifikation.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt datum"))?;
-    let indata = NyVerifikation {
+    let cmd = Command::ForeslaVerifikation {
+        motivering: req.motivering,
         datum,
         text: req.verifikation.text,
         motpart: req.verifikation.motpart,
@@ -656,11 +687,9 @@ async fn skapa_forslag_ep(
             .into_iter()
             .map(|r| NyRad { konto: r.konto, ore: Ore(r.ore) })
             .collect(),
-        rattar_id: None,
-        i_last_period: false,
     };
-    let f = forslag::foresla_ny_verifikation(&state.db, &ctx, &indata, &req.motivering).await?;
-    Ok((StatusCode::CREATED, Json(f)))
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    Ok((status, Json(resp.result)))
 }
 
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve", request_body = GodkannReq, responses((status = 200)))]
@@ -670,9 +699,12 @@ async fn godkann_forslag_ep(
     Path((company_id, proposal_id)): Path<(i64, i64)>,
     Json(req): Json<GodkannReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let ctx = authenticate(&state, &headers, company_id, "skriv").await?;
-    let ver = forslag::godkann(&state.db, &ctx, proposal_id, &req.svar).await?;
-    Ok(Json(serde_json::to_value(ver).map_err(Fel::Json)?))
+    let cmd = Command::GodkannForslag {
+        forslag_id: proposal_id,
+        svar: req.svar,
+    };
+    let (_, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    Ok(Json(resp.result))
 }
 
 async fn export_package_ep(
@@ -765,9 +797,14 @@ async fn registrera_modul_ep(
     Path(company_id): Path<i64>,
     Json(req): Json<RegistreraModulReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
-    let m = modul::registrera_extern(&state.db, &ctx, &req.namn, &req.version, &req.beskrivning, &req.bas_url).await?;
-    Ok((StatusCode::CREATED, Json(serde_json::to_value(m).map_err(Fel::Json)?)))
+    let cmd = Command::RegistreraExternModul {
+        namn: req.namn,
+        version: req.version,
+        beskrivning: req.beskrivning,
+        bas_url: req.bas_url,
+    };
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    Ok((status, Json(resp.result)))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink4", responses((status = 200)))]
@@ -876,9 +913,13 @@ async fn skapa_webhook_ep(
     Path(company_id): Path<i64>,
     Json(req): Json<SkapaWebhookReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
-    let wh = webhooks::skapa(&state.db, &ctx, &req.url, &req.handelser, &req.hemlighet).await?;
-    Ok((StatusCode::CREATED, Json(serde_json::to_value(wh).map_err(Fel::Json)?)))
+    let cmd = Command::RegistreraWebhook {
+        url: req.url,
+        handelser: req.handelser,
+        hemlighet: req.hemlighet,
+    };
+    let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    Ok((status, Json(resp.result)))
 }
 
 /// Bygger hela Axum-routern med säkerhetsmiddleware och storleksgränser.
@@ -887,6 +928,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/openapi.json", get(openapi_json))
         .route("/docs", get(docs_html))
+        .route("/api/v1/commands", get(lista_kommandon_ep))
+        .route("/api/v1/companies/{company_id}/commands", post(kor_kommando_ep))
         .route("/api/v1/auth/users", post(skapa_anvandare_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))

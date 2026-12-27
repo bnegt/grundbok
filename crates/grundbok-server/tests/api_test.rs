@@ -155,4 +155,37 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
     let bytes = axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap();
     let vers: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(vers.len(), 1, "Idempotency-Key måste förhindra dubbelbokföring");
+
+    // 6. Single-lane Command API: GET /api/v1/commands + POST /api/v1/companies/{fid}/commands
+    let cat = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/v1/commands").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(cat.status(), StatusCode::OK);
+
+    let cmd_body = serde_json::json!({
+        "command": "skapa_kund",
+        "payload": {
+            "namn": "Kommandokund AB",
+            "adress": "Testgatan 1",
+            "ort": "Malmö",
+            "orgnr": "556111-2222"
+        }
+    });
+    let cmd_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("idempotency-key", "cmd-kund-1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_res.status(), StatusCode::CREATED);
 }

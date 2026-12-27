@@ -8,6 +8,7 @@ pub mod auth;
 pub mod avlasning;
 pub mod bank;
 pub mod bokslut;
+pub mod command;
 pub mod ctx;
 pub mod db;
 pub mod dokument;

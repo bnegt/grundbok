@@ -134,6 +134,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 ### Steg 3: Viktiga endpoints
 | Metod & Sökväg | Beskrivning |
 |---|---|
+| `GET /api/v1/commands` | Katalog över alla 23 stödda kommandon, behörigheter och `dry_run`-stöd |
+| `POST /api/v1/companies/{id}/commands` | **Gemensam kommandokanal (Single-Lane):** tar `{"command": "...", "payload": {...}}` med `?dry_run=true` och `Idempotency-Key` |
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
 | `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
 | `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |

@@ -72,6 +72,31 @@ class GrundbokClient:
         q = f"?ar_id={ar_id}" if ar_id else ""
         return self._request("GET", f"/api/v1/companies/{self.company_id}/vouchers{q}")
 
+    def commands(self) -> list[dict[str, Any]]:
+        """Hämtar katalogen över alla stödda kommandon."""
+        return self._request("GET", "/api/v1/commands")
+
+    def execute(
+        self,
+        command: str,
+        payload: dict[str, Any],
+        *,
+        dry_run: bool = False,
+        actor_id: int | None = None,
+        actor_name: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Skickar ett kommando genom Grundboks gemensamma kommandokanal (`POST /commands`)."""
+        q = "?dry_run=true" if dry_run else ""
+        return self._request(
+            "POST",
+            f"/api/v1/companies/{self.company_id}/commands{q}",
+            {"command": command, "payload": payload},
+            actor_id=actor_id,
+            actor_name=actor_name,
+            idempotency_key=idempotency_key,
+        )
+
     def book_voucher(
         self,
         *,
@@ -86,10 +111,8 @@ class GrundbokClient:
         actor_name: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        q = "?dry_run=true" if dry_run else ""
-        return self._request(
-            "POST",
-            f"/api/v1/companies/{self.company_id}/vouchers{q}",
+        return self.execute(
+            "bokfor_verifikation",
             {
                 "datum": datum,
                 "text": text,
@@ -98,6 +121,7 @@ class GrundbokClient:
                 "kalla": kalla,
                 "rader": rader,
             },
+            dry_run=dry_run,
             actor_id=actor_id,
             actor_name=actor_name,
             idempotency_key=idempotency_key,

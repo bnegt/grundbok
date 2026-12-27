@@ -1,0 +1,501 @@
+//! Single-lane Command Architecture (CQRS) för Grundbok.
+//!
+//! Alla skrivande åtgärder – oavsett om de kommer från HTTP-API:et, ett UI, en Python/Django-klient,
+//! MCP-förslag eller en modul – uttrycks som en `Command` och går genom exakt samma `execute()`-kanal.
+//! Det ger enhetlig behörighetskontroll, provkörning (`dry_run`), idempotency och automatisk publicering
+//! av domänhändelser till moduler och webhooks.
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::ab;
+use crate::bank;
+use crate::bokslut;
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::dokument;
+use crate::faktura::{self, FakturaRad, NyFakturaRad};
+use crate::foretag::{self, Rakenskapsar};
+use crate::forslag;
+use crate::inventarier;
+use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
+use crate::planenlig;
+use crate::sie;
+use crate::tjanst::{self, NyRad, NyVerifikation};
+use crate::types::{Fel, Ore, Result};
+use crate::webhooks;
+
+/// Enhetligt kommando för alla skrivande åtgärder i Grundbok.
+///
+/// Serialiseras som `{"command": "<namn>", "payload": { ... }}` så att API, UI och klienter
+/// delar exakt samma datastruktur.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "command", content = "payload", rename_all = "snake_case")]
+pub enum Command {
+    BokforVerifikation {
+        datum: NaiveDate,
+        text: String,
+        motpart: String,
+        #[serde(default)]
+        hanvisning: String,
+        #[serde(default = "default_manuell")]
+        kalla: String,
+        rader: Vec<NyRad>,
+    },
+    RattaVerifikation {
+        verifikation_id: i64,
+        datum: Option<NaiveDate>,
+        nya_rader: Option<Vec<NyRad>>,
+        text: Option<String>,
+    },
+    SkapaKund {
+        namn: String,
+        adress: String,
+        ort: String,
+        #[serde(default)]
+        orgnr: String,
+    },
+    SkapaFakturaUtkast {
+        kund_id: i64,
+        #[serde(default = "default_villkor")]
+        betalningsvillkor: i64,
+        rader: Vec<NyFakturaRad>,
+    },
+    UtfardaFaktura {
+        faktura_id: i64,
+        datum: NaiveDate,
+    },
+    SkapaDokument {
+        slag: String,
+        kund_id: i64,
+        datum: NaiveDate,
+        #[serde(default = "default_villkor")]
+        giltig_dagar: i64,
+        rader: Vec<NyFakturaRad>,
+    },
+    BokforBankrad {
+        bankrad_id: i64,
+        motkonto: u16,
+        text: Option<String>,
+        motpart: String,
+    },
+    SkapaAvstamning {
+        ar_id: i64,
+        konto: u16,
+        datum: NaiveDate,
+        bank_ore: Ore,
+        bokfort_ore: Ore,
+        #[serde(default)]
+        forklaring: String,
+    },
+    SkapaInventarie {
+        namn: String,
+        konto: u16,
+        anskaffad: NaiveDate,
+        anskaffning_ore: Ore,
+        anvandningstid: Option<u16>,
+        #[serde(default)]
+        anteckning: String,
+    },
+    BokforAvskrivningEf {
+        ar_id: i64,
+        belopp: Ore,
+    },
+    BokforAvskrivningPlanenlig {
+        ar_id: i64,
+        #[serde(default = "default_true")]
+        med_overavskrivning: bool,
+    },
+    Arsavslut {
+        ar_id: i64,
+    },
+    ImporteraSie4 {
+        innehall: String,
+    },
+    ForeslaVerifikation {
+        motivering: String,
+        datum: NaiveDate,
+        text: String,
+        motpart: String,
+        #[serde(default)]
+        hanvisning: String,
+        #[serde(default = "default_manuell")]
+        kalla: String,
+        rader: Vec<NyRad>,
+    },
+    GodkannForslag {
+        forslag_id: i64,
+        #[serde(default)]
+        svar: String,
+    },
+    AvslaForslag {
+        forslag_id: i64,
+        #[serde(default)]
+        svar: String,
+    },
+    AbBokforBolagsskatt {
+        ar_id: i64,
+        skatt: Ore,
+    },
+    AbBokforPeriodiseringsfond {
+        ar_id: i64,
+        belopp: Ore,
+    },
+    AbBokforVinstdisposition {
+        stamma_datum: NaiveDate,
+        foregaende_resultat: Ore,
+        utdelning: Ore,
+    },
+    AbBokforAgarskuld {
+        datum: NaiveDate,
+        person_id: Option<i64>,
+        namn: String,
+        slag: String,
+        motkonto: u16,
+        belopp: Ore,
+        text: String,
+    },
+    LaggTillDelagare {
+        plats: u8,
+        namn: String,
+        slag: String,
+        #[serde(default)]
+        roll: Option<String>,
+        #[serde(default)]
+        insats_ore: Ore,
+        #[serde(default)]
+        nr: String,
+        andel_t: i64,
+        andel_n: i64,
+    },
+    RegistreraWebhook {
+        url: String,
+        #[serde(default)]
+        handelser: Vec<String>,
+        #[serde(default)]
+        hemlighet: String,
+    },
+    RegistreraExternModul {
+        namn: String,
+        #[serde(default = "default_version")]
+        version: String,
+        #[serde(default)]
+        beskrivning: String,
+        #[serde(default)]
+        bas_url: String,
+    },
+}
+
+fn default_manuell() -> String {
+    "manuell".to_string()
+}
+fn default_villkor() -> i64 {
+    30
+}
+fn default_true() -> bool {
+    true
+}
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+/// Metadata om ett kommando (för UI-upptäckt och OpenAPI-dokumentation).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub command: &'static str,
+    pub kravd_ratt: &'static str,
+    pub stoder_dry_run: bool,
+    pub beskrivning: &'static str,
+}
+
+impl Command {
+    /// Namnet på kommandot (samma som i JSON `"command"`).
+    pub fn namn(&self) -> &'static str {
+        match self {
+            Self::BokforVerifikation { .. } => "bokfor_verifikation",
+            Self::RattaVerifikation { .. } => "ratta_verifikation",
+            Self::SkapaKund { .. } => "skapa_kund",
+            Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
+            Self::UtfardaFaktura { .. } => "utfarda_faktura",
+            Self::SkapaDokument { .. } => "skapa_dokument",
+            Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::SkapaAvstamning { .. } => "skapa_avstamning",
+            Self::SkapaInventarie { .. } => "skapa_inventarie",
+            Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
+            Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
+            Self::Arsavslut { .. } => "arsavslut",
+            Self::ImporteraSie4 { .. } => "importera_sie4",
+            Self::ForeslaVerifikation { .. } => "foresla_verifikation",
+            Self::GodkannForslag { .. } => "godkann_forslag",
+            Self::AvslaForslag { .. } => "avsla_forslag",
+            Self::AbBokforBolagsskatt { .. } => "ab_bokfor_bolagsskatt",
+            Self::AbBokforPeriodiseringsfond { .. } => "ab_bokfor_periodiseringsfond",
+            Self::AbBokforVinstdisposition { .. } => "ab_bokfor_vinstdisposition",
+            Self::AbBokforAgarskuld { .. } => "ab_bokfor_agarskuld",
+            Self::LaggTillDelagare { .. } => "lagg_till_delagare",
+            Self::RegistreraWebhook { .. } => "registrera_webhook",
+            Self::RegistreraExternModul { .. } => "registrera_extern_modul",
+        }
+    }
+
+    /// Minsta behörighet som krävs för att köra kommandot (`"las"`, `"forslag"`, `"skriv"`, `"admin"`).
+    pub fn kravd_ratt(&self, dry_run: bool) -> &'static str {
+        if dry_run {
+            return "las";
+        }
+        match self {
+            Self::ForeslaVerifikation { .. } => "forslag",
+            Self::RegistreraWebhook { .. } | Self::RegistreraExternModul { .. } => "admin",
+            _ => "skriv",
+        }
+    }
+
+    /// Full katalog över alla kommandon i Grundbok (för UI och verktyg).
+    pub fn katalog() -> &'static [CommandSpec] {
+        &[
+            CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie" },
+            CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
+            CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
+            CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
+            CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
+            CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
+            CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till post i inventarieförteckningen" },
+            CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
+            CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
+            CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Importera verifikationer från SIE 4-fil" },
+            CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
+            CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Godkänn och bokför ett väntande förslag" },
+            CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avslå ett väntande förslag" },
+            CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
+            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
+            CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
+            CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
+            CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
+            CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
+            CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
+        ]
+    }
+}
+
+/// Enhetligt svar från kommandokanalen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResponse {
+    pub command: String,
+    pub dry_run: bool,
+    pub result: Value,
+}
+
+async fn hamta_ar(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Rakenskapsar> {
+    sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(foretag_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))
+}
+
+/// Den enda exekveringskanalen för alla skrivande kommandon i Grundbok.
+///
+/// Kör domänlogiken, publicerar domänhändelser till `moduler` (både inbyggda moduler och webhooks)
+/// och returnerar ett typat `CommandResponse`.
+pub async fn execute(
+    db: &Db,
+    moduler: &ModulRegistry,
+    ctx: &ForetagCtx,
+    cmd: Command,
+    dry_run: bool,
+) -> Result<CommandResponse> {
+    let cmd_name = cmd.namn().to_string();
+
+    let result: Value = match cmd {
+        Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader } => {
+            let indata = NyVerifikation {
+                datum,
+                text,
+                motpart,
+                hanvisning,
+                kalla,
+                rader,
+                rattar_id: None,
+                i_last_period: false,
+            };
+            if dry_run {
+                serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
+            } else {
+                let ver = tjanst::bokfor(db, ctx, &indata).await?;
+                moduler
+                    .publicera(
+                        db,
+                        ctx,
+                        &DomanHandelse::VerifikationSkapad {
+                            verifikation_id: ver.verifikation.id,
+                            nr: ver.nr.clone(),
+                        },
+                    )
+                    .await;
+                serde_json::to_value(ver)?
+            }
+        }
+        Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
+            if dry_run {
+                return Err(Fel::regel("Provkörning stöds inte för ratta_verifikation ännu"));
+            }
+            let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
+            json!({ "vandning": vandning, "ny": ny })
+        }
+        Command::SkapaKund { namn, adress, ort, orgnr } => {
+            serde_json::to_value(faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?)?
+        }
+        Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader } => {
+            serde_json::to_value(faktura::skapa_utkast(db, ctx, kund_id, betalningsvillkor, &rader).await?)?
+        }
+        Command::UtfardaFaktura { faktura_id, datum } => {
+            let f = faktura::utfarda(db, ctx, faktura_id, datum).await?;
+            let rader: Vec<FakturaRad> =
+                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+                    .bind(f.id)
+                    .fetch_all(db.pool())
+                    .await?;
+            moduler
+                .publicera(
+                    db,
+                    ctx,
+                    &DomanHandelse::FakturaUtfardad {
+                        faktura_id: f.id,
+                        nummer: f.nummer.unwrap_or(0),
+                        kredit: f.krediterar_id.is_some(),
+                        rader: rader
+                            .into_iter()
+                            .map(|r| HandelseArtikelRad {
+                                extern_artikel_ref: r.extern_artikel_ref,
+                                stock_location: r.stock_location,
+                                antal_tusendelar: r.antal_tusendelar,
+                            })
+                            .collect(),
+                    },
+                )
+                .await;
+            serde_json::to_value(f)?
+        }
+        Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
+            let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
+            moduler
+                .publicera(
+                    db,
+                    ctx,
+                    &DomanHandelse::DokumentUtfardat {
+                        dokument_id: dok.id,
+                        slag: dok.slag.clone(),
+                        nummer: dok.nummer.unwrap_or(0),
+                        rader: rader
+                            .into_iter()
+                            .map(|r| HandelseArtikelRad {
+                                extern_artikel_ref: r.extern_artikel_ref,
+                                stock_location: String::new(),
+                                antal_tusendelar: r.antal_tusendelar,
+                            })
+                            .collect(),
+                    },
+                )
+                .await;
+            serde_json::to_value(dok)?
+        }
+        Command::BokforBankrad { bankrad_id, motkonto, text, motpart } => {
+            serde_json::to_value(
+                bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
+            )?
+        }
+        Command::SkapaAvstamning { ar_id, konto, datum, bank_ore, bokfort_ore, forklaring } => {
+            serde_json::to_value(
+                bank::skapa_avstamning(db, ctx, ar_id, konto, datum, bank_ore, bokfort_ore, &forklaring).await?,
+            )?
+        }
+        Command::SkapaInventarie { namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning } => {
+            serde_json::to_value(
+                inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
+            )?
+        }
+        Command::BokforAvskrivningEf { ar_id, belopp } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, belopp).await?)?
+        }
+        Command::BokforAvskrivningPlanenlig { ar_id, med_overavskrivning } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(planenlig::bokfor_ar(db, ctx, &ar, med_overavskrivning).await?)?
+        }
+        Command::Arsavslut { ar_id } => {
+            serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::ImporteraSie4 { innehall } => {
+            let antal = sie::importera(db, ctx, &innehall).await?;
+            json!({ "importerade": antal })
+        }
+        Command::ForeslaVerifikation { motivering, datum, text, motpart, hanvisning, kalla, rader } => {
+            let indata = NyVerifikation {
+                datum,
+                text,
+                motpart,
+                hanvisning,
+                kalla,
+                rader,
+                rattar_id: None,
+                i_last_period: false,
+            };
+            if dry_run {
+                serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
+            } else {
+                serde_json::to_value(forslag::foresla_ny_verifikation(db, ctx, &indata, &motivering).await?)?
+            }
+        }
+        Command::GodkannForslag { forslag_id, svar } => {
+            serde_json::to_value(forslag::godkann(db, ctx, forslag_id, &svar).await?)?
+        }
+        Command::AvslaForslag { forslag_id, svar } => {
+            forslag::avsla(db, ctx, forslag_id, &svar).await?;
+            json!({ "status": "avslaget" })
+        }
+        Command::AbBokforBolagsskatt { ar_id, skatt } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(ab::bokfor_bolagsskatt(db, ctx, &ar, skatt).await?)?
+        }
+        Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
+        }
+        Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning } => {
+            serde_json::to_value(
+                ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning).await?,
+            )?
+        }
+        Command::AbBokforAgarskuld { datum, person_id, namn, slag, motkonto, belopp, text } => {
+            let (ver, post) = ab::bokfor_agarskuld(db, ctx, datum, person_id, &namn, &slag, motkonto, belopp, &text).await?;
+            json!({ "verifikation": ver, "agarskuld": post })
+        }
+        Command::LaggTillDelagare { plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n } => {
+            let d = if let Some(r) = roll {
+                foretag::lagg_till_kb_delagare(db, ctx, plats, &namn, &slag, &r, insats_ore, &nr, andel_t, andel_n).await?
+            } else {
+                foretag::lagg_till_delagare(db, ctx, plats, &namn, &slag, &nr, andel_t, andel_n).await?
+            };
+            serde_json::to_value(d)?
+        }
+        Command::RegistreraWebhook { url, handelser, hemlighet } => {
+            serde_json::to_value(webhooks::skapa(db, ctx, &url, &handelser, &hemlighet).await?)?
+        }
+        Command::RegistreraExternModul { namn, version, beskrivning, bas_url } => {
+            serde_json::to_value(
+                modul::registrera_extern(db, ctx, &namn, &version, &beskrivning, &bas_url).await?,
+            )?
+        }
+    };
+
+    Ok(CommandResponse {
+        command: cmd_name,
+        dry_run,
+        result,
+    })
+}

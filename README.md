@@ -48,7 +48,7 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 ## Principer
 
 1. **Alla regler ligger i motorn.** Ett gränssnitt visar och frågar – det räknar aldrig ut moms eller avgör vad som får ändras.
-2. **En väg in.** Allt som bokförs går genom `tjanst::bokfor()` och samma kontroller.
+2. **En väg in (Single-Lane Command Architecture).** Alla skrivande åtgärder från API, UI, Python-klient och moduler passerar samma typade `Command`-enum (`POST /api/v1/companies/{id}/commands` + `GET /api/v1/commands`) och samma kontroller.
 3. **Bokfört ändras aldrig.** Fel rättas med en ny verifikation. Databasen har egna triggers som skydd.
 4. **Allt eller inget.** Skickas samma anrop två gånger med samma `Idempotency-Key` bokförs det ändå bara en gång.
 5. **Provkör först.** Skrivande bokföringsanrop kan alltid testas med `?dry_run=true` innan något sparas.

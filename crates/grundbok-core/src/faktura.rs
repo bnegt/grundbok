@@ -107,7 +107,7 @@ pub fn fakturasummor(rader: &[FakturaRad]) -> FakturaSummor {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NyFakturaRad {
     pub beskrivning: String,
     pub antal_tusendelar: i64,

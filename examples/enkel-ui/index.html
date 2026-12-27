@@ -21,7 +21,11 @@
     <label>Server-URL <input id="url" value="http://127.0.0.1:8100" /></label>
     <label>Token (Bearer) <input id="token" placeholder="gb_local_..." /></label>
     <label>Företags-ID <input id="cid" value="1" /></label>
-    <p><button onclick="hamtaVer()">Hämta verifikationer</button> <button class="sec" onclick="hamtaResultat()">Resultaträkning</button></p>
+    <p>
+      <button onclick="hamtaVer()">Hämta verifikationer</button>
+      <button class="sec" onclick="hamtaResultat()">Resultaträkning</button>
+      <button class="sec" onclick="hamtaKommandon()">Kommandokatalog</button>
+    </p>
   </div>
 
   <div class="card">
@@ -54,18 +58,25 @@
       const r = await fetch(`${$('url')}/api/v1/companies/${$('cid')}/reports/income-statement`, { headers: headers() });
       show(await r.json());
     }
+    async function hamtaKommandon() {
+      const r = await fetch(`${$('url')}/api/v1/commands`);
+      show(await r.json());
+    }
     async function bokfor(dryRun) {
       const total = Math.round(parseFloat($('kr').replace(',', '.')) * 100);
       const moms = Math.round(total * 0.20);
       const netto = total - moms;
       const h = headers();
       if (!dryRun) h['Idempotency-Key'] = crypto.randomUUID();
-      const r = await fetch(`${$('url')}/api/v1/companies/${$('cid')}/vouchers?dry_run=${dryRun}`, {
+      const r = await fetch(`${$('url')}/api/v1/companies/${$('cid')}/commands?dry_run=${dryRun}`, {
         method: 'POST',
         headers: h,
         body: JSON.stringify({
-          datum: $('datum'), text: $('text'), motpart: $('motpart'),
-          rader: [{ konto: 6110, ore: netto }, { konto: 2641, ore: moms }, { konto: 1930, ore: -total }]
+          command: 'bokfor_verifikation',
+          payload: {
+            datum: $('datum'), text: $('text'), motpart: $('motpart'),
+            rader: [{ konto: 6110, ore: netto }, { konto: 2641, ore: moms }, { konto: 1930, ore: -total }]
+          }
         })
       });
       show(await r.json());

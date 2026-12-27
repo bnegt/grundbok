@@ -10,11 +10,12 @@ use grundbok_core::auth::hash_token;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{demo, Db, FileStore};
 use grundbok_server::events::EventBus;
-use grundbok_server::{build_router, AppState};
+use grundbok_server::{build_router, logg, AppState};
 use rand::RngCore;
 
 #[derive(Parser)]
-#[command(name = "grundbok-server", about = "Fristående bokföringstjänst med OpenAPI 3.1")]
+#[command(name = "grundbok-server", about = "Fristående bokföringstjänst med OpenAPI 3.1",
+    after_help = "Miljövariabler:\n  RUST_LOG  Hur mycket som loggas: error, warn, info (standard), debug eller trace. Loggen skrivs till standard ut.")]
 struct Cli {
     /// Lokalt läge (binder strikt till 127.0.0.1 med Origin-skydd).
     #[arg(long, default_value_t = true)]
@@ -47,8 +48,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
     let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(logg::niva(std::env::var("RUST_LOG").ok().as_deref())?)
+        .init();
 
     if cli.local && !cli.bind.ip().is_loopback() {
         anyhow::bail!("I lokalt läge (--local) får servern endast binda till 127.0.0.1 / ::1");

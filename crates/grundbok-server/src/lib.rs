@@ -1,6 +1,7 @@
 //! Grundbok HTTP-API-tjänst (Axum + OpenAPI 3.1 + säkerhetshärdning + realtids-SSE).
 
 pub mod events;
+pub mod logg;
 pub mod webb;
 
 use std::convert::Infallible;
@@ -66,6 +67,15 @@ pub struct AppState {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FelSvar {
     pub fel: String,
+    /// Finns vid interna fel. Samma kod står i serverns logg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub felkod: Option<String>,
+}
+
+impl FelSvar {
+    fn ny(fel: impl Into<String>) -> Self {
+        Self { fel: fel.into(), felkod: None }
+    }
 }
 
 pub struct ApiError(pub Fel);
@@ -78,14 +88,19 @@ impl From<Fel> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // Databasens egna spärrar, till exempel mot att ändra en bokförd verifikation. Texten är skriven för användaren.
+        const SQLITE_CONSTRAINT_TRIGGER: &str = "1811";
         let status = match &self.0 {
             Fel::Regel(_) => StatusCode::BAD_REQUEST,
             Fel::Obehorig(_) => StatusCode::UNAUTHORIZED,
             Fel::Saknas(_) => StatusCode::NOT_FOUND,
             Fel::Konflikt(_) => StatusCode::CONFLICT,
-            Fel::Databas(_) | Fel::Io(_) | Fel::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Fel::Databas(sqlx::Error::Database(e)) if e.code().as_deref() == Some(SQLITE_CONSTRAINT_TRIGGER) => {
+                return Self(Fel::konflikt(e.message())).into_response();
+            }
+            Fel::Databas(_) | Fel::Io(_) | Fel::Json(_) => return logg::internt_fel(&self.0),
         };
-        (status, Json(FelSvar { fel: self.0.to_string() })).into_response()
+        (status, Json(FelSvar::ny(self.0.to_string()))).into_response()
     }
 }
 
@@ -322,7 +337,7 @@ async fn local_origin_guard(
     next: Next,
 ) -> Response {
     if state.local_mode {
-        let nekad = |fel: &str| (StatusCode::FORBIDDEN, Json(FelSvar { fel: fel.to_string() })).into_response();
+        let nekad = |fel: &str| (StatusCode::FORBIDDEN, Json(FelSvar::ny(fel))).into_response();
         if !req.headers().get_all(header::ORIGIN).iter().all(ar_lokalt_ursprung) {
             return nekad("Otillåten Origin mot lokal Grundbok-tjänst");
         }
@@ -2247,5 +2262,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn(webb::sessionsskydd))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
+        .layer(middleware::from_fn(logg::logga_anrop))
         .with_state(state)
 }

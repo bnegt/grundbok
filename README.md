@@ -106,6 +106,8 @@ cargo test --workspace
 cargo run -p grundbok-server -- --local --data-dir ./data
 ```
 
+Driftloggen skrivs till standard ut, med en rad per anrop. Sätt `RUST_LOG` till `warn` för att se mindre eller `debug` för att se mer. Nycklar, belopp och anropens innehåll loggas inte.
+
 ## Ingår inte & ansvar
 
 Inget skickas in automatiskt till Skatteverket eller Bolagsverket. Grundbok är ett verktyg – den som är bokföringsskyldig ansvarar själv för att bokföringen är riktig.

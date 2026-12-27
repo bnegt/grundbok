@@ -93,6 +93,15 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
 
 Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
 
+### Driftlogg och felkoder
+
+Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med `journalctl -u grundbok`.
+
+- Varje anrop ger en rad med metod, sökväg, status och tid. Nekade anrop är `WARN` och interna fel `ERROR`.
+- Vid ett internt fel får klienten en felkod i stället för databasens feltext. Sök efter koden i loggen för att se orsaken.
+- `RUST_LOG` styr hur mycket som visas: `error`, `warn`, `info` (standard), `debug` eller `trace`.
+- Nycklar, frågesträngar, belopp och anropens innehåll loggas inte. Den slumpade start-token skrivs ut vid start om `GRUNDBOK_TOKEN` inte är satt.
+
 ### Fristående Windows-installation
 
 1. Bygg på Windows (eller ladda ner artefakten från GitHub Actions i `.github/workflows/release.yml`):

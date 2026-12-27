@@ -131,7 +131,8 @@ pub async fn skicka(db: &Db, foretag_id: i64, handelse: &str, payload: &serde_js
             .send()
             .await;
         if let Err(e) = res {
-            tracing::warn!("Webhook {} misslyckades för {}: {}", wh.url, handelse, e);
+            // Adressen kan innehålla en nyckel, så bara id:t loggas
+            tracing::warn!("Webhook {} misslyckades för {}: {}", wh.id, handelse, e.without_url());
         }
     }
 }

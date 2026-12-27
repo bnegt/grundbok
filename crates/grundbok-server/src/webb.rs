@@ -113,7 +113,7 @@ fn samma_ursprung(headers: &HeaderMap) -> bool {
 
 fn nekat_ursprung() -> Response {
     let fel = "Anropet kom från en annan webbplats".to_string();
-    (StatusCode::FORBIDDEN, Json(FelSvar { fel })).into_response()
+    (StatusCode::FORBIDDEN, Json(FelSvar::ny(fel))).into_response()
 }
 
 /// Middleware: webbläsaren skickar cookien även när en annan sida på samma dator gör anropet.
@@ -275,7 +275,7 @@ pub(crate) async fn logga_in_ep(
     let namn = req.anvandarnamn.trim().to_string();
     if !state.sessioner.far_forsoka(&namn) {
         let fel = "För många försök. Vänta en minut och försök igen.".to_string();
-        return Ok((StatusCode::TOO_MANY_REQUESTS, Json(FelSvar { fel })).into_response());
+        return Ok((StatusCode::TOO_MANY_REQUESTS, Json(FelSvar::ny(fel))).into_response());
     }
     let rad: Option<(i64, String)> =
         sqlx::query_as("SELECT id, losenord_hash FROM anvandare WHERE anvandarnamn = ? AND aktiv = 1")

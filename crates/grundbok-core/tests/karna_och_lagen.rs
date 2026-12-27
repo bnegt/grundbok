@@ -840,3 +840,32 @@ async fn arsavslut_ar_atomart_vid_samtidig_bokforing_och_dubbelanrop() {
         .unwrap();
     assert!(stangt);
 }
+
+#[tokio::test]
+async fn misslyckad_sie_import_rullar_tillbaka_allt() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // Första verifikationen balanserar, men andra verifikationen är obalanserad
+    let trasig_sie = r#"#FLAGGA 0
+#SIETYP 4
+#VER A 1 20250501 "Giltig verifikation"
+{
+    #TRANS 1930 {} 1000.00
+    #TRANS 3001 {} -1000.00
+}
+#VER A 2 20250502 "Obalanserad verifikation"
+{
+    #TRANS 1930 {} 500.00
+    #TRANS 3001 {} -400.00
+}
+"#;
+
+    let res = sie::importera(&db, &ctx, trasig_sie).await;
+    assert!(res.is_err(), "obalanserad SIE-import ska ge fel");
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 0, "inga verifikationer får lämnas kvar efter misslyckad SIE-import");
+}

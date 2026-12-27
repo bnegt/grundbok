@@ -88,6 +88,14 @@ pub enum Command {
         faktura_id: i64,
         datum: NaiveDate,
     },
+    KrediteraFaktura {
+        faktura_id: i64,
+        datum: NaiveDate,
+        #[serde(default)]
+        rader: Option<Vec<NyFakturaRad>>,
+        #[serde(default)]
+        meddelande: String,
+    },
     BetalaKundfaktura {
         faktura_id: i64,
         datum: NaiveDate,
@@ -298,6 +306,7 @@ impl Command {
             Self::SkapaKund { .. } => "skapa_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
             Self::UtfardaFaktura { .. } => "utfarda_faktura",
+            Self::KrediteraFaktura { .. } => "kreditera_faktura",
             Self::BetalaKundfaktura { .. } => "betala_kundfaktura",
             Self::BokforKundforlust { .. } => "bokfor_kundforlust",
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
@@ -351,6 +360,7 @@ impl Command {
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
             CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
@@ -529,6 +539,34 @@ pub async fn execute(
                         nummer: f.nummer.unwrap_or(0),
                         kredit: f.krediterar_id.is_some(),
                         rader: rader
+                            .into_iter()
+                            .map(|r| HandelseArtikelRad {
+                                extern_artikel_ref: r.extern_artikel_ref,
+                                stock_location: r.stock_location,
+                                antal_tusendelar: r.antal_tusendelar,
+                            })
+                            .collect(),
+                    },
+                )
+                .await;
+            serde_json::to_value(f)?
+        }
+        Command::KrediteraFaktura { faktura_id, datum, rader, meddelande } => {
+            let f = faktura::kreditera(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande).await?;
+            let frader: Vec<FakturaRad> =
+                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+                    .bind(f.id)
+                    .fetch_all(db.pool())
+                    .await?;
+            moduler
+                .publicera(
+                    db,
+                    ctx,
+                    &DomanHandelse::FakturaUtfardad {
+                        faktura_id: f.id,
+                        nummer: f.nummer.unwrap_or(0),
+                        kredit: true,
+                        rader: frader
                             .into_iter()
                             .map(|r| HandelseArtikelRad {
                                 extern_artikel_ref: r.extern_artikel_ref,

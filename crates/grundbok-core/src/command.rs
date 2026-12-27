@@ -147,6 +147,15 @@ pub enum Command {
         text: Option<String>,
         motpart: String,
     },
+    IgnoreraBankrad {
+        bankrad_id: i64,
+    },
+    AterstallBankrad {
+        bankrad_id: i64,
+    },
+    AngraBankimport {
+        import_id: i64,
+    },
     SkapaBankregel {
         innehaller: String,
         riktning: String,
@@ -357,6 +366,9 @@ impl Command {
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
+            Self::AterstallBankrad { .. } => "aterstall_bankrad",
+            Self::AngraBankimport { .. } => "angra_bankimport",
             Self::SkapaBankregel { .. } => "skapa_bankregel",
             Self::AndraBankregel { .. } => "andra_bankregel",
             Self::TaBortBankregel { .. } => "ta_bort_bankregel",
@@ -417,6 +429,9 @@ impl Command {
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
+            CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
+            CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
             CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
             CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra en befintlig standardregel för bankrader" },
             CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort en standardregel för bankrader" },
@@ -734,6 +749,16 @@ pub async fn execute_med_filer(
             serde_json::to_value(
                 bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
             )?
+        }
+        Command::IgnoreraBankrad { bankrad_id } => {
+            serde_json::to_value(bank::ignorera_bankrad(db, ctx, bankrad_id).await?)?
+        }
+        Command::AterstallBankrad { bankrad_id } => {
+            serde_json::to_value(bank::aterstall_bankrad(db, ctx, bankrad_id).await?)?
+        }
+        Command::AngraBankimport { import_id } => {
+            let antal = bank::angra_bankimport(db, ctx, import_id).await?;
+            json!({ "import_id": import_id, "borttagna_rader": antal })
         }
         Command::SkapaBankregel { innehaller, riktning, konto, namn, motpart, ore } => {
             serde_json::to_value(

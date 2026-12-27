@@ -103,7 +103,7 @@ async fn proba_lokal(
 }
 
 /// Skannar kända lokala AI-portar (Ollama, Strata, LM Studio, llama.cpp, vLLM + ev. `GRUNDBOK_LOCAL_AI_URLS`)
-/// och returnerar en lista som kan visas och väljas i UI:t.
+/// parallellt och returnerar en lista som kan visas och väljas i UI:t.
 pub async fn upptack_lokala_servrar() -> Vec<AiLeverantorInfo> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
@@ -112,6 +112,18 @@ pub async fn upptack_lokala_servrar() -> Vec<AiLeverantorInfo> {
 
     let [ollama_url, strata_url, lmstudio_url, vllm_url] =
         ["ollama", "strata", "lmstudio", "vllm"].map(lokal_url);
+
+    let extra_urls = anpassade_lokala_urls();
+    let mut extra_set = tokio::task::JoinSet::new();
+    for (i, url) in extra_urls.into_iter().enumerate() {
+        let c = client.clone();
+        extra_set.spawn(async move {
+            let id = format!("custom_{}", i + 1);
+            let namn = format!("Anpassad lokal AI ({url})");
+            (i, proba_lokal(&c, &id, &namn, "openai_kompatibel", &url).await)
+        });
+    }
+
     let (ollama, strata, lmstudio, vllm) = tokio::join!(
         proba_lokal(&client, "ollama", "Ollama (lokal)", "ollama", &ollama_url),
         proba_lokal(&client, "strata", "Strata / llama.cpp (lokal)", "openai_kompatibel", &strata_url),
@@ -120,23 +132,43 @@ pub async fn upptack_lokala_servrar() -> Vec<AiLeverantorInfo> {
     );
 
     let mut ut = vec![ollama, strata, lmstudio, vllm];
-
-    // Extra användardefinierade lokala URL:er (kommaseparerade i GRUNDBOK_LOCAL_AI_URLS)
-    if let Ok(extra) = std::env::var("GRUNDBOK_LOCAL_AI_URLS") {
-        for (i, raw) in extra.split(',').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
-            ut.push(
-                proba_lokal(
-                    &client,
-                    &format!("custom_{}", i + 1),
-                    &format!("Anpassad lokal AI ({raw})"),
-                    "openai_kompatibel",
-                    raw,
-                )
-                .await,
-            );
+    let mut extra_res = Vec::new();
+    while let Some(res) = extra_set.join_next().await {
+        if let Ok(item) = res {
+            extra_res.push(item);
         }
     }
+    extra_res.sort_by_key(|(i, _)| *i);
+    ut.extend(extra_res.into_iter().map(|(_, info)| info));
     ut
+}
+
+fn anpassade_lokala_urls() -> Vec<String> {
+    std::env::var("GRUNDBOK_LOCAL_AI_URLS")
+        .ok()
+        .map(|extra| {
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(med_http)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn custom_url(id: &str) -> Option<String> {
+    let idx = id.strip_prefix("custom_")?.parse::<usize>().ok()?;
+    if idx == 0 {
+        return None;
+    }
+    anpassade_lokala_urls().into_iter().nth(idx - 1)
+}
+
+fn ar_giltigt_custom_id(id: &str) -> bool {
+    id.strip_prefix("custom_")
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n >= 1)
 }
 
 /// Adressen till en lokal AI-server. `OLLAMA_HOST` skrivs ofta utan `http://`.
@@ -187,6 +219,7 @@ pub fn anslutning(leverantor: &str, lokal_modell: &str, claude_modell: &str) -> 
     let protokoll = match leverantor {
         "lokal" | "ollama" => Protokoll::Ollama,
         "strata" | "lmstudio" | "vllm" => Protokoll::OpenAiKompatibel,
+        id if ar_giltigt_custom_id(id) => Protokoll::OpenAiKompatibel,
         "claude" => Protokoll::Claude,
         "claude_batch" => {
             return Err(Fel::regel("Claude i omgångar (batch) stöds inte för avläsning ännu. Välj claude"))
@@ -209,8 +242,17 @@ pub fn anslutning(leverantor: &str, lokal_modell: &str, claude_modell: &str) -> 
     if lokal_modell.is_empty() {
         return Err(Fel::regel("Välj först en AI-leverantör och modell med valj_ai_leverantor"));
     }
+    let url = if ar_giltigt_custom_id(&motor) {
+        custom_url(&motor).ok_or_else(|| {
+            Fel::regel(format!(
+                "Anpassad lokal AI '{motor}' finns inte i GRUNDBOK_LOCAL_AI_URLS"
+            ))
+        })?
+    } else {
+        lokal_url(&motor)
+    };
     Ok(Anslutning {
-        url: lokal_url(&motor),
+        url,
         motor,
         modell: lokal_modell.to_string(),
         protokoll,
@@ -299,7 +341,7 @@ pub async fn oversikt(server_url: &str, company_id: i64) -> AiOversikt {
     }
 }
 
-/// Sparar företagets val av AI-leverantör och modell (t.ex. `ollama`, `strata`, `claude`, `codex`, `agy`).
+/// Sparar företagets val av AI-leverantör och modell (t.ex. `ollama`, `strata`, `custom_1`, `claude`, `codex`, `agy`).
 pub async fn valj_leverantor(
     db: &Db,
     ctx: &ForetagCtx,
@@ -307,10 +349,11 @@ pub async fn valj_leverantor(
     modell: &str,
 ) -> Result<()> {
     let lev = leverantor.trim().to_lowercase();
-    if !matches!(
+    let giltig = matches!(
         lev.as_str(),
         "lokal" | "ollama" | "strata" | "lmstudio" | "vllm" | "claude" | "claude_batch" | "codex" | "agy"
-    ) {
+    ) || custom_url(&lev).is_some();
+    if !giltig {
         return Err(Fel::regel(format!("Okänd AI-leverantör: {leverantor}")));
     }
     let is_cloud = matches!(lev.as_str(), "claude" | "claude_batch" | "codex" | "agy");
@@ -340,6 +383,15 @@ mod tests {
     fn adress_utan_http_kompletteras() {
         assert_eq!(med_http("127.0.0.1:11434"), "http://127.0.0.1:11434");
         assert_eq!(med_http("https://ai.example.com/"), "https://ai.example.com");
+    }
+
+    #[test]
+    fn custom_id_valideras() {
+        assert!(ar_giltigt_custom_id("custom_1"));
+        assert!(ar_giltigt_custom_id("custom_12"));
+        assert!(!ar_giltigt_custom_id("custom_0"));
+        assert!(!ar_giltigt_custom_id("custom_abc"));
+        assert!(!ar_giltigt_custom_id("annat"));
     }
 
     #[test]

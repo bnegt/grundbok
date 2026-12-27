@@ -436,3 +436,99 @@ async fn ai_discover_och_valj_leverantor() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn samtidiga_anrop_med_samma_idempotency_key_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::connect_sqlite(dir.path().join("idem_concurrent.sqlite3"))
+        .await
+        .unwrap();
+    let store = FileStore::new(dir.path().join("filer")).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "kalle", "Kalle", "k@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Idem Concurrent AB".into(),
+            orgnr: "559888-9900".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let token = "gb_concurrent_token".to_string();
+    let state = Arc::new(AppState {
+        db: db.clone(),
+        store,
+        moduler: ModulRegistry::new(),
+        events: EventBus::new(),
+        service_token_hash: hash_token(&token),
+        local_mode: true,
+    });
+    let app = build_router(state);
+
+    // 10 nycklar x 2 samtidiga POST /vouchers = 20 anrop -> måste ge exakt 10 verifikationer
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        for _ in 0..2 {
+            let app_c = app.clone();
+            let tok = token.clone();
+            let fid = f.id;
+            let key = format!("concurrent-key-{i}");
+            handles.push(tokio::spawn(async move {
+                let body = serde_json::json!({
+                    "datum": "2026-03-10",
+                    "text": format!("Köp {i}"),
+                    "motpart": "Butik AB",
+                    "rader": [
+                        {"konto": 5410, "ore": 8000},
+                        {"konto": 2641, "ore": 2000},
+                        {"konto": 1930, "ore": -10000}
+                    ]
+                });
+                let resp = app_c
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                            .header("idempotency-key", key)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::CREATED);
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (i, val["nr"].as_str().unwrap().to_string())
+            }));
+        }
+    }
+
+    let mut per_nyckel = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    for h in handles {
+        let (i, nr) = h.await.unwrap();
+        per_nyckel.entry(i).or_default().push(nr);
+    }
+
+    for (i, nrs) in per_nyckel {
+        assert_eq!(nrs.len(), 2);
+        assert_eq!(nrs[0], nrs[1], "Nyckel {i} måste returnera samma verifikationsnummer");
+    }
+
+    let (antal,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal, 10, "10 nycklar får ge exakt 10 verifikationer, inte 20");
+}

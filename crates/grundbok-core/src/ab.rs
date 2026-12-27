@@ -137,6 +137,7 @@ pub async fn bokfor_periodiseringsfond(
 }
 
 /// Bokför återföring av periodiseringsfond (2110 debet mot 8819 kredit).
+/// Nekas om beloppet överstiger kvarvarande saldo på konto 2110.
 pub async fn aterfor_periodiseringsfond(
     db: &Db,
     ctx: &ForetagCtx,
@@ -146,6 +147,18 @@ pub async fn aterfor_periodiseringsfond(
     krav_ab(db, ctx.id()).await?;
     if belopp.raw() <= 0 {
         return Err(Fel::regel("Återföringen måste vara större än noll"));
+    }
+    let ub = tjanst::utgaende(db, ar).await?;
+    let kvar = -ub
+        .get(&kontoplan::PERIODISERINGSFOND)
+        .copied()
+        .unwrap_or(Ore::ZERO);
+    if kvar.raw() <= 0 || belopp > kvar {
+        let tillgangligt = Ore(kvar.raw().max(0));
+        return Err(Fel::regel(format!(
+            "Återföringen är för stor. Det finns bara {} kr kvar i periodiseringsfonden (konto 2110).",
+            tillgangligt.kr()
+        )));
     }
     tjanst::bokfor(
         db,

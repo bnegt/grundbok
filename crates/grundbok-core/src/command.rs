@@ -219,6 +219,10 @@ pub enum Command {
         ar_id: i64,
         belopp: Ore,
     },
+    AbAterforPeriodiseringsfond {
+        ar_id: i64,
+        belopp: Ore,
+    },
     AbBokforVinstdisposition {
         stamma_datum: NaiveDate,
         /// Valfritt. Motorn läser resultatet på 2098 och nekar om det här inte stämmer.
@@ -326,6 +330,7 @@ impl Command {
             Self::AvslaForslag { .. } => "avsla_forslag",
             Self::AbBokforBolagsskatt { .. } => "ab_bokfor_bolagsskatt",
             Self::AbBokforPeriodiseringsfond { .. } => "ab_bokfor_periodiseringsfond",
+            Self::AbAterforPeriodiseringsfond { .. } => "ab_aterfor_periodiseringsfond",
             Self::AbBokforVinstdisposition { .. } => "ab_bokfor_vinstdisposition",
             Self::AbBokforAgarskuld { .. } => "ab_bokfor_agarskuld",
             Self::AbAvraknaFskatt { .. } => "ab_avrakna_fskatt",
@@ -380,6 +385,7 @@ impl Command {
             CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avslå ett väntande förslag" },
             CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
             CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
+            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Återför periodiseringsfond till beskattning (2110/8819)" },
             CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
             CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
             CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
@@ -741,6 +747,10 @@ pub async fn execute(
         Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
             serde_json::to_value(ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
+        }
+        Command::AbAterforPeriodiseringsfond { ar_id, belopp } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
         }
         Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning } => {
             serde_json::to_value(

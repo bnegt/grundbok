@@ -86,3 +86,58 @@ async fn forlust_ger_inget_utrymme() {
     let ar = hamta_ar(&db, v.verifikation.ar_id).await;
     assert!(ab::bokfor_periodiseringsfond(&db, &ctx, &ar, Ore(100)).await.is_err());
 }
+
+#[tokio::test]
+async fn aterforing_kontrollerar_kvarvarande_saldo_och_fungerar_via_kommando() {
+    let (db, ctx) = setup().await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    // Skapa vinst 100 000 kr och sätt av 20 000 kr till periodiseringsfond (2110)
+    let v = bokfor(&db, &ctx, dag(2025, 5, 1), &[(1930, 10_000_000), (3001, -10_000_000)]).await;
+    let ar = hamta_ar(&db, v.verifikation.ar_id).await;
+    ab::bokfor_periodiseringsfond(&db, &ctx, &ar, Ore(2_000_000))
+        .await
+        .unwrap();
+
+    // Försök att återföra mer än 20 000 kr måste nekas
+    let for_stor = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AbAterforPeriodiseringsfond {
+            ar_id: ar.id,
+            belopp: Ore(2_000_100),
+        },
+        false,
+    )
+    .await;
+    assert!(for_stor.is_err(), "återföring över kvarvarande saldo ska nekas");
+
+    // Återför 15 000 kr via kommando -> kvar 5 000 kr
+    grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AbAterforPeriodiseringsfond {
+            ar_id: ar.id,
+            belopp: Ore(1_500_000),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Återför 6 000 kr -> nekas (bara 5 000 kr kvar)
+    assert!(
+        ab::aterfor_periodiseringsfond(&db, &ctx, &ar, Ore(600_000))
+            .await
+            .is_err()
+    );
+
+    // Återför resterande 5 000 kr -> lyckas, 2110 blir 0
+    ab::aterfor_periodiseringsfond(&db, &ctx, &ar, Ore(500_000))
+        .await
+        .unwrap();
+    let ub = tjanst::utgaende(&db, &ar).await.unwrap();
+    assert_eq!(ub.get(&2110).copied().unwrap_or(Ore::ZERO), Ore::ZERO);
+}

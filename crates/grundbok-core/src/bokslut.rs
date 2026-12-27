@@ -106,7 +106,7 @@ pub async fn arsavslut(
                     ore: res,
                 });
             }
-            Bolagsform::Hb => {
+            Bolagsform::Hb | Bolagsform::Kb => {
                 let delagare: Vec<Delagare> = sqlx::query_as(
                     "SELECT * FROM delagare WHERE foretag_id = ? ORDER BY plats",
                 )

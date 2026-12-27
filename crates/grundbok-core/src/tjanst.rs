@@ -522,7 +522,7 @@ pub async fn ingaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
             if !kvar.is_zero() {
                 let mal = match foretag.bolagsform() {
                     Bolagsform::Ab => kontoplan::FOREGAENDE_RESULTAT,
-                    Bolagsform::Enskild | Bolagsform::Hb => kontoplan::EGET_KAPITAL,
+                    Bolagsform::Enskild | Bolagsform::Hb | Bolagsform::Kb => kontoplan::EGET_KAPITAL,
                 };
                 *ny_ib.entry(mal).or_insert(Ore::ZERO) += kvar;
             }
@@ -542,7 +542,7 @@ fn kapitalkonto(konto: u16, form: Bolagsform) -> u16 {
                 konto
             }
         }
-        Bolagsform::Enskild | Bolagsform::Hb => {
+        Bolagsform::Enskild | Bolagsform::Hb | Bolagsform::Kb => {
             if (2010..=2049).contains(&konto) {
                 (konto / 10) * 10
             } else {

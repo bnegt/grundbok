@@ -105,6 +105,8 @@ pub struct Delagare {
     pub plats: i64,
     pub namn: String,
     pub slag: String,
+    pub roll: String,
+    pub insats_ore: i64,
     pub nr: String,
     pub andel_t: i64,
     pub andel_n: i64,
@@ -428,8 +430,8 @@ pub async fn lagg_till_delagare(
     }
     let mut tx = db.begin_write().await?;
     let res = sqlx::query(
-        "INSERT INTO delagare (foretag_id, plats, namn, slag, nr, andel_t, andel_n) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
+         VALUES (?, ?, ?, ?, 'bolagsman', 0, ?, ?, ?)",
     )
     .bind(ctx.id())
     .bind(i64::from(plats))
@@ -456,4 +458,38 @@ pub async fn lagg_till_delagare(
     .await?;
     tx.commit().await?;
     Ok(d)
+}
+
+/// Lägger till en delägare i ett kommanditbolag (komplementär eller kommanditdelägare med insatsbelopp).
+#[allow(clippy::too_many_arguments)]
+pub async fn lagg_till_kb_delagare(
+    db: &Db,
+    ctx: &ForetagCtx,
+    plats: u8,
+    namn: &str,
+    slag: &str,
+    roll: &str,
+    insats_ore: Ore,
+    nr: &str,
+    andel_t: i64,
+    andel_n: i64,
+) -> Result<Delagare> {
+    if !matches!(roll, "komplementar" | "kommanditdelagare") {
+        return Err(Fel::regel("Välj roll: komplementar eller kommanditdelagare"));
+    }
+    if roll == "kommanditdelagare" && insats_ore.raw() <= 0 {
+        return Err(Fel::regel("En kommanditdelägare måste ha ett insatsbelopp större än noll"));
+    }
+    let d = lagg_till_delagare(db, ctx, plats, namn, slag, nr, andel_t, andel_n).await?;
+    sqlx::query("UPDATE delagare SET roll = ?, insats_ore = ? WHERE id = ?")
+        .bind(roll)
+        .bind(insats_ore.raw())
+        .bind(d.id)
+        .execute(db.pool())
+        .await?;
+    let uppd: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ?")
+        .bind(d.id)
+        .fetch_one(db.pool())
+        .await?;
+    Ok(uppd)
 }

@@ -264,6 +264,7 @@ pub type Andel = Ratio<i64>;
 pub enum Bolagsform {
     Enskild,
     Hb,
+    Kb,
     Ab,
 }
 
@@ -272,6 +273,7 @@ impl Bolagsform {
         match self {
             Self::Enskild => "enskild",
             Self::Hb => "hb",
+            Self::Kb => "kb",
             Self::Ab => "ab",
         }
     }
@@ -280,6 +282,7 @@ impl Bolagsform {
         match s {
             "enskild" => Ok(Self::Enskild),
             "hb" => Ok(Self::Hb),
+            "kb" => Ok(Self::Kb),
             "ab" => Ok(Self::Ab),
             other => Err(Fel::regel(format!("Okänd bolagsform: {other}"))),
         }
@@ -289,12 +292,17 @@ impl Bolagsform {
         match self {
             Self::Enskild => "Enskild firma",
             Self::Hb => "Handelsbolag",
+            Self::Kb => "Kommanditbolag",
             Self::Ab => "Aktiebolag",
         }
     }
 
     pub fn juridisk(self) -> bool {
-        matches!(self, Self::Hb | Self::Ab)
+        matches!(self, Self::Hb | Self::Kb | Self::Ab)
+    }
+
+    pub fn handels_eller_kommandit(self) -> bool {
+        matches!(self, Self::Hb | Self::Kb)
     }
 }
 

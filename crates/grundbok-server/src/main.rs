@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Parser;
 use grundbok_core::auth::hash_token;
+use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{Db, FileStore};
 use grundbok_server::{build_router, AppState};
 use rand::RngCore;
@@ -50,9 +51,15 @@ async fn main() -> Result<()> {
         format!("gb_local_{}", hex::encode(bytes))
     });
 
+    let mut moduler = ModulRegistry::new();
+    #[cfg(feature = "lager")]
+    moduler.registrera(Arc::new(grundbok_mod_lager::LagerModul));
+    moduler.init_alla(&db).await?;
+
     let state = Arc::new(AppState {
         db,
         store,
+        moduler,
         service_token_hash: hash_token(&token),
         local_mode: cli.local,
     });

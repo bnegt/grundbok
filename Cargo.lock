@@ -806,6 +806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "grundbok-mod-lager"
+version = "0.1.0"
+dependencies = [
+ "grundbok-core",
+ "serde",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "grundbok-server"
 version = "0.1.0"
 dependencies = [
@@ -814,6 +824,7 @@ dependencies = [
  "chrono",
  "clap",
  "grundbok-core",
+ "grundbok-mod-lager",
  "hex",
  "http",
  "rand 0.8.8",

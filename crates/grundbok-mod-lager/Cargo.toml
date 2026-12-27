@@ -1,0 +1,11 @@
+[package]
+name = "grundbok-mod-lager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+grundbok-core = { path = "../grundbok-core" }
+serde.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

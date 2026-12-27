@@ -48,6 +48,7 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
     let ftyp = match foretag.bolagsform() {
         Bolagsform::Ab => "AB",
         Bolagsform::Hb => "HB",
+        Bolagsform::Kb => "KB",
         Bolagsform::Enskild => "E",
     };
 

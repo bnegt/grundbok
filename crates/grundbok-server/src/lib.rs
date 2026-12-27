@@ -9,13 +9,16 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::NaiveDate;
+use grundbok_core::ab;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
 use grundbok_core::faktura::{Faktura, FakturaRad, Kund};
 use grundbok_core::foretag::{self, Foretag, Konto, NyttForetag, Rakenskapsar};
 use grundbok_core::forslag::{self, Forslag};
+use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier;
+use grundbok_core::modul::{self, ModulRegistry};
 use grundbok_core::oversikt;
 use grundbok_core::paket;
 use grundbok_core::pdf;
@@ -35,6 +38,7 @@ use utoipa::{OpenApi, ToSchema};
 pub struct AppState {
     pub db: Db,
     pub store: FileStore,
+    pub moduler: ModulRegistry,
     /// Lokal start-token (används i `--local` eller som tjänstetoken för betrodda klienter).
     pub service_token_hash: String,
     pub local_mode: bool,
@@ -165,6 +169,21 @@ pub struct SkapaWebhookReq {
     pub hemlighet: String,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RegistreraModulReq {
+    pub namn: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub beskrivning: String,
+    #[serde(default)]
+    pub bas_url: String,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -190,12 +209,16 @@ pub struct SkapaWebhookReq {
         godkann_forslag_ep,
         oversikt_ep,
         k1_ep,
+        ink2_ep,
         ink4_ep,
+        ab_agarskuld_ep,
         avskrivning_ep,
         reskontra_ep,
         reskontra_avstamning_ep,
         faktura_pdf_ep,
         skapa_webhook_ep,
+        lista_moduler_ep,
+        registrera_modul_ep,
     ),
     components(schemas(
         FelSvar,
@@ -208,6 +231,7 @@ pub struct SkapaWebhookReq {
         ForslagReq,
         GodkannReq,
         SkapaWebhookReq,
+        RegistreraModulReq,
     ))
 )]
 pub struct ApiDoc;
@@ -695,6 +719,57 @@ async fn k1_ep(
     Ok(Json(serde_json::to_value(k1).map_err(Fel::Json)?))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink2", responses((status = 200)))]
+async fn ink2_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let ink = ink2::berakna(&state.db, &ar).await?;
+    Ok(Json(serde_json::to_value(ink).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/ab/owner-debt", responses((status = 200)))]
+async fn ab_agarskuld_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let saldon = ab::agarskuld_saldon(&state.db, ctx.id()).await?;
+    let lista: Vec<serde_json::Value> = saldon
+        .into_iter()
+        .map(|(namn, ore)| serde_json::json!({ "namn": namn, "ore": ore }))
+        .collect();
+    Ok(Json(serde_json::json!(lista)))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/modules", responses((status = 200)))]
+async fn lista_moduler_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let lista = state.moduler.lista_for_foretag(&state.db, ctx.id()).await?;
+    Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/modules", request_body = RegistreraModulReq, responses((status = 201)))]
+async fn registrera_modul_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<RegistreraModulReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
+    let m = modul::registrera_extern(&state.db, &ctx, &req.namn, &req.version, &req.beskrivning, &req.bas_url).await?;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(m).map_err(Fel::Json)?)))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink4", responses((status = 200)))]
 async fn ink4_ep(
     State(state): State<Arc<AppState>>,
@@ -838,12 +913,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
+        .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
+        .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))
         .route("/api/v1/companies/{company_id}/depreciation", get(avskrivning_ep))
         .route("/api/v1/companies/{company_id}/ledger/reconcile", get(reskontra_avstamning_ep))
         .route("/api/v1/companies/{company_id}/ledger/{kind}", get(reskontra_ep))
         .route("/api/v1/companies/{company_id}/invoices/{invoice_id}/pdf", get(faktura_pdf_ep))
         .route("/api/v1/companies/{company_id}/webhooks", post(skapa_webhook_ep))
+        .route(
+            "/api/v1/companies/{company_id}/modules",
+            get(lista_moduler_ep).post(registrera_modul_ep),
+        )
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
         .with_state(state)

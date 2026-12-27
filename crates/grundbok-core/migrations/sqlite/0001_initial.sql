@@ -17,7 +17,7 @@ CREATE TABLE anvandare (
 
 CREATE TABLE foretag (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    form TEXT NOT NULL DEFAULT 'enskild' CHECK (form IN ('enskild', 'hb', 'ab')),
+    form TEXT NOT NULL DEFAULT 'enskild' CHECK (form IN ('enskild', 'hb', 'kb', 'ab')),
     metod TEXT NOT NULL DEFAULT 'kontant' CHECK (metod IN ('kontant', 'faktura')),
     ar_borjar INTEGER NOT NULL DEFAULT 1 CHECK (ar_borjar BETWEEN 1 AND 12),
     namn TEXT NOT NULL DEFAULT '',
@@ -92,6 +92,18 @@ CREATE TABLE webhook (
     skapad TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE extern_modul (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    foretag_id INTEGER NOT NULL REFERENCES foretag(id) ON DELETE CASCADE,
+    namn TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '0.1.0',
+    beskrivning TEXT NOT NULL DEFAULT '',
+    bas_url TEXT NOT NULL DEFAULT '',
+    aktiv INTEGER NOT NULL DEFAULT 1,
+    skapad TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (foretag_id, namn)
+);
+
 -- ── Delägare, räkenskapsår och kontoplan ──────────────────────────────────────
 
 CREATE TABLE delagare (
@@ -100,6 +112,8 @@ CREATE TABLE delagare (
     plats INTEGER NOT NULL CHECK (plats BETWEEN 1 AND 4),
     namn TEXT NOT NULL,
     slag TEXT NOT NULL DEFAULT 'person' CHECK (slag IN ('person', 'foretag')),
+    roll TEXT NOT NULL DEFAULT 'bolagsman' CHECK (roll IN ('bolagsman', 'komplementar', 'kommanditdelagare')),
+    insats_ore INTEGER NOT NULL DEFAULT 0,
     nr TEXT NOT NULL DEFAULT '',
     andel_t INTEGER NOT NULL DEFAULT 1 CHECK (andel_t > 0),
     andel_n INTEGER NOT NULL DEFAULT 1 CHECK (andel_n > 0),

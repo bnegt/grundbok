@@ -2,6 +2,7 @@
 //!
 //! Innehåller inga beroenden till webbramverk (ingen Axum, ingen Django).
 
+pub mod ab;
 pub mod arsbokslut;
 pub mod auth;
 pub mod avlasning;
@@ -14,9 +15,11 @@ pub mod faktura;
 pub mod filstore;
 pub mod foretag;
 pub mod forslag;
+pub mod ink2;
 pub mod ink4;
 pub mod inventarier;
 pub mod kontoplan;
+pub mod modul;
 pub mod oversikt;
 pub mod paket;
 pub mod pdf;

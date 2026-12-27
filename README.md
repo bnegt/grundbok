@@ -30,19 +30,20 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 | `grundbok-server` | `crates/grundbok-server` | Fristående HTTP-tjänst (Axum + OpenAPI 3.1 på `/docs` & `/openapi.json`) med Argon2id/API-nycklar, `127.0.0.1` + `Origin`-skydd och `Idempotency-Key`. |
 | `grundbok-mcp` | `crates/grundbok-mcp` | Fristående MCP-server (stdio/JSON-RPC) så att Claude kan läsa bokföringen och lämna förslag (men aldrig bokföra direkt). |
 | `grundbok-migrate` | `crates/grundbok-migrate` | Engångsverktyg som skrivskyddat migrerar bokföring och kvitton från en äldre Django/SQLite-databas (`db.sqlite3`) med 0 öres paritetskontroll. |
+| `grundbok-mod-lager` | `crates/grundbok-mod-lager` | Valbar lagermodul (`--features lager`) med egna `mod_lager_*`-tabeller och automatiskt lageruttag vid utfärdad faktura. |
 | Python-klient | `clients/python/grundbok_client.py` | Tunn, beroendefri HTTP-klient för Django eller andra Python-projekt. |
 | Bevis-UI | `examples/enkel-ui/index.html` | Enkel fristående HTML/JS-klient byggd enbart mot OpenAPI-specifikationen. |
 | Paketering | `packaging/` | Härdad Linux `systemd`-tjänst (`packaging/linux/grundbok.service`) och Windows Inno Setup-installerare (`packaging/windows/installer.iss`). |
 
 ## Vad den klarar
 
-- **Bolagsformer & metoder:** Enskild firma, handelsbolag och aktiebolag, med kontantmetoden eller faktureringsmetoden.
+- **Bolagsformer & metoder:** Enskild firma (EF), handelsbolag (HB), kommanditbolag (KB med komplementär/kommanditdelägare & insatsbelopp) och aktiebolag (AB), med kontantmetoden eller faktureringsmetoden.
 - **Löpande bokföring:** Verifikationer i obruten nummerserie (`2026-A1, A2 …`), rättelser som egna verifikationer, 23 BFL-skyddstriggers i databasen och låst ändringslogg.
 - **Underlag & AI-avläsning:** Kvitton och leverantörsfakturor med atomisk fillagring, SHA-256-kontrollsumma och bildvalidering, samt kvittotolkning via lokal **Ollama** eller **Anthropic Claude API** (skyddad med `secrecy`).
 - **Fakturor, offerter & PDF:** Kundfakturor, kreditfakturor, offerter, följesedlar, reskontra i 4 åldershinkar (med avstämning mot 1510/2440) samt inbäddad ren-Rust PDF-generering med vektor-QR (Swish/UsingQR).
 - **Bank & moms:** Bankimport via CSV eller inklistrad text, dubblettskydd, standardregler, bankavstämning och momsdeklarationens rutor.
-- **Rapporter, bokslut & deklaration:** Resultat- och balansräkning, huvudbok, månadsöversikt, inventarier & avskrivning (EF 30 % / 20 % / 0,5 PBB samt HB/AB planenlig + överavskrivning 8850/2150), förenklat årsbokslut (K1/NE B1–U4), INK4 (INK4R, INK4S, INK4DU/N3A) samt SIE 4-export och import.
-- **Integration & flyttbarhet:** HMAC-SHA256-signerade webhooks (`faktura.utfardad`, `ny_faktura`), förslag som provkörs och godkänns av en person, samt komplett företagspaket (`.zip` med manifest, SIE 4 och kvitton).
+- **Rapporter, bokslut & deklaration:** Resultat- och balansräkning, huvudbok, månadsöversikt, inventarier & avskrivning (EF 30 % / 20 % / 0,5 PBB samt HB/KB/AB planenlig + överavskrivning 8850/2150), förenklat årsbokslut (K1/NE B1–U4), INK4 (HB/KB), INK2 + bolagsskatt (20,6 %) + periodiseringsfond + vinstdisposition + 2893-ägarskuld (AB) samt SIE 4-export och import.
+- **Modulstöd & flyttbarhet:** Inbyggt modulramverk (`Modul`-trait med egna `mod_<namn>_*`-tabeller + valbar `grundbok-mod-lager`), registrering av externa moduler (`/modules`), HMAC-SHA256-signerade webhooks (`faktura.utfardad`, `ny_faktura`), förslag som provkörs och godkänns av en person, samt komplett företagspaket (`.zip`).
 
 ## Principer
 

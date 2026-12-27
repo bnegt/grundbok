@@ -146,7 +146,10 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
-| `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB) |
+| `GET /api/v1/companies/{id}/closing/ink2` | INK2R, INK2S och bolagsskatt 20,6 % (AB) |
+| `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB/KB) |
+| `GET /api/v1/companies/{id}/ab/owner-debt` | Ägarskuld per person på konto 2893 (AB) |
+| `GET/POST /api/v1/companies/{id}/modules` | Lista aktiva moduler (inbyggda + externa) och registrera extern modul |
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |
@@ -229,3 +232,15 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
 2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår och alla kvittofiler).
+
+---
+
+## 9. Modulsystem (t.ex. lagermodul)
+
+Grundbok stöder både **inbyggda Rust-moduler** och **externa moduler**:
+
+- **Inbyggd modul i samma binär (`--features lager`):** `crates/grundbok-mod-lager` implementerar traitet `grundbok_core::modul::Modul`, skapar sina egna `mod_lager_*`-tabeller, rör aldrig bokföringstabellerna direkt (skyddade av BFL-triggers) och reagerar automatiskt på `faktura.utfardad` för att dra eller återföra lagersaldo. Starta servern med:
+  ```bash
+  cargo run -p grundbok-server --features lager -- --local --data-dir ./data
+  ```
+- **Extern modul (valfritt språk):** Registrera modulen via `POST /api/v1/companies/{id}/modules` och prenumerera på signerade webhooks via `POST /api/v1/companies/{id}/webhooks`. UI:t kan alltid anropa `GET /api/v1/companies/{id}/modules` för att upptäcka vilka moduler som är aktiva.

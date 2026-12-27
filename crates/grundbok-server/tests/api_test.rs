@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grundbok_core::auth::hash_token;
 use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{Bolagsform, Db, FileStore, Metod};
 use grundbok_server::{build_router, AppState};
 use tower::ServiceExt;
@@ -34,6 +35,7 @@ async fn test_app() -> (axum::Router, i64, String, tempfile::TempDir) {
     let state = Arc::new(AppState {
         db,
         store,
+        moduler: ModulRegistry::new(),
         service_token_hash: hash_token(&token),
         local_mode: true,
     });

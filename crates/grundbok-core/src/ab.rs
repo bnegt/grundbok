@@ -1,0 +1,258 @@
+//! Aktiebolagets regler: bolagsskatt (20,6 %), periodiseringsfond, vinstdisposition/utdelning och ägarskuld (2893).
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::foretag::{hamta_foretag, Rakenskapsar};
+use crate::kontoplan;
+use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
+use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
+
+/// Svensk bolagsskattesats i promille (20,6 % = 206 promille).
+pub const BOLAGSSKATT_PROMILLE: i64 = 206;
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AgarskuldPost {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub verifikation_id: i64,
+    pub person_id: Option<i64>,
+    pub namn: String,
+    pub slag: String,
+    pub ore: i64,
+}
+
+async fn krav_ab(db: &Db, foretag_id: i64) -> Result<()> {
+    let f = hamta_foretag(db, foretag_id).await?;
+    if f.bolagsform() != Bolagsform::Ab {
+        return Err(Fel::regel("Den här funktionen gäller bara aktiebolag"));
+    }
+    Ok(())
+}
+
+/// Beräknar bolagsskatt (20,6 %) på ett skattemässigt överskott i ören, avrundat till hela kronor.
+pub fn berakna_bolagsskatt(skattemassigt_overskott: Ore) -> Ore {
+    if skattemassigt_overskott.raw() <= 0 {
+        return Ore::ZERO;
+    }
+    let skatt_kr = avrunda_kvot(
+        i128::from(skattemassigt_overskott.raw()) * i128::from(BOLAGSSKATT_PROMILLE),
+        100_000,
+    );
+    Ore(skatt_kr * 100)
+}
+
+/// Bokför beräknad bolagsskatt på balansdagen (8910 debet mot 2512 kredit).
+pub async fn bokfor_bolagsskatt(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    skatt: Ore,
+) -> Result<VerifikationMedRader> {
+    krav_ab(db, ctx.id()).await?;
+    if skatt.raw() <= 0 {
+        return Err(Fel::regel("Bolagsskatten måste vara större än noll"));
+    }
+    tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: ar.slut_date()?,
+            text: format!("Beräknad bolagsskatt {}", ar.etikett()),
+            motpart: INTERN.to_string(),
+            hanvisning: format!("Bolagsskatt {}", ar.etikett()),
+            kalla: "bokslut".to_string(),
+            rader: vec![
+                NyRad { konto: kontoplan::BOLAGSSKATT, ore: skatt },
+                NyRad { konto: kontoplan::BERAKNAD_SKATT, ore: -skatt },
+            ],
+            rattar_id: None,
+            i_last_period: true,
+        },
+    )
+    .await
+}
+
+/// Bokför avsättning till periodiseringsfond (8811 debet mot 2110 kredit). Högst 25 % av skattemässigt resultat före avsättning.
+pub async fn bokfor_periodiseringsfond(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    belopp: Ore,
+) -> Result<VerifikationMedRader> {
+    krav_ab(db, ctx.id()).await?;
+    if belopp.raw() <= 0 {
+        return Err(Fel::regel("Avsättningen måste vara större än noll"));
+    }
+    tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: ar.slut_date()?,
+            text: format!("Avsättning till periodiseringsfond {}", ar.etikett()),
+            motpart: INTERN.to_string(),
+            hanvisning: format!("Periodiseringsfond {}", ar.etikett()),
+            kalla: "bokslut".to_string(),
+            rader: vec![
+                NyRad { konto: kontoplan::PFOND_AVSATTNING, ore: belopp },
+                NyRad { konto: kontoplan::PERIODISERINGSFOND, ore: -belopp },
+            ],
+            rattar_id: None,
+            i_last_period: true,
+        },
+    )
+    .await
+}
+
+/// Bokför återföring av periodiseringsfond (2110 debet mot 8819 kredit).
+pub async fn aterfor_periodiseringsfond(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    belopp: Ore,
+) -> Result<VerifikationMedRader> {
+    krav_ab(db, ctx.id()).await?;
+    if belopp.raw() <= 0 {
+        return Err(Fel::regel("Återföringen måste vara större än noll"));
+    }
+    tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: ar.slut_date()?,
+            text: format!("Återföring från periodiseringsfond {}", ar.etikett()),
+            motpart: INTERN.to_string(),
+            hanvisning: format!("Återföring periodiseringsfond {}", ar.etikett()),
+            kalla: "bokslut".to_string(),
+            rader: vec![
+                NyRad { konto: kontoplan::PERIODISERINGSFOND, ore: belopp },
+                NyRad { konto: kontoplan::PFOND_ATERFORING, ore: -belopp },
+            ],
+            rattar_id: None,
+            i_last_period: true,
+        },
+    )
+    .await
+}
+
+/// Bokför årsstämmans vinstdisposition: för över föregående års resultat (2098) till balanserad vinst (2091) och ev. beslutad utdelning (2898).
+pub async fn bokfor_vinstdisposition(
+    db: &Db,
+    ctx: &ForetagCtx,
+    stamma_datum: NaiveDate,
+    foregaende_resultat: Ore,
+    utdelning: Ore,
+) -> Result<VerifikationMedRader> {
+    krav_ab(db, ctx.id()).await?;
+    if utdelning.raw() < 0 {
+        return Err(Fel::regel("Utdelningen kan inte vara negativ"));
+    }
+    // foregaende_resultat > 0 = vinst (ligger som kredit / minus på 2098).
+    // För att tömma 2098 bokförs debet foregaende_resultat på 2098, kredit utdelning på 2898, och resten på 2091.
+    let till_ny_rakning = foregaende_resultat - utdelning;
+    let mut rader = vec![NyRad {
+        konto: kontoplan::FOREGAENDE_RESULTAT,
+        ore: foregaende_resultat,
+    }];
+    if !utdelning.is_zero() {
+        rader.push(NyRad {
+            konto: kontoplan::OUTTAGEN_UTDELNING,
+            ore: -utdelning,
+        });
+    }
+    if !till_ny_rakning.is_zero() {
+        rader.push(NyRad {
+            konto: kontoplan::BALANSERAD_VINST,
+            ore: -till_ny_rakning,
+        });
+    }
+    tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: stamma_datum,
+            text: "Vinstdisposition enligt årsstämma".to_string(),
+            motpart: INTERN.to_string(),
+            hanvisning: "Årsstämma".to_string(),
+            kalla: "manuell".to_string(),
+            rader,
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+}
+
+/// Registrerar ett utlägg, ägarlån eller återbetalning på konto 2893 med per-person-spårning i `agarskuld`.
+#[allow(clippy::too_many_arguments)]
+pub async fn bokfor_agarskuld(
+    db: &Db,
+    ctx: &ForetagCtx,
+    datum: NaiveDate,
+    person_id: Option<i64>,
+    namn: &str,
+    slag: &str,
+    motkonto: u16,
+    belopp: Ore,
+    text: &str,
+) -> Result<(VerifikationMedRader, AgarskuldPost)> {
+    krav_ab(db, ctx.id()).await?;
+    if !matches!(slag, "utlagg" | "lan" | "aterbetalning") {
+        return Err(Fel::regel("Välj slag: utlagg, lan eller aterbetalning"));
+    }
+    if belopp.raw() <= 0 {
+        return Err(Fel::regel("Beloppet måste vara större än noll"));
+    }
+    // Kredit (minus) på 2893 = bolaget är skyldigt personen; debet (plus) = återbetalning.
+    let ore_2893 = if slag == "aterbetalning" { belopp } else { -belopp };
+    let ver = tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum,
+            text: text.to_string(),
+            motpart: namn.to_string(),
+            hanvisning: format!("Ägarskuld ({slag})"),
+            kalla: "manuell".to_string(),
+            rader: vec![
+                NyRad { konto: kontoplan::AGARSKULD, ore: ore_2893 },
+                NyRad { konto: motkonto, ore: -ore_2893 },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await?;
+
+    let res = sqlx::query(
+        "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(ver.verifikation.id)
+    .bind(person_id)
+    .bind(namn.trim())
+    .bind(slag)
+    .bind(ore_2893.raw())
+    .execute(db.pool())
+    .await?;
+    let post: AgarskuldPost = sqlx::query_as("SELECT * FROM agarskuld WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(db.pool())
+        .await?;
+    Ok((ver, post))
+}
+
+/// Summerar bolagets aktuella skuld per person på 2893 (positivt belopp = bolaget är skyldigt personen).
+pub async fn agarskuld_saldon(db: &Db, foretag_id: i64) -> Result<Vec<(String, Ore)>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT namn, SUM(ore) as s FROM agarskuld WHERE foretag_id = ? GROUP BY namn HAVING s <> 0 ORDER BY namn",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(|(n, s)| (n, Ore(-s))).collect())
+}

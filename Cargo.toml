@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/grundbok-core",
+    "crates/grundbok-mod-lager",
     "crates/grundbok-server",
     "crates/grundbok-mcp",
     "crates/grundbok-migrate",

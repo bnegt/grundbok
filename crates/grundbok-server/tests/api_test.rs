@@ -1088,6 +1088,7 @@ async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(v1_body.to_string()))
                 .unwrap(),
@@ -1115,6 +1116,7 @@ async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(v2_body.to_string()))
                 .unwrap(),
@@ -1132,6 +1134,7 @@ async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers/{v1_id}/correct"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(ratta_req.to_string()))
                 .unwrap(),
@@ -1264,6 +1267,7 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
                         .method("POST")
                         .uri(format!("/api/v1/companies/{fid}/commands"))
                         .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(cmd.to_string()))
                         .unwrap(),
@@ -1393,6 +1397,7 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/proposals"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(forslag_req.to_string()))
                 .unwrap(),

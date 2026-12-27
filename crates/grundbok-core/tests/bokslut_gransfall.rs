@@ -188,3 +188,30 @@ async fn kvartalsmoms_over_brutet_arsskifte_hindrar_inte_arsavslut() {
     moms::bokfor_period(&db, &ctx, dag(2025, 1, 1), dag(2025, 3, 31)).await.unwrap();
     assert!(!momshinder(ar2.id).await, "momsen från januari nollades i det nya året");
 }
+
+#[tokio::test]
+async fn sokning_hittar_stora_och_sma_svenska_bokstaver() {
+    let (db, ctx) = miljo(Bolagsform::Ab, Metod::Faktura).await;
+    let ar = boka(&db, &ctx, dag(2025, 2, 1), &[(6110, 10_000), (1930, -10_000)]).await;
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: dag(2025, 2, 2),
+            text: "ÅTERKÖP".into(),
+            motpart: "Örebro Bygg".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: vec![NyRad { konto: 6110, ore: Ore(-5_000) }, NyRad { konto: 1930, ore: Ore(5_000) }],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    for (sok, antal) in [("örebro", 1), ("ÖREBRO", 1), ("återköp", 1), ("a2", 1), ("saknas", 0)] {
+        let filter = tjanst::VerifikationFilter { sok: Some(sok.into()), ..Default::default() };
+        let traffar = tjanst::lista_verifikationer(&db, ar.id, &filter).await.unwrap();
+        assert_eq!(traffar.len(), antal, "sökning på {sok}");
+    }
+}

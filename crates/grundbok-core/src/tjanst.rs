@@ -1037,15 +1037,15 @@ pub async fn lista_verifikationer(
     if let Some(ref raw_sok) = filter.sok {
         let sok = raw_sok.trim();
         if !sok.is_empty() {
+            // SQLite gör bara om A–Z till små bokstäver, så å, ä, ö och é måste bytas för sig
             let monster = format!("%{}%", sok.to_lowercase());
-            qb.push(" AND (LOWER(text) LIKE ");
-            qb.push_bind(monster.clone());
-            qb.push(" OR LOWER(motpart) LIKE ");
-            qb.push_bind(monster.clone());
-            qb.push(" OR LOWER(hanvisning) LIKE ");
-            qb.push_bind(monster.clone());
-            qb.push(" OR LOWER(serie || CAST(nummer AS TEXT)) LIKE ");
-            qb.push_bind(monster);
+            for (i, falt) in ["text", "motpart", "hanvisning", "serie || nummer"].into_iter().enumerate() {
+                qb.push(if i == 0 { " AND (" } else { " OR " });
+                qb.push(format!(
+                    "REPLACE(REPLACE(REPLACE(REPLACE(LOWER({falt}), 'Å', 'å'), 'Ä', 'ä'), 'Ö', 'ö'), 'É', 'é') LIKE "
+                ));
+                qb.push_bind(monster.clone());
+            }
             qb.push(")");
         }
     }

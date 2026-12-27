@@ -185,6 +185,10 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 `spara_systemdokumentation` sparar en ny låst version av systemdokumentationen.
 
+### Obetalda fakturor vid årsskiftet (kontantmetoden)
+
+`bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har en kundfaktura redan betalats på det nya året rättas den betalningen, så att den går mot 1510 och försäljningen inte räknas två gånger. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.
+
 ### Ändra företagets inställningar
 
 Alla kräver `admin` och loggas med gammalt och nytt värde.

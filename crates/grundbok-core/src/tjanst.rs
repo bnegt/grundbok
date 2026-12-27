@@ -551,6 +551,26 @@ pub async fn ratta(
         }
     }
 
+    // Uppdatera eventuell bankrad: peka på ersättaren eller återställ till 'ny' vid ren vändning
+    if let Some(ref ersatt) = ny {
+        sqlx::query(
+            "UPDATE banktransaktion SET verifikation_id = ? \
+             WHERE verifikation_id = ? AND status = 'bokford'",
+        )
+        .bind(ersatt.verifikation.id)
+        .bind(ver.id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE banktransaktion SET status = 'ny', verifikation_id = NULL \
+             WHERE verifikation_id = ? AND status = 'bokford'",
+        )
+        .bind(ver.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     tx.commit().await?;
     Ok((vandning, ny))
 }

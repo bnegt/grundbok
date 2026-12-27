@@ -931,3 +931,63 @@ async fn kvitto_kan_bokforas_igen_efter_ren_rattelse() {
     assert_eq!(aktiva.len(), 1);
     assert_eq!(aktiva[0].id, u.id);
 }
+
+#[tokio::test]
+async fn bankrad_aterstalls_eller_foljer_med_vid_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 12).unwrap();
+
+    let rader = bank::tolka_klistrad("2025-04-12\tBankavgift\t-50,00\t1000,00").unwrap();
+    let (imp_id, _, _) =
+        bank::spara_bankimport(&db, &store, &ctx, "bank.txt", 1930, b"raw", &rader, true)
+            .await
+            .unwrap();
+    let (rad_id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ?")
+        .bind(imp_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // 1. Bokför bankraden -> rätta utan ersättning -> bankraden ska bli 'ny' och kunna bokföras igen
+    let v1 = bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank")
+        .await
+        .unwrap();
+    tjanst::ratta(&db, &ctx, v1.verifikation.id, Some(datum), None, None)
+        .await
+        .unwrap();
+    let (status, ver_ref): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, verifikation_id FROM banktransaktion WHERE id = ?")
+            .bind(rad_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status, "ny");
+    assert_eq!(ver_ref, None);
+
+    // 2. Bokför bankraden igen -> rätta med ersättning -> bankraden ska peka på ersättande verifikation
+    let v2 = bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank")
+        .await
+        .unwrap();
+    let (_vand, ersatt) = tjanst::ratta(
+        &db,
+        &ctx,
+        v2.verifikation.id,
+        Some(datum),
+        Some(vec![
+            NyRad { konto: 1930, ore: Ore(-5_000) },
+            NyRad { konto: 6540, ore: Ore(5_000) },
+        ]),
+        Some("Övriga banktjänster".to_string()),
+    )
+    .await
+    .unwrap();
+    let ersatt = ersatt.expect("ersättande verifikation ska skapas");
+    let (status2, ver_ref2): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, verifikation_id FROM banktransaktion WHERE id = ?")
+            .bind(rad_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status2, "bokford");
+    assert_eq!(ver_ref2, Some(ersatt.verifikation.id));
+}

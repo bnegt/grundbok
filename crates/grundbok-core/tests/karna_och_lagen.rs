@@ -1910,7 +1910,14 @@ async fn kontantmetoden_bokslutsfordringar_hinder_och_betalning_aret_efter() {
     .unwrap();
     assert_eq!(bokf.result.as_array().unwrap().len(), 2);
 
-    // Nu ska årsavslut lyckas
+    // Nu återstår bara momsen (som omfattar de obetalda fakturorna) och bankavstämningen
+    let ar_slut = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+    grundbok_core::moms::bokfor_period(&db, &ctx, NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(), ar_slut)
+        .await
+        .unwrap();
+    grundbok_core::bank::skapa_avstamning(&db, &ctx, ar_id, 1930, ar_slut, Ore(100_000), None, "")
+        .await
+        .unwrap();
     bokslut::arsavslut(&db, &ctx, ar_id).await.unwrap();
 
     // 6. Betalning i januari 2026 ska reglera 1510 och 2440 (inte dubbelbokföra intäkt/kostnad)

@@ -1,0 +1,158 @@
+//! Gränsfall mellan årsavslut, kontantmetodens bokslutsposter, avskrivning och momsperioder.
+
+use chrono::NaiveDate;
+use grundbok_core::betalning::{betala_kundfaktura, bokfor_kundforlust};
+use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
+use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
+use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
+use grundbok_core::{bokslut, inventarier, planenlig, reskontra};
+use grundbok_core::{Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
+
+fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(ar, manad, dag).unwrap()
+}
+
+async fn miljo(form: Bolagsform, metod: Metod) -> (Db, ForetagCtx) {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Gränsfall".into(),
+            orgnr: "559111-2233".into(),
+            form,
+            metod,
+            momsregistrerad: true,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    (db, ForetagCtx::new(f.id, Actor::new(uid, "eva", "test")))
+}
+
+async fn boka(db: &Db, ctx: &ForetagCtx, datum: NaiveDate, rader: &[(u16, i64)]) -> Rakenskapsar {
+    let v = tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum,
+            text: "Test".into(),
+            motpart: "Motpart AB".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: rader.iter().map(|&(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect(),
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+async fn saldo(db: &Db, konto: i64) -> i64 {
+    let (s,): (i64,) = sqlx::query_as("SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE konto_id = ?")
+        .bind(konto)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    s
+}
+
+async fn avskrivning_hindrar(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> bool {
+    let hinder = bokslut::arsavslut_hinder(db, ctx.id(), ar.id).await.unwrap();
+    hinder.iter().any(|h| h.contains("avskrivning"))
+}
+
+/// Faktura på 1 250 kr från 2025 som tagits upp på 1510 per 2025-12-31 (kontantmetoden).
+async fn fordran_vid_bokslut() -> (Db, ForetagCtx, Faktura) {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let ar = boka(&db, &ctx, dag(2025, 1, 15), &[(1930, 100_000), (2018, -100_000)]).await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "", "", "").await.unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let u = faktura::skapa_utkast(&db, &ctx, kund.id, 30, &[rad]).await.unwrap();
+    let f = faktura::utfarda(&db, &ctx, u.id, dag(2025, 3, 10)).await.unwrap();
+    assert_eq!(bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap().len(), 1);
+    assert_eq!(saldo(&db, 1510).await, 125_000);
+    (db, ctx, f)
+}
+
+#[tokio::test]
+async fn fardigavskrivet_inventarie_hindrar_inte_arsavslut() {
+    let (db, ctx) = miljo(Bolagsform::Ab, Metod::Faktura).await;
+    let ar1 = boka(&db, &ctx, dag(2024, 1, 10), &[(1220, 1_000_000), (1930, -1_000_000)]).await;
+    inventarier::skapa_inventarie(&db, &ctx, "Dator", 1220, dag(2024, 1, 10), Ore(1_000_000), Some(1), "")
+        .await
+        .unwrap();
+    assert!(avskrivning_hindrar(&db, &ctx, &ar1).await, "avskrivningen saknas för 2024");
+    planenlig::bokfor_ar(&db, &ctx, &ar1, false).await.unwrap();
+    assert!(!avskrivning_hindrar(&db, &ctx, &ar1).await);
+
+    let ar2 = boka(&db, &ctx, dag(2025, 2, 1), &[(6110, 10_000), (1930, -10_000)]).await;
+    assert!(planenlig::bokfor_ar(&db, &ctx, &ar2, false).await.is_err(), "inget kvar att skriva av");
+    assert!(!avskrivning_hindrar(&db, &ctx, &ar2).await, "inget kvar att skriva av ska inte hindra");
+}
+
+#[tokio::test]
+async fn rattad_avskrivning_raknas_inte_och_kan_bokforas_om() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Faktura).await;
+    let ar = boka(&db, &ctx, dag(2025, 3, 1), &[(1220, 10_000_000), (1930, -10_000_000)]).await;
+    inventarier::skapa_inventarie(&db, &ctx, "Maskin", 1220, dag(2025, 3, 1), Ore(10_000_000), None, "")
+        .await
+        .unwrap();
+    let v = inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await.unwrap();
+    assert!(inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await.is_err());
+    tjanst::ratta(&db, &ctx, v.verifikation.id, Some(dag(2025, 12, 31)), None, None).await.unwrap();
+
+    assert!(avskrivning_hindrar(&db, &ctx, &ar).await, "den rättade avskrivningen gäller inte längre");
+    let ny = inventarier::bokfor_avskrivning(&db, &ctx, &ar, "alternativ", 12).await.unwrap();
+    assert!(ny.rader.iter().any(|r| r.ore == 2_000_000), "20 % av 100 000 kr: {:?}", ny.rader);
+    assert!(!avskrivning_hindrar(&db, &ctx, &ar).await);
+}
+
+#[tokio::test]
+async fn planenlig_avskrivning_bokfors_bara_en_gang_per_ar() {
+    let (db, ctx) = miljo(Bolagsform::Ab, Metod::Faktura).await;
+    let ar = boka(&db, &ctx, dag(2025, 1, 10), &[(1220, 5_000_000), (1930, -5_000_000)]).await;
+    inventarier::skapa_inventarie(&db, &ctx, "Maskin", 1220, dag(2025, 1, 10), Ore(5_000_000), Some(5), "")
+        .await
+        .unwrap();
+    planenlig::bokfor_ar(&db, &ctx, &ar, false).await.unwrap();
+    assert!(planenlig::bokfor_ar(&db, &ctx, &ar, false).await.is_err(), "andra gången ska nekas");
+}
+
+#[tokio::test]
+async fn kreditfaktura_aret_efter_minskar_fordran_fran_bokslutet() {
+    let (db, ctx, f) = fordran_vid_bokslut().await;
+    faktura::kreditera(&db, &ctx, f.id, dag(2026, 2, 1), None, "").await.unwrap();
+    assert_eq!(saldo(&db, 1510).await, 0, "fordran ska försvinna när fakturan krediteras");
+    assert_eq!(saldo(&db, 3001).await, 0);
+    assert_eq!(saldo(&db, 2611).await, 0);
+    for a in reskontra::avstamning(&db, ctx.id(), dag(2026, 12, 1)).await.unwrap() {
+        assert!(a.skillnad.is_zero(), "{} skiljer {}", a.namn, a.skillnad.raw());
+    }
+}
+
+#[tokio::test]
+async fn kundforlust_aret_efter_gar_att_bokfora_mot_fordran_fran_bokslutet() {
+    let (db, ctx, f) = fordran_vid_bokslut().await;
+    bokfor_kundforlust(&db, &ctx, f.id, dag(2026, 6, 1), None, "Konkurs").await.unwrap();
+    assert_eq!(saldo(&db, 1510).await, 0);
+    assert!(betala_kundfaktura(&db, &ctx, f.id, dag(2026, 6, 2), Ore(125_000), None, None, false).await.is_err());
+}

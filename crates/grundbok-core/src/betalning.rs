@@ -447,7 +447,7 @@ pub async fn bokfor_kundforlust(
             text,
             motpart: kund.namn,
             hanvisning: format!("Faktura {nr}"),
-            kalla: "manuell".to_string(),
+            kalla: "kundforlust".to_string(),
             rader: vrader,
             rattar_id: None,
             i_last_period: false,

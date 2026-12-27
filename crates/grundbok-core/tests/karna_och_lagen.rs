@@ -1594,4 +1594,63 @@ async fn momsrutor_stryker_oren_mot_noll_for_positiva_och_negativa_belopp() {
     .unwrap();
     assert_eq!(rutor_q2["10"], -100, "-100,60 kr ska strykas mot noll till -100");
     assert_eq!(rutor_q2["49"], -100);
+
+async fn kundforlust_minskar_ruta_05_och_rattelse_lagger_tillbaka_det() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Tjänst".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000, // 1 000 kr + 250 kr moms
+            momssats: 25,
+            extern_artikel_ref: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    let f = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2025, 2, 1).unwrap())
+        .await
+        .unwrap();
+
+    let fran = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let tom = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+
+    let kf = grundbok_core::betalning::bokfor_kundforlust(
+        &db,
+        &ctx,
+        f.id,
+        NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+        None,
+        "Konkurs",
+    )
+    .await
+    .unwrap();
+    assert_eq!(kf.verifikation.kalla, "kundforlust");
+
+    let rutor_efter_kf = tjanst::momsrutor(&db, ctx.id(), fran, tom).await.unwrap();
+    assert_eq!(rutor_efter_kf["05"], 0, "ruta 05 ska minskas med kundförlustens underlag");
+    assert_eq!(rutor_efter_kf["10"], 0, "ruta 10 ska vara 0 efter full kundförlust");
+
+    // Rätta kundförlusten -> ruta 05 och ruta 10 ska återgå till 1000 och 250
+    tjanst::ratta(
+        &db,
+        &ctx,
+        kf.verifikation.id,
+        Some(NaiveDate::from_ymd_opt(2025, 3, 5).unwrap()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let rutor_efter_ratt = tjanst::momsrutor(&db, ctx.id(), fran, tom).await.unwrap();
+    assert_eq!(rutor_efter_ratt["05"], 1000);
+    assert_eq!(rutor_efter_ratt["10"], 250);
 }

@@ -807,6 +807,32 @@ pub(crate) async fn momsrutor_fran(
         }
     }
 
+    // Konstaterad momspliktig kundförlust (6351) minskar beskattningsunderlaget i ruta 05;
+    // en rättelse av kundförlusten (v.rattar_id -> kalla = 'kundforlust') lägger tillbaka det.
+    let (kundforlust_6351,): (Option<i64>,) = sqlx::query_as(
+        "SELECT SUM(r.ore) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         LEFT JOIN verifikation orig ON orig.id = v.rattar_id \
+         WHERE a.foretag_id = ? AND v.datum >= ? AND v.datum <= ? \
+           AND r.konto_id = ? \
+           AND (v.kalla = 'kundforlust' OR orig.kalla = 'kundforlust') \
+           AND EXISTS ( \
+               SELECT 1 FROM verifikationrad rm \
+               WHERE rm.verifikation_id = v.id AND rm.konto_id IN (2611, 2621, 2631) \
+           )",
+    )
+    .bind(foretag_id)
+    .bind(fran.format("%Y-%m-%d").to_string())
+    .bind(tom.format("%Y-%m-%d").to_string())
+    .bind(i64::from(kontoplan::KUNDFORLUST))
+    .fetch_one(&mut *anslutning)
+    .await?;
+    if let Some(kf) = kundforlust_6351 {
+        *ore_per_ruta.entry("05".to_string()).or_insert(0) -= kf;
+    }
+
     let mut rutor: BTreeMap<String, i64> = BTreeMap::new();
     for &(kod, _) in kontoplan::RUTOR {
         if kod == "49" {

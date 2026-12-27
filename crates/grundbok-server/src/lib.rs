@@ -295,16 +295,51 @@ async fn authenticate(
 
     // 1. Tjänstetoken / lokal start-token
     if token_hash == state.service_token_hash {
-        let actor_id: i64 = headers
+        let actor_id_raw = headers
             .get("x-actor-id")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+            .map(str::trim);
+        let ar_skrivande = kravd_ratt != "las";
+        let (actor_id, anvandarnamn) = match actor_id_raw {
+            None | Some("") => {
+                if ar_skrivande {
+                    return Err(ApiError(Fel::regel(
+                        "X-Actor-Id krävs vid skrivande anrop med tjänstetoken",
+                    )));
+                }
+                (0, "system".to_string())
+            }
+            Some(s) => {
+                let id: i64 = s
+                    .parse()
+                    .map_err(|_| ApiError(Fel::regel(format!("Ogiltigt X-Actor-Id: '{s}'"))))?;
+                let rad: Option<(String, bool)> =
+                    sqlx::query_as("SELECT anvandarnamn, aktiv FROM anvandare WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(state.db.pool())
+                        .await
+                        .map_err(Fel::Databas)?;
+                match rad {
+                    Some((namn, true)) => (id, namn),
+                    Some((_, false)) => {
+                        return Err(ApiError(Fel::regel(format!(
+                            "Användare {id} (X-Actor-Id) är inaktiv"
+                        ))));
+                    }
+                    None => {
+                        return Err(ApiError(Fel::regel(format!(
+                            "Användare {id} (X-Actor-Id) finns inte"
+                        ))));
+                    }
+                }
+            }
+        };
         let actor_name = headers
             .get("x-actor-name")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("system")
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or(anvandarnamn);
         return Ok(ForetagCtx::new(
             company_id,
             Actor::new(actor_id, actor_name, "service"),

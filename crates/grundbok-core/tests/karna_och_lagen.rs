@@ -1553,6 +1553,48 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
 }
 
 #[tokio::test]
+async fn sie4_export_kodas_i_pc8_cp437() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let v = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+            text: "Försäljning åäö ÅÄÖ €".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(10_000) },
+                NyRad { konto: 3001, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let pc8 = sie::exportera_pc8(&db, &ctx, &ar).await.unwrap();
+    // Får inte innehålla UTF-8-sekvensen för 'ö' (C3 B6)
+    assert!(
+        !pc8.windows(2).any(|w| w == [0xC3, 0xB6]),
+        "PC8-export får inte innehålla UTF-8-kodat ö"
+    );
+    // Måste innehålla CP437-sekvensen för "åäö ÅÄÖ ?" -> [0x86, 0x84, 0x94, b' ', 0x8F, 0x8E, 0x99, b' ', b'?']
+    let vantad = [0x86, 0x84, 0x94, b' ', 0x8F, 0x8E, 0x99, b' ', b'?'];
+    assert!(
+        pc8.windows(vantad.len()).any(|w| w == vantad),
+        "PC8-export måste koda åäö ÅÄÖ enligt CP437 och ersätta okända tecken med '?'"
+    );
+}
+
+#[tokio::test]
 async fn momsrutor_stryker_oren_mot_noll_for_positiva_och_negativa_belopp() {
     let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
 

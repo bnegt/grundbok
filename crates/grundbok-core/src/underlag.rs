@@ -262,6 +262,8 @@ pub struct KvittoBokforing {
     pub total_ore: Ore,
     pub moms_ore: Ore,
     pub motkonto: Option<u16>,
+    /// Bankraden som är betalningen. Beloppet, datumet och kontot måste stämma med den.
+    pub bankrad_id: Option<i64>,
     /// Egen kontering inklusive moms, utom betalningen.
     pub rader: Option<Vec<NyRad>>,
     /// `foretag` (standard) eller `privat`.
@@ -389,6 +391,9 @@ async fn forbered(
     let privat = match k.betalt_med.as_deref() {
         None => k.motkonto == Some(2018) && form == Bolagsform::Enskild,
         Some("foretag") => false,
+        Some("privat") if k.bankrad_id.is_some() => {
+            return Err(Fel::regel("Ett köp från en bankrad är inte betalt privat"));
+        }
         Some("privat") if k.motkonto.is_some() => {
             return Err(Fel::regel("Motkontot väljs automatiskt när köpet är betalt privat"));
         }
@@ -401,7 +406,13 @@ async fn forbered(
     let betalare = if privat {
         privat_betalare(&mut *conn, ctx, form, k.person_id, k.delagare_id).await?
     } else {
-        PrivatBetalare { konto: k.motkonto.unwrap_or(kontoplan::BANK), delagare_id: None, utlagg_av: None }
+        let konto = match k.bankrad_id {
+            Some(_) => {
+                crate::betalning::valj_bankkonto_tx(conn, ctx.id(), k.bankrad_id, k.motkonto, k.datum, -k.total_ore).await?
+            }
+            None => k.motkonto.unwrap_or(kontoplan::BANK),
+        };
+        PrivatBetalare { konto, delagare_id: None, utlagg_av: None }
     };
     let PrivatBetalare { konto: mot, delagare_id, utlagg_av } = betalare;
     if k.total_ore.raw() < 0 && mot == kontoplan::LEVSKULD {
@@ -429,7 +440,7 @@ async fn forbered(
             kontoplan::LEVSKULD => "obetald",
             _ => "foretag",
         },
-        bankkonto_id: k.motkonto.filter(|m| (1900..=1999).contains(m)).map(i64::from),
+        bankkonto_id: k.motkonto.or(k.bankrad_id.map(|_| mot)).filter(|m| (1900..=1999).contains(m)).map(i64::from),
         delagare_id,
         utlagg_av,
     })
@@ -490,15 +501,25 @@ pub async fn bokfor_kvitto(
     let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &f.ver).await?;
     koppla_tx(&mut tx, ctx, ver.verifikation.id, u.id).await?;
 
+    if let Some(bankrad_id) = k.bankrad_id {
+        sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")
+            .bind(ver.verifikation.id)
+            .bind(bankrad_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let datum = k.datum.format("%Y-%m-%d").to_string();
     if let Some(person) = &f.utlagg_av {
         registrera_utlagg_tx(&mut tx, ctx, ver.verifikation.id, person, -k.total_ore).await?;
     }
     sqlx::query(
-        "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = ?, total_ore = ?, moms_ore = ?, konto_id = ?, \
+        // Kvittots eget datum behålls när det bokförs på bankradens datum
+        "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = COALESCE(?, datum, ?), total_ore = ?, moms_ore = ?, konto_id = ?, \
          egna_rader = ?, betalt_med = ?, bankkonto_id = ?, delagare_id = ?, utlagg_av_id = ? WHERE id = ?",
     )
     .bind(k.leverantor.trim())
-    .bind(k.datum.format("%Y-%m-%d").to_string())
+    .bind(k.bankrad_id.is_none().then(|| datum.clone()))
+    .bind(&datum)
     .bind(k.total_ore.raw())
     .bind(k.moms_ore.raw())
     .bind(f.konto_id)

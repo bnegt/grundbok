@@ -94,8 +94,8 @@ pub enum Betalkalla {
 }
 
 /// Väljer bankkonto för en betalning. Kommer den från en bankrad måste belopp, datum och konto stämma med raden.
-async fn valj_bankkonto_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+pub(crate) async fn valj_bankkonto_tx(
+    conn: &mut sqlx::SqliteConnection,
     foretag_id: i64,
     bankrad_id: Option<i64>,
     bankkonto: Option<u16>,
@@ -118,7 +118,7 @@ async fn valj_bankkonto_tx(
     )
     .bind(bankrad_id)
     .bind(foretag_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
     if rad.status != "ny" {
@@ -138,7 +138,7 @@ async fn valj_bankkonto_tx(
     }
     let (konto,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
         .bind(rad.imp_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *conn)
         .await?;
     let konto = konto as u16;
     if bankkonto.is_some_and(|valt| valt != konto) {

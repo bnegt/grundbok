@@ -199,6 +199,10 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/ai/discover` | Skanna lokala AI-servrar (Ollama, Strata, LM Studio, vLLM), visa Claude/Codex/AGY-status och färdig MCP-konfig |
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
+| `GET /api/v1/companies/{id}/bank/suggestions` | Förslag för ohanterade bankrader. `forslag` har `slag`, `id`, `konto` och `sakert`, de troligaste först. `slag` är `verifikation`, `kundfaktura`, `leverantorsfaktura`, `kvitto`, `flytt` eller `regel` |
+| `GET /api/v1/companies/{id}/bank/missing-receipts` | Köp som är bokförda från banken men saknar kvitto |
+| `GET /api/v1/companies/{id}/bank/recurring` | Återkommande bankrader som ingen regel passar |
+| `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
 | `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF |
@@ -275,7 +279,8 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 | Kommando | Gör |
 |---|---|
 | `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning`, `omvand` och `rader`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `rader` är en egen kontering inklusive moms, och en tom lista tar bort den. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
-| `bokfor_underlag` | Bokför kvittot med `kostnadskonto` eller `rader`, annars med det som sparats. Minus på `total_ore` och `moms_ore` är en retur. `betalt_med: "privat"` väljer motkonto: 2018 i en enskild firma, 2893 i ett aktiebolag (kräver `person_id`) och delägarens konto i ett handels- eller kommanditbolag (kräver `delagare_id`). Kan provköras |
+| `bokfor_underlag` | Bokför kvittot med `kostnadskonto` eller `rader`, annars med det som sparats. Minus på `total_ore` och `moms_ore` är en retur. `bankrad_id` bokför köpet från en bankrad. `betalt_med: "privat"` väljer motkonto: 2018 i en enskild firma, 2893 i ett aktiebolag (kräver `person_id`) och delägarens konto i ett handels- eller kommanditbolag (kräver `delagare_id`). Kan provköras |
+| `koppla_bankrad` | Kopplar en bankrad till en verifikation som redan är bokförd, till exempel den andra sidan av en överföring mellan egna konton |
 | `betala_leverantorsfaktura` | Betalar hela eller en del av en obetald leverantörsfaktura från `bankkonto` eller en bankrad. `betalt_med: "privat"` väljer konto på samma sätt som i `bokfor_underlag` och kräver samma `person_id` eller `delagare_id` |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
 | `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |

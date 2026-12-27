@@ -1884,9 +1884,36 @@ async fn bank_forslag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-) -> ApiResult<Json<Vec<grundbok_core::bank::BankradForslag>>> {
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::BankradForslag>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
-    Ok(Json(grundbok_core::bank::foresla_fran_regler(&state.db, ctx.id()).await?))
+    Ok(Json(grundbok_core::bankforslag::foresla(&state.db, ctx.id()).await?))
+}
+
+async fn bankkop_utan_kvitto_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::KopUtanKvitto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::saknar_kvitto(&state.db, ctx.id()).await?))
+}
+
+async fn aterkommande_bankrader_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::Aterkommande>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::aterkommande(&state.db, ctx.id()).await?))
+}
+
+async fn bankkop_for_kvitto_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, receipt_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::KopUtanKvitto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::kop_for_kvitto(&state.db, ctx.id(), receipt_id).await?))
 }
 
 async fn lista_momsperioder_ep(
@@ -2178,6 +2205,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
+        .route("/api/v1/companies/{company_id}/bank/missing-receipts", get(bankkop_utan_kvitto_ep))
+        .route("/api/v1/companies/{company_id}/bank/recurring", get(aterkommande_bankrader_ep))
+        .route("/api/v1/companies/{company_id}/receipts/{receipt_id}/bank-matches", get(bankkop_for_kvitto_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
         .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
         .route(

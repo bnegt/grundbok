@@ -88,6 +88,9 @@ pub enum Command {
         moms_ore: Ore,
         #[serde(default)]
         motkonto: Option<u16>,
+        /// Bankraden som är betalningen
+        #[serde(default)]
+        bankrad_id: Option<i64>,
         /// Egen kontering inklusive moms, utom betalningen
         #[serde(default)]
         rader: Option<Vec<NyRad>>,
@@ -209,6 +212,10 @@ pub enum Command {
         motkonto: u16,
         text: Option<String>,
         motpart: String,
+    },
+    KopplaBankrad {
+        bankrad_id: i64,
+        verifikation_id: i64,
     },
     IgnoreraBankrad {
         bankrad_id: i64,
@@ -487,6 +494,7 @@ impl Command {
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::KopplaBankrad { .. } => "koppla_bankrad",
             Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
             Self::AterstallBankrad { .. } => "aterstall_bankrad",
             Self::AngraBankimport { .. } => "angra_bankimport",
@@ -745,6 +753,7 @@ pub async fn execute_med_filer(
             total_ore,
             moms_ore,
             motkonto,
+            bankrad_id,
             rader,
             betalt_med,
             person_id,
@@ -758,6 +767,7 @@ pub async fn execute_med_filer(
                 total_ore,
                 moms_ore,
                 motkonto,
+                bankrad_id,
                 rader,
                 betalt_med,
                 person_id,
@@ -993,6 +1003,9 @@ pub async fn execute_med_filer(
             serde_json::to_value(
                 bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
             )?
+        }
+        Command::KopplaBankrad { bankrad_id, verifikation_id } => {
+            serde_json::to_value(bank::koppla_bankrad(db, ctx, bankrad_id, verifikation_id).await?)?
         }
         Command::IgnoreraBankrad { bankrad_id } => {
             serde_json::to_value(bank::ignorera_bankrad(db, ctx, bankrad_id).await?)?

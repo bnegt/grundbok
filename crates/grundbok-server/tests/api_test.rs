@@ -436,3 +436,93 @@ async fn ai_discover_och_valj_leverantor() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn idempotency_key_med_annat_innehall_ger_409() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let body_1kr = serde_json::json!({
+        "datum": "2026-03-10",
+        "text": "Köp 1 kr",
+        "motpart": "Butik AB",
+        "rader": [
+            {"konto": 5410, "ore": 100},
+            {"konto": 1930, "ore": -100}
+        ]
+    });
+    let body_999 = serde_json::json!({
+        "datum": "2026-03-10",
+        "text": "Köp 9,99 kr",
+        "motpart": "Butik AB",
+        "rader": [
+            {"konto": 5410, "ore": 999},
+            {"konto": 1930, "ore": -999}
+        ]
+    });
+
+    // 1. POST /vouchers med nyckel k och 1 kr -> 201
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("idempotency-key", "k")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_1kr.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+
+    // 2. Samma nyckel k men annat innehåll (9,99 kr) -> 409 Conflict
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("idempotency-key", "k")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_999.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CONFLICT);
+
+    // 3. Samma nyckel k med identiskt innehåll (1 kr) -> 201 med cachat svar
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("idempotency-key", "k")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_1kr.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::CREATED);
+
+    // 4. Endast en verifikation ska finnas i databasen
+    let list = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let vers: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(vers.len(), 1);
+}

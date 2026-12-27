@@ -485,18 +485,30 @@ async fn dispatch_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let request_hash = if !dry_run && idem_key.is_some() {
+        let canonical = serde_json::to_string(&cmd).map_err(Fel::Json)?;
+        hash_token(&canonical)
+    } else {
+        String::new()
+    };
 
     if !dry_run {
         if let Some(ref key) = idem_key {
-            let existing: Option<(i64, String)> = sqlx::query_as(
-                "SELECT statuskod, svar_json FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
+            let existing: Option<(i64, String, String)> = sqlx::query_as(
+                "SELECT statuskod, svar_json, request_hash FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
             )
             .bind(ctx.id())
             .bind(key)
             .fetch_optional(state.db.pool())
             .await
             .map_err(Fel::Databas)?;
-            if let Some((code, body)) = existing {
+            if let Some((code, body, saved_hash)) = existing {
+                if saved_hash != request_hash {
+                    return Err(Fel::konflikt(
+                        "Idempotency-Key har redan använts med ett annat innehåll eller kommando.",
+                    )
+                    .into());
+                }
                 let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
                 let resp: CommandResponse = serde_json::from_str(&body).map_err(Fel::Json)?;
                 return Ok((status, resp));
@@ -515,11 +527,12 @@ async fn dispatch_command(
             let body = serde_json::to_string(&resp).map_err(Fel::Json)?;
             sqlx::query(
                 "INSERT OR IGNORE INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
-                 VALUES (?, ?, 'COMMAND', ?, '', ?, ?)",
+                 VALUES (?, ?, 'COMMAND', ?, ?, ?, ?)",
             )
             .bind(ctx.id())
             .bind(key)
             .bind(cmd_name)
+            .bind(&request_hash)
             .bind(i64::from(status.as_u16()))
             .bind(&body)
             .execute(state.db.pool())

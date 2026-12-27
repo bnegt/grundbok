@@ -947,7 +947,7 @@ async fn reskontra_ep(
     };
     let dag = match q.dag {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
-        None => chrono::Utc::now().date_naive(),
+        None => grundbok_core::types::idag(),
     };
     let r = reskontra::reskontra(&state.db, ctx.id(), slag, dag).await?;
     Ok(Json(serde_json::to_value(r).map_err(Fel::Json)?))
@@ -963,7 +963,7 @@ async fn reskontra_avstamning_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let dag = match q.dag {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
-        None => chrono::Utc::now().date_naive(),
+        None => grundbok_core::types::idag(),
     };
     let a = reskontra::avstamning(&state.db, ctx.id(), dag).await?;
     Ok(Json(serde_json::to_value(a).map_err(Fel::Json)?))

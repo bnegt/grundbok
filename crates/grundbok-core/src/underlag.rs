@@ -1,6 +1,6 @@
 //! Hantering av kvitton, leverantörsfakturor och bilagor (`underlag`).
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -69,7 +69,7 @@ pub async fn spara(
         return Err(Fel::konflikt("Den här filen är redan uppladdad"));
     }
 
-    let nu = Utc::now().date_naive();
+    let nu = crate::types::idag();
     let safe_name = FileStore::sanitize_filename(filnamn);
     let rel_path = format!(
         "{}/underlag/{}/{:02}/{}_{}",

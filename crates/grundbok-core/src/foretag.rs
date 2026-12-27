@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
 
@@ -320,7 +320,7 @@ pub async fn ar_for_tx(
     .fetch_optional(&mut **tx)
     .await?;
 
-    let idag = Utc::now().date_naive();
+    let idag = crate::types::idag();
     match senaste {
         None => {
             if datum.year() < idag.year() - 7 || datum.year() > idag.year() {

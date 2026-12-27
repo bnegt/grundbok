@@ -1,6 +1,6 @@
 //! SIE typ 4E export och import enligt SIE filformat 4C.
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -56,7 +56,7 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         "#FLAGGA 0".to_string(),
         "#PROGRAM \"Grundbok\" 0.1".to_string(),
         "#FORMAT PC8".to_string(),
-        format!("#GEN {} {}", sie_datum(Utc::now().date_naive()), sie_text(&ctx.actor.username)),
+        format!("#GEN {} {}", sie_datum(crate::types::idag()), sie_text(&ctx.actor.username)),
         "#SIETYP 4".to_string(),
         format!("#FTYP {ftyp}"),
     ];
@@ -120,7 +120,7 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         .fetch_all(db.pool())
         .await?;
         let vd = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
-            .unwrap_or_else(|_| Utc::now().date_naive());
+            .unwrap_or_else(|_| crate::types::idag());
         ut.push(format!(
             "#VER {} {} {} {} {} {}",
             sie_text(&v.serie),

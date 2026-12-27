@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -122,7 +122,7 @@ fn validera_indata(
             summa.abs().kr()
         )));
     }
-    if indata.datum > Utc::now().date_naive() {
+    if indata.datum > crate::types::idag() {
         return Err(Fel::regel("Datumet ligger i framtiden"));
     }
     for r in &rader {
@@ -347,7 +347,7 @@ pub async fn ratta(
         .await?;
     let ver_datum = NaiveDate::parse_from_str(&ver.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
-    let ratt_datum = datum.unwrap_or_else(|| Utc::now().date_naive());
+    let ratt_datum = datum.unwrap_or_else(crate::types::idag);
     if ratt_datum < ver_datum {
         return Err(Fel::regel(
             "Rättelsen kan inte ha tidigare datum än verifikationen den rättar",

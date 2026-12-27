@@ -348,3 +348,59 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn dagens_datum_foljer_svensk_tid_efter_midnatt() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // 2026-12-27 23:30 UTC == 2026-12-28 00:30 CET i Stockholm
+    let utc = NaiveDate::from_ymd_opt(2026, 12, 27)
+        .unwrap()
+        .and_hms_opt(23, 30, 0)
+        .unwrap()
+        .and_utc();
+    grundbok_core::types::satt_test_tid(Some(utc));
+
+    let res_idag = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+            text: "Kvitto efter midnatt svensk tid".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await;
+
+    let res_imorgon = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
+            text: "Framtida datum".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await;
+
+    grundbok_core::types::satt_test_tid(None);
+
+    assert!(res_idag.is_ok(), "2026-12-28 ska tillåtas kl 00:30 svensk tid: {res_idag:?}");
+    assert!(res_imorgon.is_err(), "2026-12-29 ska nekas som framtida datum");
+}

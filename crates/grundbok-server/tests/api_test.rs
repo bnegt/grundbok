@@ -1066,3 +1066,186 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(ok_body["verifikation"]["skapad_av_id"], uid_aktiv);
 }
+
+#[tokio::test]
+async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Bokför två verifikationer på olika datum
+    let v1_body = serde_json::json!({
+        "datum": "2025-02-10",
+        "text": "Kontorsmaterial",
+        "motpart": "Pappershandel AB",
+        "rader": [
+            { "konto": 6110, "ore": 10000 },
+            { "konto": 1930, "ore": -10000 }
+        ]
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v1_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let r1_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let v1_id = r1_json["verifikation"]["id"].as_i64().unwrap();
+
+    let v2_body = serde_json::json!({
+        "datum": "2025-04-15",
+        "text": "Konsultintäkt",
+        "motpart": "Kund AB",
+        "rader": [
+            { "konto": 1930, "ore": 50000 },
+            { "konto": 3001, "ore": -50000 }
+        ]
+    });
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v2_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+
+    // 2. Rätta v1 så att vi får rattar / rattas_av
+    let ratta_req = serde_json::json!({ "datum": "2025-02-11" });
+    let r_corr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{v1_id}/correct"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ratta_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_corr.status(), StatusCode::CREATED);
+    let corr_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_corr.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let vandning_id = corr_json["vandning"]["verifikation"]["id"].as_i64().unwrap();
+
+    // 3. GET /vouchers/{id} för originalet visar rader och rattas_av
+    let det1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{v1_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det1.status(), StatusCode::OK);
+    let det1_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(det1.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(det1_json["rader"].as_array().unwrap().len(), 2);
+    assert_eq!(det1_json["omslutning"], 10000);
+    assert_eq!(det1_json["rattas_av"][0]["id"], vandning_id);
+    assert!(det1_json["rattar"].is_null());
+
+    // 4. GET /vouchers/{id} för vändningen visar rattar -> v1_id
+    let det_v = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{vandning_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_v.status(), StatusCode::OK);
+    let det_v_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(det_v.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(det_v_json["rattar"]["id"], v1_id);
+
+    // 5. GET /reports/general-ledger?konto=1930 visar bara konto 1930 med alla 3 poster
+    let hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/general-ledger?konto=1930"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb.status(), StatusCode::OK);
+    let hb_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(hb.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(hb_json.len(), 1);
+    assert_eq!(hb_json[0]["konto"], 1930);
+    assert_eq!(hb_json[0]["poster"].as_array().unwrap().len(), 3);
+    assert_eq!(hb_json[0]["utgaende"], 50000);
+
+    // 6. Sökning, datumfilter och sidindelning i GET /vouchers
+    let sok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?q=Konsult"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sok.status(), StatusCode::OK);
+    let sok_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(sok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sok_json.len(), 1);
+    assert_eq!(sok_json[0]["text"], "Konsultintäkt");
+
+    let datum = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?fran=2025-04-01&tom=2025-04-30"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(datum.status(), StatusCode::OK);
+    let datum_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(datum.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(datum_json.len(), 1);
+
+    let sida = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?limit=1&offset=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sida.status(), StatusCode::OK);
+    let sida_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(sida.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sida_json.len(), 1);
+}

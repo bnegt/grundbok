@@ -1,0 +1,222 @@
+//! Försäljning och utrangering av inventarier, och uppgifterna på utfärdade fakturor.
+
+use chrono::NaiveDate;
+use grundbok_core::faktura::{self, Kund, NyFakturaRad, UppdateraKund};
+use grundbok_core::foretag::{self, Foretag, NyttForetag, Rakenskapsar, UppdateraForetag};
+use grundbok_core::inventarier::{self, Avyttring, Inventarie};
+use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
+use grundbok_core::{planenlig, Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
+
+fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(ar, manad, dag).unwrap()
+}
+
+async fn miljo(form: Bolagsform) -> (Db, ForetagCtx) {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Maskinfirman".into(),
+        orgnr: "559111-2233".into(),
+        form,
+        metod: Metod::Faktura,
+        momsregistrerad: true,
+        momsperiod: Some("ar".into()),
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    (db, ForetagCtx::new(f.id, Actor::new(uid, "eva", "test")))
+}
+
+/// Köper en maskin för 100 000 kr utan moms i januari 2025, med fem års användningstid.
+async fn kop(db: &Db, ctx: &ForetagCtx) -> (Inventarie, Rakenskapsar) {
+    let ver = NyVerifikation {
+        datum: dag(2025, 1, 2),
+        text: "Maskin".into(),
+        motpart: "Maskinhandlaren".into(),
+        hanvisning: String::new(),
+        kalla: "manuell".into(),
+        rader: vec![
+            NyRad { konto: 1220, ore: Ore(10_000_000) },
+            NyRad { konto: 1930, ore: Ore(-10_000_000) },
+        ],
+        rattar_id: None,
+        i_last_period: false,
+    };
+    let v = tjanst::bokfor(db, ctx, &ver).await.unwrap();
+    let ar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let inv = inventarier::skapa_inventarie(db, ctx, "Maskin", 1220, dag(2025, 1, 2), Ore(10_000_000), Some(5), "")
+        .await
+        .unwrap();
+    (inv, ar)
+}
+
+fn sald(datum: NaiveDate, ersattning: i64, moms: i64) -> Avyttring {
+    Avyttring {
+        slag: "sald".into(),
+        datum,
+        ersattning_ore: Ore(ersattning),
+        moms_ore: Ore(moms),
+        betalkonto: 1930,
+        motpart: "Köparen AB".into(),
+    }
+}
+
+fn skrotad(datum: NaiveDate) -> Avyttring {
+    Avyttring { slag: "utrangerad".into(), ..sald(datum, 0, 0) }
+}
+
+async fn saldo(db: &Db, konto: i64) -> i64 {
+    let (s,): (i64,) = sqlx::query_as("SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE konto_id = ?")
+        .bind(konto)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    s
+}
+
+async fn hamta(db: &Db, id: i64) -> Inventarie {
+    sqlx::query_as("SELECT * FROM inventarie WHERE id = ?").bind(id).fetch_one(db.pool()).await.unwrap()
+}
+
+#[tokio::test]
+async fn enskild_firma_kan_skriva_av_efter_forsaljning_och_utrangering() {
+    for (avyttring, kostnad) in [(sald(dag(2025, 6, 1), 4_000_000, 1_000_000), 6_000_000), (skrotad(dag(2025, 6, 1)), 10_000_000)] {
+        let (db, ctx) = miljo(Bolagsform::Enskild).await;
+        let (inv, ar) = kop(&db, &ctx).await;
+        let (efter, ver) = inventarier::avyttra(&db, &ctx, inv.id, &avyttring).await.unwrap();
+        assert_eq!(ver.is_some(), avyttring.slag == "sald");
+        assert_eq!(efter.avgang, avyttring.slag);
+        let underlag = inventarier::berakna(&db, &ar, 12).await.unwrap();
+        assert_eq!(underlag.skillnad, Ore::ZERO, "förteckningen ska stämma med kontona");
+        inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await.unwrap();
+        assert_eq!(saldo(&db, 1220).await + saldo(&db, 1229).await, 0, "inget värde kvar");
+        assert_eq!(saldo(&db, 7832).await, kostnad);
+        assert_eq!(saldo(&db, 7973).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn aktiebolag_bokfor_vinst_eller_forlust_mot_det_avskrivna_vardet() {
+    let (db, ctx) = miljo(Bolagsform::Ab).await;
+    let (inv, ar) = kop(&db, &ctx).await;
+    let forsaljning = sald(dag(2026, 3, 1), 7_000_000, 1_750_000);
+    let fel = inventarier::avyttra(&db, &ctx, inv.id, &forsaljning).await.unwrap_err();
+    assert!(fel.to_string().contains("avskrivningen"), "{fel}");
+
+    planenlig::bokfor_ar(&db, &ctx, &ar, false).await.unwrap();
+    // Bokfört värde 80 000 kr, såld för 70 000 kr
+    inventarier::avyttra(&db, &ctx, inv.id, &forsaljning).await.unwrap();
+    assert_eq!(saldo(&db, 7973).await, 1_000_000);
+    assert_eq!(saldo(&db, 1220).await, 0);
+    assert_eq!(saldo(&db, 1229).await, 0);
+    assert_eq!(saldo(&db, 2611).await, -1_750_000);
+}
+
+#[tokio::test]
+async fn vand_avskrivning_raknas_inte_med_vid_forsaljning_samma_ar() {
+    let (db, ctx) = miljo(Bolagsform::Ab).await;
+    let (inv, ar) = kop(&db, &ctx).await;
+    let avskrivning = planenlig::bokfor_ar(&db, &ctx, &ar, false).await.unwrap();
+    let forsaljning = sald(dag(2025, 12, 1), 9_000_000, 0);
+    assert!(inventarier::avyttra(&db, &ctx, inv.id, &forsaljning).await.is_err(), "avskrivningen är bokförd");
+    tjanst::ratta(&db, &ctx, avskrivning.verifikation.id, Some(dag(2025, 12, 31)), None, None).await.unwrap();
+    inventarier::avyttra(&db, &ctx, inv.id, &forsaljning).await.unwrap();
+    assert_eq!(saldo(&db, 7973).await, 1_000_000);
+    assert_eq!(saldo(&db, 1229).await, 0);
+}
+
+#[tokio::test]
+async fn avyttring_gar_att_angra() {
+    for form in [Bolagsform::Enskild, Bolagsform::Ab] {
+        let (db, ctx) = miljo(form).await;
+        let (inv, _) = kop(&db, &ctx).await;
+        for avyttring in [sald(dag(2025, 6, 1), 4_000_000, 1_000_000), skrotad(dag(2025, 6, 1))] {
+            inventarier::avyttra(&db, &ctx, inv.id, &avyttring).await.unwrap();
+            let efter = inventarier::angra_avyttring(&db, &ctx, inv.id).await.unwrap();
+            assert!(efter.avgang.is_empty() && efter.avgang_datum.is_none() && efter.avgang_ver_id.is_none());
+            assert_eq!(saldo(&db, 1220).await, 10_000_000);
+            assert_eq!(saldo(&db, 1930).await, -10_000_000);
+        }
+        // Att vända verifikationen direkt ger samma sak, men den får inte ersättas med andra rader
+        let (_, ver) = inventarier::avyttra(&db, &ctx, inv.id, &sald(dag(2025, 6, 1), 4_000_000, 0)).await.unwrap();
+        let id = ver.unwrap().verifikation.id;
+        let nya = vec![NyRad { konto: 1930, ore: Ore(1) }, NyRad { konto: 1220, ore: Ore(-1) }];
+        assert!(tjanst::ratta(&db, &ctx, id, Some(dag(2025, 6, 1)), Some(nya), None).await.is_err());
+        assert_eq!(hamta(&db, inv.id).await.avgang, "sald");
+        tjanst::ratta(&db, &ctx, id, Some(dag(2025, 6, 1)), None, None).await.unwrap();
+        assert_eq!(hamta(&db, inv.id).await.avgang, "");
+    }
+}
+
+#[tokio::test]
+async fn orimliga_avyttringar_nekas() {
+    let (db, ctx) = miljo(Bolagsform::Enskild).await;
+    let (inv, _) = kop(&db, &ctx).await;
+    let bas = sald(dag(2025, 6, 1), 4_000_000, 1_000_000);
+    for (fall, a) in [
+        ("såld utan ersättning", Avyttring { ersattning_ore: Ore(0), moms_ore: Ore(0), ..bas.clone() }),
+        ("för hög moms", Avyttring { moms_ore: Ore(2_000_000), ..bas.clone() }),
+        ("inventariekonto som betalkonto", Avyttring { betalkonto: 1220, ..bas.clone() }),
+        ("kostnadskonto som betalkonto", Avyttring { betalkonto: 5010, ..bas.clone() }),
+        ("moms på redan bokförd försäljning", Avyttring { betalkonto: 3970, ..bas.clone() }),
+        ("före köpet", Avyttring { datum: dag(2025, 1, 1), ..bas.clone() }),
+        ("okänt slag", Avyttring { slag: "borta".into(), ..bas.clone() }),
+    ] {
+        assert!(inventarier::provkor_avyttra(&db, &ctx, inv.id, &a).await.is_err(), "{fall}");
+        assert!(inventarier::avyttra(&db, &ctx, inv.id, &a).await.is_err(), "{fall}");
+    }
+    assert_eq!(hamta(&db, inv.id).await.avgang, "");
+}
+
+#[tokio::test]
+async fn utfardad_faktura_behaller_uppgifterna_nar_kund_och_foretag_andras() {
+    let (db, ctx) = miljo(Bolagsform::Enskild).await;
+    let foretag = UppdateraForetag { bankgiro: Some("111-1111".into()), ..Default::default() };
+    foretag::uppdatera_foretag(&db, &ctx, &foretag).await.unwrap();
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gamla vägen 1", "Lund", "").await.unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Arbete".into(),
+        antal_tusendelar: 1000,
+        enhet: "tim".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let u = faktura::skapa_utkast(&db, &ctx, kund.id, 30, &[rad]).await.unwrap();
+    let f = faktura::utfarda(&db, &ctx, u.id, dag(2025, 3, 10)).await.unwrap();
+
+    let andring = UppdateraKund {
+        adress: Some("Nya vägen 2".into()),
+        postnr: Some("111 11".into()),
+        ort: Some("Malmö".into()),
+        ..Default::default()
+    };
+    faktura::uppdatera_kund(&db, &ctx, kund.id, &andring).await.unwrap();
+    let foretag = UppdateraForetag { bankgiro: Some("222-2222".into()), ..Default::default() };
+    foretag::uppdatera_foretag(&db, &ctx, &foretag).await.unwrap();
+
+    let nu_f: Foretag = sqlx::query_as("SELECT * FROM foretag").fetch_one(db.pool()).await.unwrap();
+    let nu_k: Kund = sqlx::query_as("SELECT * FROM kund").fetch_one(db.pool()).await.unwrap();
+    let (sf, sk) = faktura::uppgifter_vid_utfardandet(nu_f.clone(), nu_k.clone(), f.kopia.as_deref());
+    assert_eq!(sf.bankgiro, "111-1111");
+    assert_eq!((sk.adress.as_str(), sk.postnr.as_str(), sk.ort.as_str()), ("Gamla vägen 1", "", "Lund"));
+
+    // Äldre kopia utan postnummer: namnet från kopian, men adressen hel från i dag
+    let gammal = r#"{"foretag":{"namn":"Gamla firman"},"kund":{"namn":"Gamla kunden","adress":"Gamla vägen 1","ort":"Lund"}}"#;
+    let (sf, sk) = faktura::uppgifter_vid_utfardandet(nu_f, nu_k, Some(gammal));
+    assert_eq!((sf.namn.as_str(), sf.bankgiro.as_str()), ("Gamla firman", "222-2222"));
+    assert_eq!((sk.namn.as_str(), sk.adress.as_str(), sk.ort.as_str()), ("Gamla kunden", "Nya vägen 2", "Malmö"));
+
+    // Loggen visar bara det som ändrats
+    let (logg,): (String,) = sqlx::query_as(
+        "SELECT falt FROM andring WHERE slag = 'Kund' AND handling = 'andrad' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(logg.contains("Gamla vägen 1") && logg.contains("Nya vägen 2") && !logg.contains("epost"), "{logg}");
+}

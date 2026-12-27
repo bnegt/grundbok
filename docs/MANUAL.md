@@ -186,7 +186,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 ### Spara och underteckna årsbokslut
 
-1. Avsluta året med `arsavslut`.
+1. Avsluta året med `arsavslut`. Det går från dagen efter bokslutsdagen. Är företaget momsregistrerat ska årets sista momsperiod vara bokförd, även om ingen moms finns.
 2. `uppratta_arsbokslut` sparar bokslutet som PDF med SHA-256. För enskild firma kan `upplysningar` (`u1`–`u4`) anges. Kan göras om tills ett exemplar är undertecknat.
 3. Skriv under, ladda upp exemplaret med `POST /receipts` och koppla det med `underteckna_arsbokslut`. Därefter är årets bokslut låst, och filen räknas som bilaga.
 
@@ -195,6 +195,27 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
 `bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har fakturan redan betalats på det nya året rättas den betalningen, så att den går mot 1510 eller 2440 och beloppet inte räknas två gånger. Kreditfakturor från det nya året bokförs mot 1510. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.
+
+### Sälja, skrota och skriva av inventarier
+
+| Kommando | Gör |
+|---|---|
+| `avyttra_inventarie` | `slag` är `sald` (med `ersattning_ore` utan moms och `moms_ore`) eller `utrangerad`. `betalkonto` är 1930 om inget anges. Kan provköras |
+| `angra_avyttring` | Vänder verifikationen, om det finns någon, och tar tillbaka inventariet |
+
+- **Enskild firma** skriver av inventarierna gemensamt. Ersättningen minskar det gemensamma värdet och resten dras av genom årets avskrivning. En utrangering ger därför ingen egen verifikation.
+- **HB, KB och AB** bokför bort anskaffningsvärdet och avskrivningarna. Skillnaden mot ersättningen blir vinst (3973) eller förlust (7973). Förra årets avskrivning måste vara bokförd först.
+- Är försäljningen redan bokförd, till exempel från en faktura, ange `betalkonto: 3970` och ingen moms.
+- Registrera avyttringen före årets avskrivning. Är avskrivningen bokförd måste den rättas först.
+
+### Fakturor och kunder
+
+- `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
+- Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
+
+### Händelser (SSE)
+
+`GET /api/v1/companies/{id}/events` skickar händelser med ett `id` som alltid ökar. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat. Svarar servern med händelsen `resync` finns allt inte kvar (till exempel efter en omstart), och då ska klienten läsa om sina uppgifter.
 
 ### Ändra företagets inställningar
 
@@ -286,6 +307,11 @@ cargo run -p grundbok-mcp
 ```
 
 Är token en tjänstetoken krävs även `GRUNDBOK_ACTOR_ID=<användar-id>` för att kunna lämna förslag.
+
+`GET …/ai/discover` ger en färdig MCP-konfiguration och listar AI-leverantörernas modeller:
+
+- Adressen i konfigurationen är den som anropet kom till. Står servern bakom en proxy, sätt `GRUNDBOK_PUBLIC_URL=https://bokforing.example.se`.
+- Finns en API-nyckel hämtas modellistan från leverantören, men ingen bokföring skickas. Sätt `GRUNDBOK_CLAUDE_MODELS`, `GRUNDBOK_OPENAI_MODELS` eller `GRUNDBOK_GEMINI_MODELS` (kommaseparerat) för att välja listan själv.
 
 ---
 

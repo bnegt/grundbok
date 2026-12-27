@@ -98,12 +98,35 @@ pub enum Command {
         ort: String,
         #[serde(default)]
         orgnr: String,
+        #[serde(default)]
+        postnr: String,
+        #[serde(default)]
+        epost: String,
+        #[serde(default)]
+        land: String,
+        #[serde(default)]
+        momsregnr: String,
+        #[serde(default)]
+        referens: String,
+    },
+    UppdateraKund {
+        kund_id: i64,
+        #[serde(flatten)]
+        andring: faktura::UppdateraKund,
     },
     SkapaFakturaUtkast {
         kund_id: i64,
         #[serde(default = "default_villkor")]
         betalningsvillkor: i64,
         rader: Vec<NyFakturaRad>,
+    },
+    UppdateraFakturaUtkast {
+        faktura_id: i64,
+        #[serde(flatten)]
+        andring: faktura::UppdateraFakturaUtkast,
+    },
+    TaBortFakturaUtkast {
+        faktura_id: i64,
     },
     UtfardaFaktura {
         faktura_id: i64,
@@ -163,6 +186,15 @@ pub enum Command {
         text: Option<String>,
         motpart: String,
     },
+    IgnoreraBankrad {
+        bankrad_id: i64,
+    },
+    AterstallBankrad {
+        bankrad_id: i64,
+    },
+    AngraBankimport {
+        import_id: i64,
+    },
     SkapaBankregel {
         innehaller: String,
         riktning: String,
@@ -208,6 +240,14 @@ pub enum Command {
         anvandningstid: Option<u16>,
         #[serde(default)]
         anteckning: String,
+    },
+    AvyttraInventarie {
+        inventarie_id: i64,
+        #[serde(flatten)]
+        avyttring: inventarier::Avyttring,
+    },
+    AngraAvyttring {
+        inventarie_id: i64,
     },
     BokforAvskrivningEf {
         ar_id: i64,
@@ -412,7 +452,10 @@ impl Command {
             Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
+            Self::UppdateraKund { .. } => "uppdatera_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
+            Self::UppdateraFakturaUtkast { .. } => "uppdatera_faktura_utkast",
+            Self::TaBortFakturaUtkast { .. } => "ta_bort_faktura_utkast",
             Self::UtfardaFaktura { .. } => "utfarda_faktura",
             Self::KrediteraFaktura { .. } => "kreditera_faktura",
             Self::BetalaKundfaktura { .. } => "betala_kundfaktura",
@@ -420,11 +463,16 @@ impl Command {
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
+            Self::AterstallBankrad { .. } => "aterstall_bankrad",
+            Self::AngraBankimport { .. } => "angra_bankimport",
             Self::SkapaBankregel { .. } => "skapa_bankregel",
             Self::AndraBankregel { .. } => "andra_bankregel",
             Self::TaBortBankregel { .. } => "ta_bort_bankregel",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
             Self::SkapaInventarie { .. } => "skapa_inventarie",
+            Self::AvyttraInventarie { .. } => "avyttra_inventarie",
+            Self::AngraAvyttring { .. } => "angra_avyttring",
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
@@ -492,7 +540,10 @@ impl Command {
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
+            CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra uppgifter på en befintlig kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
+            CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
+            CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
             CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
             CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
             CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
@@ -500,11 +551,16 @@ impl Command {
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
+            CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
+            CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
             CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
             CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra en befintlig standardregel för bankrader" },
             CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort en standardregel för bankrader" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
             CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till post i inventarieförteckningen" },
+            CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
+            CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra en registrerad försäljning eller utrangering" },
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
@@ -716,11 +772,55 @@ pub async fn execute_med_filer(
             let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
             json!({ "vandning": vandning, "ny": ny })
         }
-        Command::SkapaKund { namn, adress, ort, orgnr } => {
-            serde_json::to_value(faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?)?
+        Command::SkapaKund {
+            namn,
+            adress,
+            ort,
+            orgnr,
+            postnr,
+            epost,
+            land,
+            momsregnr,
+            referens,
+        } => {
+            let k = faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?;
+            let k = if !postnr.is_empty()
+                || !epost.is_empty()
+                || !land.is_empty()
+                || !momsregnr.is_empty()
+                || !referens.is_empty()
+            {
+                faktura::uppdatera_kund(
+                    db,
+                    ctx,
+                    k.id,
+                    &faktura::UppdateraKund {
+                        postnr: (!postnr.is_empty()).then_some(postnr),
+                        epost: (!epost.is_empty()).then_some(epost),
+                        land: (!land.is_empty()).then_some(land),
+                        momsregnr: (!momsregnr.is_empty()).then_some(momsregnr),
+                        referens: (!referens.is_empty()).then_some(referens),
+                        ..Default::default()
+                    },
+                )
+                .await?
+            } else {
+                k
+            };
+            serde_json::to_value(k)?
+        }
+        Command::UppdateraKund { kund_id, andring } => {
+            serde_json::to_value(faktura::uppdatera_kund(db, ctx, kund_id, &andring).await?)?
         }
         Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader } => {
             serde_json::to_value(faktura::skapa_utkast(db, ctx, kund_id, betalningsvillkor, &rader).await?)?
+        }
+        Command::UppdateraFakturaUtkast { faktura_id, andring } => {
+            serde_json::to_value(faktura::uppdatera_utkast(db, ctx, faktura_id, &andring).await?)?
+        }
+        Command::TaBortFakturaUtkast { faktura_id } => {
+            faktura::ta_bort_utkast(db, ctx, faktura_id).await?;
+            json!({ "borttagen": faktura_id })
         }
         Command::UtfardaFaktura { faktura_id, datum } => {
             let f = faktura::utfarda(db, ctx, faktura_id, datum).await?;
@@ -856,6 +956,16 @@ pub async fn execute_med_filer(
                 bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
             )?
         }
+        Command::IgnoreraBankrad { bankrad_id } => {
+            serde_json::to_value(bank::ignorera_bankrad(db, ctx, bankrad_id).await?)?
+        }
+        Command::AterstallBankrad { bankrad_id } => {
+            serde_json::to_value(bank::aterstall_bankrad(db, ctx, bankrad_id).await?)?
+        }
+        Command::AngraBankimport { import_id } => {
+            let antal = bank::angra_bankimport(db, ctx, import_id).await?;
+            json!({ "import_id": import_id, "borttagna_rader": antal })
+        }
         Command::SkapaBankregel { innehaller, riktning, konto, namn, motpart, ore } => {
             serde_json::to_value(
                 bank::skapa_regel(db, ctx, &innehaller, &riktning, konto, &namn, &motpart, ore).await?,
@@ -879,6 +989,17 @@ pub async fn execute_med_filer(
             serde_json::to_value(
                 inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
             )?
+        }
+        Command::AvyttraInventarie { inventarie_id, avyttring } => {
+            if dry_run {
+                serde_json::to_value(inventarier::provkor_avyttra(db, ctx, inventarie_id, &avyttring).await?)?
+            } else {
+                let (inv, ver) = inventarier::avyttra(db, ctx, inventarie_id, &avyttring).await?;
+                json!({ "inventarie": inv, "verifikation": ver })
+            }
+        }
+        Command::AngraAvyttring { inventarie_id } => {
+            serde_json::to_value(inventarier::angra_avyttring(db, ctx, inventarie_id).await?)?
         }
         Command::BokforAvskrivningEf { ar_id, metod, manader } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;

@@ -65,12 +65,17 @@ pub async fn skapa_och_numrera(
         return Err(Fel::regel("Lägg till minst en rad"));
     }
     let mut tx = db.begin_write().await?;
-    let _kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
+    let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
         .bind(kund_id)
         .bind(ctx.id())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
+
+    let foretag: crate::foretag::Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
 
     // Säkerställ att mall finns för nummerserie
     sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)")
@@ -95,8 +100,8 @@ pub async fn skapa_och_numrera(
     };
 
     let res = sqlx::query(
-        "INSERT INTO dokument (foretag_id, slag, nummer, kund_id, datum, giltig_till, skapad_av_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO dokument (foretag_id, slag, nummer, kund_id, datum, giltig_till, kopia, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(ctx.id())
     .bind(slag)
@@ -104,6 +109,7 @@ pub async fn skapa_och_numrera(
     .bind(kund_id)
     .bind(datum.format("%Y-%m-%d").to_string())
     .bind(giltig)
+    .bind(crate::faktura::parternas_uppgifter(&foretag, &kund)?.to_string())
     .bind(ctx.actor.user_id)
     .execute(&mut *tx)
     .await?;

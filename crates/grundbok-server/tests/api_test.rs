@@ -1802,3 +1802,133 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(d2["result"]["version"], 2);
 }
+
+#[tokio::test]
+async fn uppdatera_kund_och_andra_ta_bort_fakturautkast_men_lasa_utfardad() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Skapa kund med postnr, epost och land
+    let (st, k_res) = post_cmd(serde_json::json!({
+        "command": "skapa_kund",
+        "payload": {
+            "namn": "Nordisk Kund AB",
+            "adress": "Kungsgatan 1",
+            "postnr": "11143",
+            "ort": "Stockholm",
+            "land": "SE",
+            "epost": "ekonomi@example.com"
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let kund_id = k_res["result"]["id"].as_i64().unwrap();
+    assert_eq!(k_res["result"]["postnr"], "11143");
+    assert_eq!(k_res["result"]["epost"], "ekonomi@example.com");
+
+    // 2. Uppdatera kunden
+    let (st, ku_res) = post_cmd(serde_json::json!({
+        "command": "uppdatera_kund",
+        "payload": {
+            "kund_id": kund_id,
+            "ort": "Malmö",
+            "postnr": "21118",
+            "epost": "faktura@example.com"
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ku_res["result"]["ort"], "Malmö");
+    assert_eq!(ku_res["result"]["postnr"], "21118");
+
+    // 3. Skapa två fakturautkast
+    let (st, f1_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Rad 1", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 10000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f1_id = f1_res["result"]["id"].as_i64().unwrap();
+
+    let (st, f2_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Tillfällig", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 5000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f2_id = f2_res["result"]["id"].as_i64().unwrap();
+
+    // 4. Ändra utkast 1 och ta bort utkast 2
+    let (st, fu_res) = post_cmd(serde_json::json!({
+        "command": "uppdatera_faktura_utkast",
+        "payload": {
+            "faktura_id": f1_id,
+            "betalningsvillkor": 15,
+            "meddelande": "Uppdaterad text",
+            "rader": [{ "beskrivning": "Ny rad", "antal_tusendelar": 2000, "enhet": "tim", "apris_ore": 50000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(fu_res["result"]["betalningsvillkor"], 15);
+    assert_eq!(fu_res["result"]["meddelande"], "Uppdaterad text");
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "ta_bort_faktura_utkast",
+        "payload": { "faktura_id": f2_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Utfärda faktura 1 -> därefter måste både ändring och borttagning nekas (400)
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "utfarda_faktura",
+        "payload": { "faktura_id": f1_id, "datum": "2025-04-01" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "uppdatera_faktura_utkast",
+        "payload": { "faktura_id": f1_id, "meddelande": "Försök ändra" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "ta_bort_faktura_utkast",
+        "payload": { "faktura_id": f1_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

@@ -2251,3 +2251,28 @@ async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
         "Förväntade bank_importerad i replay, fick: {text}"
     );
 }
+
+#[tokio::test]
+async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/ai/discover"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::HOST, "bokforing.local:9200")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let args = body["agent_mcp"]["claude"]["mcpServers"]["grundbok"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(args[1], "https://bokforing.local:9200");
+}

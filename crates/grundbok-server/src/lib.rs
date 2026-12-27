@@ -1788,6 +1788,32 @@ async fn skapa_webhook_ep(
     Ok((status, Json(resp.result)))
 }
 
+fn server_public_url(headers: &HeaderMap) -> String {
+    if let Ok(url) = std::env::var("GRUNDBOK_PUBLIC_URL") {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .unwrap_or("http");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(h) = host {
+        format!("{proto}://{h}")
+    } else {
+        "http://127.0.0.1:8100".to_string()
+    }
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/ai/discover", responses((status = 200)))]
 async fn ai_discover_ep(
     State(state): State<Arc<AppState>>,
@@ -1795,7 +1821,8 @@ async fn ai_discover_ep(
     Path(company_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
-    let ov = ai_providers::oversikt("http://127.0.0.1:8100", ctx.id()).await;
+    let base_url = server_public_url(&headers);
+    let ov = ai_providers::oversikt(&base_url, ctx.id()).await;
     Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
 }
 

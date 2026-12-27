@@ -332,11 +332,153 @@ pub fn agent_mcp_konfig(server_url: &str, company_id: i64) -> AgentKopplingar {
     }
 }
 
+/// Parsar modellnamn ur Gemini `/v1beta/models`-svar (tar bort prefixet `"models/"`).
+pub fn parsa_gemini_modeller(v: &Value) -> Vec<String> {
+    v.get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("name").and_then(Value::as_str))
+                .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn env_modeller(variabel: &str) -> Option<Vec<String>> {
+    let raw = std::env::var(variabel).ok()?;
+    let lista: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if lista.is_empty() { None } else { Some(lista) }
+}
+
+async fn hamta_moln_modeller(
+    client: &reqwest::Client,
+    protokoll: &str,
+    nyckel: Option<&str>,
+    env_override: &str,
+    fallback: &[&str],
+) -> Vec<String> {
+    if let Some(egna) = env_modeller(env_override) {
+        return egna;
+    }
+    if let Some(key) = nyckel {
+        let req = match protokoll {
+            "anthropic" => Some(
+                client
+                    .get(format!("{CLAUDE_URL}/v1/models"))
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01"),
+            ),
+            "openai" => Some(
+                client
+                    .get("https://api.openai.com/v1/models")
+                    .bearer_auth(key),
+            ),
+            "gemini" => Some(
+                client
+                    .get("https://generativelanguage.googleapis.com/v1beta/models")
+                    .header("x-goog-api-key", key),
+            ),
+            _ => None,
+        };
+        if let Some(rb) = req {
+            if let Ok(resp) = rb.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        let modeller = if protokoll == "gemini" {
+                            parsa_gemini_modeller(&val)
+                        } else {
+                            parsa_openai_modeller(&val)
+                        };
+                        if !modeller.is_empty() {
+                            return modeller;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Hämtar molnleverantörer med aktuell modellista från leverantörernas API:er (när nyckel finns)
+/// eller via `GRUNDBOK_*_MODELS`, med aktuella standardlistor som reserv.
+pub async fn upptack_moln_leverantorer() -> Vec<AiLeverantorInfo> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .unwrap_or_default();
+
+    let claude_key = env_varde(CLAUDE_NYCKLAR);
+    let openai_key = env_varde(&["GRUNDBOK_OPENAI_KEY", "OPENAI_API_KEY"]);
+    let gemini_key = env_varde(&["GRUNDBOK_GEMINI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+
+    let (claude_m, openai_m, gemini_m) = tokio::join!(
+        hamta_moln_modeller(
+            &client,
+            "anthropic",
+            claude_key.as_deref(),
+            "GRUNDBOK_CLAUDE_MODELS",
+            &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+        ),
+        hamta_moln_modeller(
+            &client,
+            "openai",
+            openai_key.as_deref(),
+            "GRUNDBOK_OPENAI_MODELS",
+            &["gpt-4.1", "gpt-4.1-mini", "o4-mini"],
+        ),
+        hamta_moln_modeller(
+            &client,
+            "gemini",
+            gemini_key.as_deref(),
+            "GRUNDBOK_GEMINI_MODELS",
+            &["gemini-2.5-pro", "gemini-2.5-flash"],
+        ),
+    );
+
+    vec![
+        AiLeverantorInfo {
+            id: "claude".to_string(),
+            namn: "Claude (Anthropic)".to_string(),
+            plats: "moln".to_string(),
+            protokoll: "anthropic".to_string(),
+            url: CLAUDE_URL.to_string(),
+            tillganglig: claude_key.is_some(),
+            modeller: claude_m,
+        },
+        AiLeverantorInfo {
+            id: "codex".to_string(),
+            namn: "OpenAI / Codex".to_string(),
+            plats: "moln".to_string(),
+            protokoll: "openai".to_string(),
+            url: "https://api.openai.com/v1".to_string(),
+            tillganglig: openai_key.is_some(),
+            modeller: openai_m,
+        },
+        AiLeverantorInfo {
+            id: "agy".to_string(),
+            namn: "Gemini / Antigravity (AGY)".to_string(),
+            plats: "moln".to_string(),
+            protokoll: "gemini".to_string(),
+            url: "https://generativelanguage.googleapis.com".to_string(),
+            tillganglig: gemini_key.is_some(),
+            modeller: gemini_m,
+        },
+    ]
+}
+
 /// Komplett AI-översikt (upptäckta lokala servrar + molnleverantörer + agent-MCP-mallar).
 pub async fn oversikt(server_url: &str, company_id: i64) -> AiOversikt {
+    let (lokala, moln) = tokio::join!(upptack_lokala_servrar(), upptack_moln_leverantorer());
     AiOversikt {
-        lokala: upptack_lokala_servrar().await,
-        moln: moln_leverantorer(),
+        lokala,
+        moln,
         agent_mcp: agent_mcp_konfig(server_url, company_id),
     }
 }
@@ -411,6 +553,9 @@ mod tests {
 
         let oai = json!({"data": [{"id": "strata-vision-7b"}, {"id": "mistral-7b"}]});
         assert_eq!(parsa_openai_modeller(&oai), vec!["strata-vision-7b", "mistral-7b"]);
+
+        let gem = json!({"models": [{"name": "models/gemini-2.5-pro"}, {"name": "models/gemini-2.5-flash"}]});
+        assert_eq!(parsa_gemini_modeller(&gem), vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
 
         let mcp = agent_mcp_konfig("http://127.0.0.1:8100", 1);
         assert!(mcp.claude.pointer("/mcpServers/grundbok/command").is_some());

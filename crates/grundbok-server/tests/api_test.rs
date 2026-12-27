@@ -1932,3 +1932,155 @@ async fn uppdatera_kund_och_andra_ta_bort_fakturautkast_men_lasa_utfardad() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn ignorera_aterstall_bankrad_och_angra_bankimport() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Importera 2 bankrader
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "felkonto.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-01;Avgift;-50,00\n2025-05-02;Inbetalning;500,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let imp_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let imp_id = imp_json["import_id"].as_i64().unwrap();
+
+    // 2. Hämta bankrader
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rader: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(rader.len(), 2);
+    let rad_id = rader[0]["id"].as_i64().unwrap();
+
+    // 3. Hoppa över och ta tillbaka bankrad
+    let (st, ign) = post_cmd(serde_json::json!({
+        "command": "ignorera_bankrad",
+        "payload": { "bankrad_id": rad_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ign["result"]["status"], "ignorerad");
+
+    let (st, back) = post_cmd(serde_json::json!({
+        "command": "aterstall_bankrad",
+        "payload": { "bankrad_id": rad_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(back["result"]["status"], "ny");
+
+    // 4. Ångra hela importen (ingen rad bokförd) -> 2 borttagna rader
+    let (st, undo) = post_cmd(serde_json::json!({
+        "command": "angra_bankimport",
+        "payload": { "import_id": imp_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(undo["result"]["borttagna_rader"], 2);
+
+    // 5. Importera igen, bokför en rad -> ångra importen måste nekas (409 Conflict)
+    let imp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp2.status(), StatusCode::OK);
+    let imp2_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp2.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let imp2_id = imp2_json["import_id"].as_i64().unwrap();
+
+    let list2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rader2: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list2.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let rad2_id = rader2[0]["id"].as_i64().unwrap();
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "bokfor_bankrad",
+        "payload": { "bankrad_id": rad2_id, "motkonto": 6570, "motpart": "Banken" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "angra_bankimport",
+        "payload": { "import_id": imp2_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}

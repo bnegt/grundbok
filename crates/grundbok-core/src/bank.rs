@@ -335,6 +335,146 @@ pub async fn bokfor_bankrad(
     Ok(ver)
 }
 
+/// Markerar en ohantrad bankrad som överhoppad (`ignorerad`).
+pub async fn ignorera_bankrad(
+    db: &Db,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+) -> Result<Banktransaktion> {
+    let mut tx = db.begin_write().await?;
+    let rad: Banktransaktion = sqlx::query_as(
+        "SELECT t.* FROM banktransaktion t \
+         JOIN bankimport i ON i.id = t.imp_id \
+         WHERE t.id = ? AND i.foretag_id = ?",
+    )
+    .bind(bankrad_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
+
+    if rad.status != "ny" {
+        return Err(Fel::konflikt(
+            "Endast ohantrade bankrader (status 'ny') kan hoppas över",
+        ));
+    }
+    sqlx::query("UPDATE banktransaktion SET status = 'ignorerad' WHERE id = ?")
+        .bind(rad.id)
+        .execute(&mut *tx)
+        .await?;
+    let uppd: Banktransaktion = sqlx::query_as("SELECT * FROM banktransaktion WHERE id = ?")
+        .bind(rad.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Banktransaktion",
+        uppd.id,
+        "andrad",
+        &uppd.text,
+        &serde_json::json!({ "status": ["ny", "ignorerad"] }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Tar tillbaka en överhoppad bankrad (`ignorerad` -> `ny`).
+pub async fn aterstall_bankrad(
+    db: &Db,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+) -> Result<Banktransaktion> {
+    let mut tx = db.begin_write().await?;
+    let rad: Banktransaktion = sqlx::query_as(
+        "SELECT t.* FROM banktransaktion t \
+         JOIN bankimport i ON i.id = t.imp_id \
+         WHERE t.id = ? AND i.foretag_id = ?",
+    )
+    .bind(bankrad_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
+
+    if rad.status != "ignorerad" {
+        return Err(Fel::konflikt(
+            "Endast överhoppade bankrader (status 'ignorerad') kan tas tillbaka",
+        ));
+    }
+    sqlx::query("UPDATE banktransaktion SET status = 'ny' WHERE id = ?")
+        .bind(rad.id)
+        .execute(&mut *tx)
+        .await?;
+    let uppd: Banktransaktion = sqlx::query_as("SELECT * FROM banktransaktion WHERE id = ?")
+        .bind(rad.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Banktransaktion",
+        uppd.id,
+        "andrad",
+        &uppd.text,
+        &serde_json::json!({ "status": ["ignorerad", "ny"] }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Ångrar och tar bort en hel bankimport om ingen av dess rader är bokförd.
+/// Returnerar antal borttagna bankrader.
+pub async fn angra_bankimport(db: &Db, ctx: &ForetagCtx, import_id: i64) -> Result<usize> {
+    let mut tx = db.begin_write().await?;
+    let imp: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, filnamn, konto_id FROM bankimport WHERE id = ? AND foretag_id = ?",
+    )
+    .bind(import_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (id, filnamn, konto_id) = imp.ok_or_else(|| Fel::saknas("Bankimporten finns inte"))?;
+
+    let (antal_bokforda,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM banktransaktion \
+         WHERE imp_id = ? AND (status = 'bokford' OR verifikation_id IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if antal_bokforda > 0 {
+        return Err(Fel::konflikt(
+            "Bankimporten kan inte ångras eftersom en eller flera rader redan är bokförda.",
+        ));
+    }
+
+    let del = sqlx::query("DELETE FROM banktransaktion WHERE imp_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let antal = del.rows_affected() as usize;
+
+    sqlx::query("DELETE FROM bankimport WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Bankimport",
+        id,
+        "bort",
+        &filnamn,
+        &serde_json::json!({ "konto_id": konto_id, "borttagna_rader": antal }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(antal)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BankradForslag {
     pub bankrad: Banktransaktion,

@@ -152,7 +152,9 @@ pub enum Command {
     },
     AbBokforVinstdisposition {
         stamma_datum: NaiveDate,
-        foregaende_resultat: Ore,
+        /// Valfritt. Motorn läser resultatet på 2098 och nekar om det här inte stämmer.
+        #[serde(default)]
+        foregaende_resultat: Option<Ore>,
         utdelning: Ore,
     },
     AbBokforAgarskuld {

@@ -273,6 +273,11 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     let utkast = faktura::skapa_utkast(
         &db,
         &ctx,
@@ -419,6 +424,11 @@ async fn utfarda_faktura_i_last_period_rullar_tillbaka_nummer() {
     .unwrap();
 
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id)
+        .execute(db.pool())
         .await
         .unwrap();
     let utkast = faktura::skapa_utkast(
@@ -1149,6 +1159,11 @@ async fn betalning_kundfaktura_leverantorsfaktura_valuta_och_kundforlust() {
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
         .await
         .unwrap();
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     let rad = NyFakturaRad {
         beskrivning: "Konsult".into(),
         antal_tusendelar: 1000,
@@ -1259,7 +1274,7 @@ async fn betalning_kundfaktura_leverantorsfaktura_valuta_och_kundforlust() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE underlag SET status = 'obetald' WHERE id = ?")
+    sqlx::query("UPDATE underlag SET status = 'obetald', valuta = 'EUR' WHERE id = ?")
         .bind(lev_u.id)
         .execute(db.pool())
         .await
@@ -1337,6 +1352,11 @@ async fn kreditfaktura_skapas_bokfors_och_nollar_kundfordran() {
     let moduler = grundbok_core::modul::ModulRegistry::new();
 
     let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(kund.id)
+        .execute(db.pool())
         .await
         .unwrap();
     let utkast = faktura::skapa_utkast(

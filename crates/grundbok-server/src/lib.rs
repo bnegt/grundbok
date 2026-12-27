@@ -1134,6 +1134,19 @@ async fn lista_momsperioder_ep(
     Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
 }
 
+async fn giltiga_momsperioder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<Vec<grundbok_core::moms::MomsperiodVal>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(
+        grundbok_core::moms::perioder_for_ar(&state.db, ctx.id(), &ar).await?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BankStatusQuery {
     pub status: Option<String>,
@@ -1312,6 +1325,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))

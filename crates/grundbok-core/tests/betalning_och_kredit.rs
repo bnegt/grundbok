@@ -356,3 +356,42 @@ async fn momsperiod_over_ett_arsskifte_laser_och_oppnar_bada_aren() {
     moms::aterkalla_period(&m.db, &m.ctx, r.momsperiod.id, None).await.unwrap();
     assert_eq!(las().await, vec![(None,), (None,)]);
 }
+
+#[tokio::test]
+async fn momsperiod_kraver_giltiga_datum_ordning_och_passerat_slutdatum() {
+    let m = miljo(Metod::Faktura).await; // kvartalsmoms
+
+    // 1. Kvartal 2 före kvartal 1 måste nekas
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, d(4, 1), d(6, 30)).await.is_err(),
+        "Q2 får inte låsas före Q1"
+    );
+
+    // 2. Fria datum (5–20 mars) måste nekas
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, d(3, 5), d(3, 20)).await.is_err(),
+        "fria datum får inte låsas"
+    );
+
+    // 3. Q1 sedan Q2 lyckas
+    moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    moms::bokfor_period(&m.db, &m.ctx, d(4, 1), d(6, 30)).await.unwrap();
+
+    // 4. Helårsmoms: Q1 nekas, hela året lyckas
+    let m_ar = miljo(Metod::Faktura).await;
+    sqlx::query("UPDATE foretag SET momsperiod = 'ar' WHERE id = ?")
+        .bind(m_ar.ctx.id())
+        .execute(m_ar.db.pool())
+        .await
+        .unwrap();
+    assert!(moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(3, 5), d(3, 20)).await.is_err());
+    assert!(moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(1, 1), d(3, 31)).await.is_err());
+    moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(1, 1), d(12, 31)).await.unwrap();
+
+    // 5. En period som slutar i dag får inte låsas ännu
+    let idag = grundbok_core::types::idag();
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, idag, idag).await.is_err(),
+        "period som slutar i dag får inte låsas"
+    );
+}

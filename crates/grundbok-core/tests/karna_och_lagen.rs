@@ -995,6 +995,11 @@ async fn bankrad_aterstalls_eller_foljer_med_vid_rattelse() {
 #[tokio::test]
 async fn momsperiod_bokfor_las_och_aterkalla_med_provkorning() {
     let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    sqlx::query("UPDATE foretag SET momsperiod = 'kvartal' WHERE id = ?")
+        .bind(ctx.id())
+        .execute(db.pool())
+        .await
+        .unwrap();
     let moduler = grundbok_core::modul::ModulRegistry::new();
 
     // Försäljning 10 000 kr + 2 500 kr moms i Q1 2025

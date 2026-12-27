@@ -253,9 +253,14 @@ pub async fn uppratta(
         ));
     }
 
+    neka_om_undertecknat(&mut *db.pool().acquire().await?, ctx.id(), ar.id).await?;
+
     let foretag = hamta_foretag(db, ctx.id()).await?;
     let (slag, rutor_json, pdf_bytes) = match foretag.bolagsform() {
         Bolagsform::Ab => {
+            if upplysningar.is_some() {
+                return Err(Fel::regel("Upplysningarna U1–U4 hör till förenklat årsbokslut, inte till årsredovisning"));
+            }
             let k2 = k2_ab::berakna(db, ar).await?;
             let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
             ("arsredovisning", serde_json::to_string(&k2)?, bytes)
@@ -273,6 +278,10 @@ pub async fn uppratta(
         }
         Bolagsform::Hb | Bolagsform::Kb => {
             let mut k1 = berakna(db, ar).await?;
+            // Konton som inte ryms skulle annars bara saknas i bokslutet
+            if !k1.fel.is_empty() {
+                return Err(Fel::regel(k1.fel.join(" ")));
+            }
             if let Some(u) = upplysningar {
                 k1.upplysningar = u.clone();
             }
@@ -290,18 +299,7 @@ pub async fn uppratta(
     let sparad = store.write_atomic(&rel_path, &pdf_bytes)?;
 
     let mut tx = db.begin_write().await?;
-    let last: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM arsbokslut WHERE foretag_id = ? AND ar_id = ? AND undertecknat_id IS NOT NULL LIMIT 1",
-    )
-    .bind(ctx.id())
-    .bind(ar.id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if last.is_some() {
-        return Err(Fel::konflikt(
-            "Årsbokslutet för räkenskapsåret är redan undertecknat och låst.",
-        ));
-    }
+    neka_om_undertecknat(&mut tx, ctx.id(), ar.id).await?;
 
     let res = sqlx::query(
         "INSERT INTO arsbokslut (foretag_id, slag, ar_id, rutor, pdf, pdf_sha256, skapad_av_id) \
@@ -335,6 +333,20 @@ pub async fn uppratta(
     Ok(row)
 }
 
+async fn neka_om_undertecknat(conn: &mut sqlx::SqliteConnection, foretag_id: i64, ar_id: i64) -> Result<()> {
+    let last: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM arsbokslut WHERE foretag_id = ? AND ar_id = ? AND undertecknat_id IS NOT NULL LIMIT 1",
+    )
+    .bind(foretag_id)
+    .bind(ar_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if last.is_some() {
+        return Err(Fel::konflikt("Årsbokslutet för räkenskapsåret är redan undertecknat och låst."));
+    }
+    Ok(())
+}
+
 /// Kopplar det uppladdade, undertecknade exemplaret till ett upprättat årsbokslut och låser det.
 pub async fn koppla_undertecknat(
     db: &Db,
@@ -350,19 +362,9 @@ pub async fn koppla_undertecknat(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| Fel::saknas("Årsbokslutet finns inte"))?;
-    if bef.undertecknat_id.is_some() {
-        return Err(Fel::konflikt("Årsbokslutet är redan undertecknat och låst."));
-    }
-
-    let underlag_finns: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?;
-    if underlag_finns.is_none() {
-        return Err(Fel::saknas("Underlaget finns inte"));
-    }
+    neka_om_undertecknat(&mut tx, ctx.id(), bef.ar_id).await?;
+    // Exemplaret är en bilaga. Annars räknas det som ett obokfört kvitto och hindrar nästa årsavslut.
+    crate::underlag::markera_bilaga_tx(&mut tx, ctx, underlag_id, Some("Undertecknat årsbokslut")).await?;
 
     sqlx::query("UPDATE arsbokslut SET undertecknat_id = ? WHERE id = ?")
         .bind(underlag_id)

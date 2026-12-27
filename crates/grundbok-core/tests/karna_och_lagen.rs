@@ -586,3 +586,74 @@ async fn samtidiga_bokfor_bankrad_bokfor_bara_en_gang() {
         .unwrap();
     assert_eq!(antal_ver, 10);
 }
+
+#[tokio::test]
+async fn samtidiga_godkann_forslag_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("forslag_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Forslagtest AB".to_string(),
+            orgnr: "559123-4569".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut forslag_ids = Vec::new();
+    for i in 1..=10 {
+        let fr = forslag::foresla_ny_verifikation(
+            &db,
+            &ctx,
+            &NyVerifikation {
+                datum: NaiveDate::from_ymd_opt(2025, 4, i).unwrap(),
+                text: format!("Bankavgift {i}"),
+                motpart: "Swedbank".into(),
+                hanvisning: "".into(),
+                kalla: "manuell".into(),
+                rader: vec![
+                    NyRad { konto: 6570, ore: Ore(5000) },
+                    NyRad { konto: 1930, ore: Ore(-5000) },
+                ],
+                rattar_id: None,
+                i_last_period: false,
+            },
+            "Vanlig månadsavgift",
+        )
+        .await
+        .unwrap();
+        forslag_ids.push(fr.id);
+    }
+
+    for fid in forslag_ids {
+        let (r1, r2) = tokio::join!(
+            forslag::godkann(&db, &ctx, fid, "OK"),
+            forslag::godkann(&db, &ctx, fid, "OK"),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "förslag {fid} måste godkännas exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+}

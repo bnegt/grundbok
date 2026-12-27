@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ab;
+use crate::ai_providers;
 use crate::bank;
 use crate::bokslut;
 use crate::ctx::ForetagCtx;
@@ -195,6 +196,10 @@ pub enum Command {
         #[serde(default)]
         bas_url: String,
     },
+    ValjAiLeverantor {
+        leverantor: String,
+        modell: String,
+    },
 }
 
 fn default_manuell() -> String {
@@ -248,6 +253,7 @@ impl Command {
             Self::LaggTillDelagare { .. } => "lagg_till_delagare",
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
+            Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
         }
     }
 
@@ -258,7 +264,9 @@ impl Command {
         }
         match self {
             Self::ForeslaVerifikation { .. } => "forslag",
-            Self::RegistreraWebhook { .. } | Self::RegistreraExternModul { .. } => "admin",
+            Self::RegistreraWebhook { .. }
+            | Self::RegistreraExternModul { .. }
+            | Self::ValjAiLeverantor { .. } => "admin",
             _ => "skriv",
         }
     }
@@ -291,6 +299,7 @@ impl Command {
             CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
+            CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
         ]
     }
 }
@@ -515,6 +524,10 @@ pub async fn execute(
             serde_json::to_value(
                 modul::registrera_extern(db, ctx, &namn, &version, &beskrivning, &bas_url).await?,
             )?
+        }
+        Command::ValjAiLeverantor { leverantor, modell } => {
+            ai_providers::valj_leverantor(db, ctx, &leverantor, &modell).await?;
+            json!({ "leverantor": leverantor, "modell": modell })
         }
     };
 

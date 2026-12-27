@@ -388,3 +388,51 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
     let dl_bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(dl_bytes.as_ref(), payload);
 }
+
+#[tokio::test]
+async fn ai_discover_och_valj_leverantor() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Hämta AI-översikt (lokala servrar + Claude/Codex/AGY + MCP-mallar)
+    let disc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/ai/discover"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(disc.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(body["lokala"].as_array().unwrap().iter().any(|s| s["id"] == "ollama"));
+    assert!(body["lokala"].as_array().unwrap().iter().any(|s| s["id"] == "strata"));
+    assert!(body["moln"].as_array().unwrap().iter().any(|s| s["id"] == "claude"));
+    assert!(body["moln"].as_array().unwrap().iter().any(|s| s["id"] == "codex"));
+    assert!(body["moln"].as_array().unwrap().iter().any(|s| s["id"] == "agy"));
+    assert!(body["agent_mcp"]["claude"].is_object());
+    assert!(body["agent_mcp"]["codex"].is_object());
+    assert!(body["agent_mcp"]["agy"].is_object());
+
+    // 2. Välj lokal AI (t.ex. strata) via kommandokanalen
+    let cmd = serde_json::json!({
+        "command": "valj_ai_leverantor",
+        "payload": { "leverantor": "strata", "modell": "strata-vision-7b" }
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+}

@@ -18,6 +18,7 @@ use events::EventBus;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use grundbok_core::ab;
+use grundbok_core::ai_providers;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
 use grundbok_core::command::{self, Command, CommandResponse};
@@ -234,6 +235,7 @@ fn default_version() -> String {
         skapa_webhook_ep,
         lista_moduler_ep,
         registrera_modul_ep,
+        ai_discover_ep,
     ),
     components(schemas(
         FelSvar,
@@ -1013,6 +1015,17 @@ async fn skapa_webhook_ep(
     Ok((status, Json(resp.result)))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/ai/discover", responses((status = 200)))]
+async fn ai_discover_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ov = ai_providers::oversikt("http://127.0.0.1:8100", ctx.id()).await;
+    Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
+}
+
 /// Realtidsström (Server-Sent Events) för ett företag.
 /// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
 async fn events_sse_ep(
@@ -1096,6 +1109,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/modules",
             get(lista_moduler_ep).post(registrera_modul_ep),
         )
+        .route("/api/v1/companies/{company_id}/ai/discover", get(ai_discover_ep))
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
         .with_state(state)

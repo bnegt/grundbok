@@ -157,6 +157,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB/KB) |
 | `GET /api/v1/companies/{id}/ab/owner-debt` | Ägarskuld per person på konto 2893 (AB) |
 | `GET/POST /api/v1/companies/{id}/modules` | Lista aktiva moduler (inbyggda + externa) och registrera extern modul |
+| `GET /api/v1/companies/{id}/ai/discover` | Skanna lokala AI-servrar (Ollama, Strata, LM Studio, vLLM), visa Claude/Codex/AGY-status och färdig MCP-konfig |
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |

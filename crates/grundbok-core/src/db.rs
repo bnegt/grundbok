@@ -146,4 +146,68 @@ impl Db {
         .await?;
         Ok(())
     }
+
+    /// Listar poster i ändringsloggen för ett företag (senaste först).
+    pub async fn lista_andringar(
+        &self,
+        foretag_id: i64,
+        slag: Option<&str>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<Vec<Andring>> {
+        let mut qb: sqlx::QueryBuilder<Sqlite> =
+            sqlx::QueryBuilder::new("SELECT * FROM andring WHERE foretag_id = ");
+        qb.push_bind(foretag_id);
+        if let Some(s) = slag.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND slag = ");
+            qb.push_bind(s.to_string());
+        }
+        qb.push(" ORDER BY id DESC");
+        match (limit, offset) {
+            (Some(lim), Some(off)) => {
+                qb.push(" LIMIT ");
+                qb.push_bind(lim.max(0));
+                qb.push(" OFFSET ");
+                qb.push_bind(off.max(0));
+            }
+            (Some(lim), None) => {
+                qb.push(" LIMIT ");
+                qb.push_bind(lim.max(0));
+            }
+            (None, Some(off)) => {
+                qb.push(" LIMIT -1 OFFSET ");
+                qb.push_bind(off.max(0));
+            }
+            (None, None) => {}
+        }
+        let rows: Vec<Andring> = qb.build_query_as().fetch_all(self.pool()).await?;
+        Ok(rows)
+    }
+
+    /// Hämtar en enskild rad ur ändringsloggen för ett företag.
+    pub async fn hamta_andring(&self, foretag_id: i64, id: i64) -> Result<Andring> {
+        sqlx::query_as("SELECT * FROM andring WHERE id = ? AND foretag_id = ?")
+            .bind(id)
+            .bind(foretag_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| crate::types::Fel::saknas(format!("Ändringspost {id} hittades inte")))
+    }
+}
+
+/// En post i företagets ändringslogg (`andring`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct Andring {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub tid: String,
+    pub anvandare_id: Option<i64>,
+    pub via: String,
+    pub slag: String,
+    pub objekt: i64,
+    pub handling: String,
+    pub namn: String,
+    pub falt: String,
+    pub anrop: String,
+    pub efterhand: i64,
 }

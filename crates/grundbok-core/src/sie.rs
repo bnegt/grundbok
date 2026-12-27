@@ -41,6 +41,38 @@ fn sie_orgnr(s: &str) -> String {
     }
 }
 
+/// Kodar UTF-8-text till IBM Codepage 437 (PC8 enligt SIE-specifikationen).
+/// Tecken som saknas i CP437 ersätts med `'?'`.
+pub fn koda_cp437(text: &str) -> Vec<u8> {
+    const CP437_HIGH: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+        '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+        '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+        'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+        '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+    ];
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c as u8);
+        } else if let Some(pos) = CP437_HIGH.iter().position(|&ch| ch == c) {
+            out.push((0x80 + pos) as u8);
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
+}
+
+/// Exporterar ett räkenskapsår som SIE 4E-bytes i PC8 (IBM Codepage 437).
+pub async fn exportera_pc8(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<Vec<u8>> {
+    let text = exportera(db, ctx, ar).await?;
+    Ok(koda_cp437(&text))
+}
+
 /// Exporterar ett räkenskapsår som SIE 4E-text (CRLF-radslut).
 pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<String> {
     let foretag = hamta_foretag(db, ctx.id()).await?;

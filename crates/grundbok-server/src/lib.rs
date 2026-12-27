@@ -805,8 +805,8 @@ async fn sie4_ep(
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let text = sie::exportera(&state.db, &ctx, &ar).await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+    let bytes = sie::exportera_pc8(&state.db, &ctx, &ar).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=IBM437")], bytes).into_response())
 }
 
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/proposals", request_body = ForslagReq, responses((status = 201)))]

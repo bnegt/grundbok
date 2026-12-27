@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Lokala data, databaser, kvitton och hemligheter
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+/data/
+.env
+.env.*
+*.pem
+*.key
+
+# Python-klient
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Paketering / IDE
+/dist/
+/build/
+.DS_Store
+.vscode/
+.idea/

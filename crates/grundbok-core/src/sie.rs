@@ -1,0 +1,258 @@
+//! SIE typ 4E export och import enligt SIE filformat 4C.
+
+use chrono::{NaiveDate, Utc};
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::foretag::{alla_konton, hamta_foretag, Rakenskapsar};
+use crate::tjanst::{self, NyRad, NyVerifikation, Verifikation, VerifikationRad, INTERN};
+use crate::types::{Bolagsform, Fel, Ore, Result};
+
+fn sie_text(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '–' | '—' | '−' => '-',
+            '’' | '‘' => '\'',
+            '”' | '“' => '"',
+            '\u{00a0}' | '\u{202f}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    format!("\"{}\"", cleaned.replace('"', "\\\""))
+}
+
+fn sie_datum(d: NaiveDate) -> String {
+    d.format("%Y%m%d").to_string()
+}
+
+fn sie_orgnr(s: &str) -> String {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let d = if digits.len() == 12 {
+        &digits[2..]
+    } else {
+        &digits
+    };
+    if d.len() == 10 {
+        format!("{}-{}", &d[..6], &d[6..])
+    } else {
+        String::new()
+    }
+}
+
+/// Exporterar ett räkenskapsår som SIE 4E-text (CRLF-radslut).
+pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<String> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let fore = tjanst::foregaende_ar(db, ar).await?;
+    let ftyp = match foretag.bolagsform() {
+        Bolagsform::Ab => "AB",
+        Bolagsform::Hb => "HB",
+        Bolagsform::Enskild => "E",
+    };
+
+    let mut ut = vec![
+        "#FLAGGA 0".to_string(),
+        "#PROGRAM \"Grundbok\" 0.1".to_string(),
+        "#FORMAT PC8".to_string(),
+        format!("#GEN {} {}", sie_datum(Utc::now().date_naive()), sie_text(&ctx.actor.username)),
+        "#SIETYP 4".to_string(),
+        format!("#FTYP {ftyp}"),
+    ];
+    let org = sie_orgnr(&foretag.orgnr);
+    if !org.is_empty() {
+        ut.push(format!("#ORGNR {org}"));
+    }
+    let fnamn = if foretag.namn.is_empty() {
+        "Namn saknas"
+    } else {
+        &foretag.namn
+    };
+    ut.push(format!("#FNAMN {}", sie_text(fnamn)));
+    ut.push(format!(
+        "#RAR 0 {} {}",
+        sie_datum(ar.start_date()?),
+        sie_datum(ar.slut_date()?)
+    ));
+    if let Some(ref f) = fore {
+        ut.push(format!(
+            "#RAR -1 {} {}",
+            sie_datum(f.start_date()?),
+            sie_datum(f.slut_date()?)
+        ));
+    }
+    ut.push("#VALUTA SEK".to_string());
+
+    let konton = alla_konton(db, ctx.id()).await?;
+    for k in konton.values() {
+        ut.push(format!("#KONTO {} {}", k.nummer, sie_text(&k.namn)));
+    }
+
+    for (nr, a) in [(0, Some(ar)), (-1, fore.as_ref())] {
+        if let Some(a) = a {
+            for (k, v) in tjanst::ingaende(db, a).await? {
+                ut.push(format!("#IB {nr} {k} {}", v.decimal_str()));
+            }
+            for (k, v) in tjanst::utgaende(db, a).await? {
+                ut.push(format!("#UB {nr} {k} {}", v.decimal_str()));
+            }
+            for (k, v) in tjanst::rorelser(db, a.id, None, None, false).await? {
+                if k >= 3000 {
+                    ut.push(format!("#RES {nr} {k} {}", v.decimal_str()));
+                }
+            }
+        }
+    }
+
+    let vers: Vec<Verifikation> = sqlx::query_as(
+        "SELECT * FROM verifikation WHERE ar_id = ? ORDER BY serie, nummer",
+    )
+    .bind(ar.id)
+    .fetch_all(db.pool())
+    .await?;
+
+    for v in vers {
+        let rader: Vec<VerifikationRad> = sqlx::query_as(
+            "SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id",
+        )
+        .bind(v.id)
+        .fetch_all(db.pool())
+        .await?;
+        let vd = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        ut.push(format!(
+            "#VER {} {} {} {} {} {}",
+            sie_text(&v.serie),
+            v.nummer,
+            sie_datum(vd),
+            sie_text(&v.text),
+            sie_datum(vd),
+            sie_text(&ctx.actor.username),
+        ));
+        ut.push("{".to_string());
+        for r in rader {
+            ut.push(format!("   #TRANS {} {{}} {}", r.konto_id, Ore(r.ore).decimal_str()));
+        }
+        ut.push("}".to_string());
+    }
+
+    Ok(ut.join("\r\n") + "\r\n")
+}
+
+/// Tokeniserar en SIE-rad med stöd för citattecken och `{}`-block.
+fn tokenize_sie_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            let mut s = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        s.push(esc);
+                    }
+                } else if ch == '"' {
+                    break;
+                } else {
+                    s.push(ch);
+                }
+            }
+            tokens.push(s);
+        } else if c == '{' {
+            let mut s = String::new();
+            for ch in chars.by_ref() {
+                s.push(ch);
+                if ch == '}' {
+                    break;
+                }
+            }
+            tokens.push(s);
+        } else {
+            let mut s = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                s.push(ch);
+                chars.next();
+            }
+            tokens.push(s);
+        }
+    }
+    tokens
+}
+
+/// Importerar verifikationer från en SIE 4-fil genom `tjanst::bokfor()`.
+/// Returnerar antal importerade verifikationer.
+pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<usize> {
+    let mut importerade = 0usize;
+    let mut aktuell_ver: Option<(NaiveDate, String, Vec<NyRad>)> = None;
+
+    for raw_line in sie_innehall.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "}" {
+            if let Some((datum, text, rader)) = aktuell_ver.take() {
+                tjanst::bokfor(
+                    db,
+                    ctx,
+                    &NyVerifikation {
+                        datum,
+                        text,
+                        motpart: INTERN.to_string(),
+                        hanvisning: "SIE 4-import".to_string(),
+                        kalla: "manuell".to_string(),
+                        rader,
+                        rattar_id: None,
+                        i_last_period: false,
+                    },
+                )
+                .await?;
+                importerade += 1;
+            }
+            continue;
+        }
+
+        let tokens = tokenize_sie_line(line);
+        let Some(tag) = tokens.first().map(|s| s.as_str()) else {
+            continue;
+        };
+        match tag {
+            "#VER" => {
+                // #VER serie vernr verdatum [vertext] ...
+                if tokens.len() < 4 {
+                    return Err(Fel::regel(format!("Ogiltig #VER-rad i SIE-fil: {line}")));
+                }
+                let datum = NaiveDate::parse_from_str(&tokens[3], "%Y%m%d")
+                    .map_err(|_| Fel::regel(format!("Ogiltigt datum i SIE-fil: {}", tokens[3])))?;
+                let text = tokens
+                    .get(4)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("SIE {}{}", tokens[1], tokens[2]));
+                aktuell_ver = Some((datum, text, Vec::new()));
+            }
+            "#TRANS" => {
+                // #TRANS kontonr {objektlista} belopp ...
+                if let Some((_, _, ref mut rader)) = aktuell_ver {
+                    if tokens.len() < 4 {
+                        return Err(Fel::regel(format!("Ogiltig #TRANS-rad i SIE-fil: {line}")));
+                    }
+                    let konto: u16 = tokens[1]
+                        .parse()
+                        .map_err(|_| Fel::regel(format!("Ogiltigt konto i SIE-fil: {}", tokens[1])))?;
+                    let ore = Ore::parse_kr(&tokens[3])?;
+                    rader.push(NyRad { konto, ore });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(importerade)
+}

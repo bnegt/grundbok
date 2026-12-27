@@ -1,0 +1,333 @@
+//! Kunder, kundfakturor, kreditfakturor, reskontra och betal-QR (Swish / UsingQR).
+
+use std::collections::BTreeMap;
+
+use chrono::{Duration, NaiveDate, Utc};
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::foretag::hamta_foretag;
+use crate::kontoplan;
+use crate::tjanst::{self, NyRad, NyVerifikation};
+use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Kund {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub namn: String,
+    pub orgnr: String,
+    pub momsregnr: String,
+    pub referens: String,
+    pub adress: String,
+    pub postnr: String,
+    pub ort: String,
+    pub land: String,
+    pub epost: String,
+    pub betalningsvillkor: Option<i64>,
+    pub aktiv: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Faktura {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub nummer: Option<i64>,
+    pub kund_id: i64,
+    pub krediterar_id: Option<i64>,
+    pub datum: Option<String>,
+    pub leveransdatum: Option<String>,
+    pub betalningsvillkor: i64,
+    pub forfallodatum: Option<String>,
+    pub er_referens: String,
+    pub meddelande: String,
+    pub momsfritt: String,
+    pub momstext: String,
+    pub kopia: Option<String>,
+    pub pdf: String,
+    pub pdf_sha256: String,
+    pub skapad: String,
+    pub skapad_av_id: i64,
+    pub utfardad: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FakturaRad {
+    pub id: i64,
+    pub faktura_id: i64,
+    pub extern_artikel_ref: String,
+    pub article_number: String,
+    pub stock_location: String,
+    pub beskrivning: String,
+    pub antal_tusendelar: i64,
+    pub enhet: String,
+    pub apris_ore: i64,
+    pub momssats: i64,
+}
+
+impl FakturaRad {
+    pub fn netto(&self) -> Ore {
+        Ore(avrunda_kvot(
+            i128::from(self.antal_tusendelar) * i128::from(self.apris_ore),
+            1000,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FakturaSummor {
+    pub netto: Ore,
+    pub moms: Ore,
+    pub total: Ore,
+    pub satser: Vec<(u8, Ore, Ore)>,
+}
+
+pub fn fakturasummor(rader: &[FakturaRad]) -> FakturaSummor {
+    let mut per_sats: BTreeMap<u8, Ore> = BTreeMap::new();
+    for r in rader {
+        *per_sats.entry(r.momssats as u8).or_insert(Ore::ZERO) += r.netto();
+    }
+    let mut satser = Vec::new();
+    let mut netto = Ore::ZERO;
+    let mut moms = Ore::ZERO;
+    for (&sats, &n) in per_sats.iter().rev() {
+        let m = tjanst::moms_pa(n, sats);
+        netto += n;
+        moms += m;
+        satser.push((sats, n, m));
+    }
+    FakturaSummor {
+        netto,
+        moms,
+        total: netto + moms,
+        satser,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NyFakturaRad {
+    pub beskrivning: String,
+    pub antal_tusendelar: i64,
+    pub enhet: String,
+    pub apris_ore: i64,
+    pub momssats: u8,
+    #[serde(default)]
+    pub extern_artikel_ref: String,
+}
+
+/// Skapar en kund.
+pub async fn skapa_kund(
+    db: &Db,
+    ctx: &ForetagCtx,
+    namn: &str,
+    adress: &str,
+    ort: &str,
+    orgnr: &str,
+) -> Result<Kund> {
+    if namn.trim().is_empty() {
+        return Err(Fel::regel("Ange kundens namn"));
+    }
+    let res = sqlx::query(
+        "INSERT INTO kund (foretag_id, namn, adress, ort, orgnr) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(namn.trim())
+    .bind(adress.trim())
+    .bind(ort.trim())
+    .bind(orgnr.trim())
+    .execute(db.pool())
+    .await?;
+    let k: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(db.pool())
+        .await?;
+    Ok(k)
+}
+
+/// Skapar ett fakturautkast med rader.
+pub async fn skapa_utkast(
+    db: &Db,
+    ctx: &ForetagCtx,
+    kund_id: i64,
+    betalningsvillkor: i64,
+    rader: &[NyFakturaRad],
+) -> Result<Faktura> {
+    if rader.is_empty() {
+        return Err(Fel::regel("Lägg till minst en fakturarad"));
+    }
+    let mut tx = db.begin_write().await?;
+    let _kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
+        .bind(kund_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
+
+    let res = sqlx::query(
+        "INSERT INTO faktura (foretag_id, kund_id, betalningsvillkor, skapad_av_id) VALUES (?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(kund_id)
+    .bind(betalningsvillkor)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let fid = res.last_insert_rowid();
+
+    for r in rader {
+        sqlx::query(
+            "INSERT INTO fakturarad (faktura_id, extern_artikel_ref, beskrivning, antal_tusendelar, enhet, apris_ore, momssats) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(fid)
+        .bind(&r.extern_artikel_ref)
+        .bind(r.beskrivning.trim())
+        .bind(r.antal_tusendelar)
+        .bind(r.enhet.trim())
+        .bind(r.apris_ore)
+        .bind(i64::from(r.momssats))
+        .execute(&mut *tx)
+        .await?;
+    }
+    let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ?")
+        .bind(fid)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(f)
+}
+
+/// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510 vid faktureringsmetoden.
+pub async fn utfarda(
+    db: &Db,
+    ctx: &ForetagCtx,
+    faktura_id: i64,
+    datum: NaiveDate,
+) -> Result<Faktura> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
+        .bind(faktura_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    if f.nummer.is_some() {
+        return Err(Fel::konflikt("Fakturan är redan utfärdad"));
+    }
+
+    let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+        .bind(f.kund_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rader: Vec<FakturaRad> =
+        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+            .bind(f.id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if rader.is_empty() {
+        return Err(Fel::regel("Fakturan saknar rader"));
+    }
+
+    let nummer = foretag.nasta_fakturanr;
+    sqlx::query("UPDATE foretag SET nasta_fakturanr = nasta_fakturanr + 1 WHERE id = ?")
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+
+    let forfallodatum = datum + Duration::days(f.betalningsvillkor);
+    let kopia = serde_json::json!({
+        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
+        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort }
+    });
+    let nu = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "UPDATE faktura SET nummer = ?, datum = ?, forfallodatum = ?, kopia = ?, utfardad = ? WHERE id = ?",
+    )
+    .bind(nummer)
+    .bind(datum.format("%Y-%m-%d").to_string())
+    .bind(forfallodatum.format("%Y-%m-%d").to_string())
+    .bind(kopia.to_string())
+    .bind(&nu)
+    .bind(f.id)
+    .execute(&mut *tx)
+    .await?;
+
+    let utfardad: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ?")
+        .bind(f.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Vid faktureringsmetoden bokförs kundfordran direkt mot 1510
+    if foretag.bokforingsmetod() == Metod::Faktura {
+        let summor = fakturasummor(&rader);
+        let mut vrader = vec![NyRad {
+            konto: kontoplan::KUNDFORDRAN,
+            ore: summor.total,
+        }];
+        for (sats, netto, moms) in summor.satser {
+            let (fk, mk) = kontoplan::forsaljningskonton(sats).unwrap_or((3004, 2611));
+            vrader.push(NyRad {
+                konto: fk,
+                ore: -netto,
+            });
+            if !moms.is_zero() {
+                vrader.push(NyRad {
+                    konto: mk,
+                    ore: -moms,
+                });
+            }
+        }
+        let ver = tjanst::bokfor(
+            db,
+            ctx,
+            &NyVerifikation {
+                datum,
+                text: format!("Faktura {nummer} till {}", kund.namn),
+                motpart: kund.namn.clone(),
+                hanvisning: format!("Faktura {nummer}"),
+                kalla: "utfardad".to_string(),
+                rader: vrader,
+                rattar_id: None,
+                i_last_period: false,
+            },
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
+        )
+        .bind(ver.verifikation.id)
+        .bind(utfardad.id)
+        .bind(ctx.actor.user_id)
+        .execute(db.pool())
+        .await?;
+    }
+
+    Ok(utfardad)
+}
+
+/// Genererar UsingQR-payload (för bankgiro/plusgiro) eller Swish-QR (endast 123-nummer) som SVG.
+pub fn betal_qr_svg(payload: &str) -> Result<String> {
+    let code = QrCode::new(payload.as_bytes())
+        .map_err(|e| Fel::regel(format!("Kunde inte skapa QR-kod: {e}")))?;
+    Ok(code.render::<qrcode::render::svg::Color>().build())
+}
+
+/// Bygger Swish-sträng för företagsnummer som börjar med 123.
+pub fn swish_payload(swish_nr: &str, belopp: Ore, meddelande: &str) -> Option<String> {
+    let digits: String = swish_nr.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !digits.starts_with("123") || digits.len() != 10 || belopp.raw() <= 0 {
+        return None;
+    }
+    Some(format!(
+        "C{digits};{};{};0",
+        belopp.decimal_str().replace('.', ","),
+        meddelande.chars().take(50).collect::<String>()
+    ))
+}

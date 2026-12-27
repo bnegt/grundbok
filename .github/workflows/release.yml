@@ -1,0 +1,31 @@
+name: Build & Test Grundbok
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p grundbok-server -p grundbok-mcp -p grundbok-migrate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grundbok-windows-x64
+          path: |
+            target/release/grundbok-server.exe
+            target/release/grundbok-mcp.exe
+            target/release/grundbok-migrate.exe

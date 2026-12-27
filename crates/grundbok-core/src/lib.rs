@@ -1,0 +1,35 @@
+//! Grundbok – fristående, typsäker bokföringsmotor i ren Rust.
+//!
+//! Innehåller inga beroenden till webbramverk (ingen Axum, ingen Django).
+
+pub mod arsbokslut;
+pub mod auth;
+pub mod avlasning;
+pub mod bank;
+pub mod bokslut;
+pub mod ctx;
+pub mod db;
+pub mod dokument;
+pub mod faktura;
+pub mod filstore;
+pub mod foretag;
+pub mod forslag;
+pub mod ink4;
+pub mod inventarier;
+pub mod kontoplan;
+pub mod oversikt;
+pub mod paket;
+pub mod pdf;
+pub mod planenlig;
+pub mod rapporter;
+pub mod reskontra;
+pub mod sie;
+pub mod tjanst;
+pub mod types;
+pub mod underlag;
+pub mod webhooks;
+
+pub use ctx::{Actor, ForetagCtx};
+pub use db::Db;
+pub use filstore::FileStore;
+pub use types::{Bolagsform, Fel, ForetagId, KontoNr, Metod, Ore, Result};

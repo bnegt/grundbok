@@ -1,0 +1,231 @@
+# Manual för Grundbok
+
+Den här manualen beskriver hur **Grundbok** är uppbyggt, hur du installerar och kör det (lokalt, som Linux-tjänst eller som fristående Windows-program), hur säkerheten och bokföringsreglerna fungerar, samt hur du kopplar in egna gränssnitt, Python/Django-projekt eller Claude (MCP).
+
+---
+
+## 1. Översikt: Så fungerar Grundbok
+
+Grundbok består av fyra delar i samma Rust-arbetsyta:
+
+| Komponent | Roll |
+|---|---|
+| `grundbok-core` | Själva bokföringsmotorn (ren Rust, inga webbberoenden). Hanterar verifikationer, konton, moms, fakturor, bank, inventarier, K1, INK4, SIE 4, PDF och BFL-skydd. |
+| `grundbok-server` | Fristående HTTP-tjänst (Axum) med OpenAPI 3.1 (`/openapi.json` och `/docs`), inloggning/API-nycklar, filuppladdning och idempotency. |
+| `grundbok-mcp` | Fristående MCP-server (stdio/JSON-RPC) så att AI-assistenter kan läsa bokföring och lämna förslag utan att kunna bokföra själva. |
+| `grundbok-migrate` | Engångsverktyg för att flytta befintlig bokföring och kvitton från en äldre Django/SQLite-databas (`db.sqlite3`). |
+
+### Grundprinciper
+- **Belopp i ören (`Ore(i64)`):** Inga flyttal används för pengar. Debet är plus (`+`) och kredit är minus (`-`). En verifikation måste alltid balansera (`summa == 0`).
+- **En väg in:** All bokföring passerar `tjanst::bokfor()`, som ger obruten nummerserie (`2026-A1`, `2026-A2` …), kräver motpart enligt 5 kap. 7 § BFL, kontrollerar låsta perioder och skriver till ändringsloggen i samma transaktion.
+- **Oföränderlig bokföring (BFL):** 23 databastriggers hindrar `UPDATE` och `DELETE` på bokförda verifikationer, verifikationsrader, utfärdade fakturor, händelselogg, ändringslogg, kopplingar, avstämningar, årsbokslut och systemdokumentation. Fel rättas alltid med en ny rättelseverifikation (`POST .../correct`).
+- **Provkör först:** Skrivande bokföringsanrop kan alltid testas med `?dry_run=true` innan något sparas.
+- **Idempotency:** Skickar en klient samma `Idempotency-Key`-header två gånger bokförs händelsen bara en gång.
+
+---
+
+## 2. Installation & Uppstart
+
+### Lokalt / utveckling (Linux, macOS, Windows med Rust)
+
+```bash
+# Bygg och kör tester
+cargo test --workspace
+
+# Starta tjänsten lokalt på 127.0.0.1:8100
+cargo run -p grundbok-server -- --local --data-dir ./data
+```
+
+Vid start skriver servern ut:
+- Adressen (`http://127.0.0.1:8100`)
+- OpenAPI-dokumentationen (`http://127.0.0.1:8100/docs`)
+- En kryptografiskt slumpad lokal start-token (`gb_local_...`) om inte miljövariabeln `GRUNDBOK_TOKEN` är satt.
+
+Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas automatiskt i `--data-dir`.
+
+### Drift som Linux-tjänst (`systemd`)
+
+1. Bygg release-binären:
+   ```bash
+   cargo build --release -p grundbok-server
+   sudo install -m 755 target/release/grundbok-server /usr/local/bin/grundbok-server
+   ```
+2. Skapa en miljöfil med en fast tjänstetoken (t.ex. 32 slumpade byte):
+   ```bash
+   sudo mkdir -p /etc/grundbok
+   echo "GRUNDBOK_TOKEN=gb_srv_$(openssl rand -hex 24)" | sudo tee /etc/grundbok/grundbok.env > /dev/null
+   sudo chmod 600 /etc/grundbok/grundbok.env
+   ```
+3. Installera och starta tjänsten med [packaging/linux/grundbok.service](../packaging/linux/grundbok.service):
+   ```bash
+   sudo cp packaging/linux/grundbok.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now grundbok.service
+   ```
+
+Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
+
+### Fristående Windows-installation
+
+1. Bygg på Windows (eller ladda ner artefakten från GitHub Actions i `.github/workflows/release.yml`):
+   ```powershell
+   cargo build --release -p grundbok-server
+   ```
+2. Paketera med **Inno Setup** och skriptet `packaging/windows/installer.iss` → skapar `dist/Grundbok-Setup-0.1.0.exe`.
+3. Slutanvändaren kör installeraren (ingen Python eller Rust behövs). All bokföringsdata sparas automatiskt i `%LOCALAPPDATA%\Grundbok\` och bevaras även vid avinstallation.
+
+---
+
+## 3. Säkerhet
+
+- **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och blockerar webbläsaranrop från främmande domäner (`Origin`-kontroll → HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
+- **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
+- **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma.
+- **AI-nycklar:** Anthropic-nyckeln hanteras via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
+- **Webhooks:** Alla utgående webhooks signeras med HMAC-SHA256 i headern `X-Grundbok-Signature: sha256=<hex>`.
+
+---
+
+## 4. Kom igång med HTTP-API:et
+
+Alla anrop mot `/api/v1/companies/{company_id}/...` kräver headern:
+```http
+Authorization: Bearer <din-token-eller-api-nyckel>
+```
+
+### Steg 1: Skapa användare och företag
+```bash
+# Skapa användare
+curl -s -X POST http://127.0.0.1:8100/api/v1/auth/users \
+  -H "Content-Type: application/json" \
+  -d '{"anvandarnamn":"anna","namn":"Anna Andersson","epost":"anna@example.se","losenord":"ett-starkt-losenord"}'
+
+# Skapa företag (form: enskild | hb | ab, metod: kontant | faktura)
+curl -s -X POST http://127.0.0.1:8100/api/v1/companies \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":1,"namn":"Exempel AB","orgnr":"559123-4567","form":"enskild","metod":"kontant","momsregistrerad":true,"momsperiod":"ar"}'
+```
+
+### Steg 2: Provkör och bokför en verifikation
+```bash
+# Provkör först (sparar inget)
+curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers?dry_run=true" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "datum": "2026-03-10",
+    "text": "Kontorsmaterial",
+    "motpart": "Kontorsbutiken AB",
+    "rader": [
+      {"konto": 6110, "ore": 8000},
+      {"konto": 2641, "ore": 2000},
+      {"konto": 1930, "ore": -10000}
+    ]
+  }'
+
+# Bokför skarpt med Idempotency-Key
+curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: order-2026-0001" \
+  -H "Content-Type: application/json" \
+  -d '{ ... }'
+```
+
+### Steg 3: Viktiga endpoints
+| Metod & Sökväg | Beskrivning |
+|---|---|
+| `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
+| `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
+| `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |
+| `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
+| `POST /api/v1/companies/{id}/receipts` | Ladda upp kvitto/leverantörsfaktura (multipart, SHA-256) |
+| `GET /api/v1/companies/{id}/overview` | Nyckeltalskort och månadsöversikt inkl. moms |
+| `GET /api/v1/companies/{id}/reports/income-statement` | Resultaträkning |
+| `GET /api/v1/companies/{id}/reports/balance-sheet` | Balansräkning |
+| `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
+| `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
+| `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
+| `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
+| `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB) |
+| `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
+| `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
+| `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |
+| `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
+| `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
+| `POST /api/v1/companies/{id}/webhooks` | Registrera signerad webhook (kräver `admin`) |
+| `GET /api/v1/companies/{id}/package` | Exportera komplett företagspaket + kvitton som `.zip` |
+
+Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för att provköra API:et grafiskt.
+
+---
+
+## 5. Använda från Python / Django
+
+Använd den beroendefria klienten i `clients/python/grundbok_client.py`:
+
+```python
+from grundbok_client import GrundbokClient
+
+client = GrundbokClient(
+    base_url="http://127.0.0.1:8100",
+    token="gb_srv_...",
+    company_id=1,
+)
+
+# Skicka med inloggad användare (X-Actor-Id / X-Actor-Name) så rätt person hamnar i ändringsloggen
+ver = client.book_voucher(
+    datum="2026-03-10",
+    text="Försäljning",
+    motpart="Kund AB",
+    rader=[
+        {"konto": 1930, "ore": 12500},
+        {"konto": 3001, "ore": -10000},
+        {"konto": 2611, "ore": -2500},
+    ],
+    actor_id=request.user.id,
+    actor_name=request.user.username,
+    idempotency_key=f"sale-{order.id}",
+)
+```
+
+---
+
+## 6. Koppla in Claude (MCP)
+
+`grundbok-mcp` ger en AI-assistent tillgång att läsa bokföringen (`visa_foretag`, `lista_verifikationer`, `visa_resultatrapport`) och lämna förslag (`foresla_verifikation`), men aldrig bokföra direkt:
+
+```bash
+GRUNDBOK_URL=http://127.0.0.1:8100 \
+GRUNDBOK_TOKEN=gb_... \
+GRUNDBOK_COMPANY_ID=1 \
+cargo run -p grundbok-mcp
+```
+
+---
+
+## 7. Migrera från en äldre Django/SQLite-databas
+
+`grundbok-migrate` öppnar alltid källdatabasen skrivskyddat (`read_only(true)`), bevarar alla ID:n och verifikationsnummer, verifierar SHA-256 på alla kvittofiler och aktiverar samtliga BFL-triggers efter importen:
+
+```bash
+# 1. Kör migreringen
+cargo run -p grundbok-migrate -- run \
+  --source-db /sökväg/till/db.sqlite3 \
+  --source-media /sökväg/till/media \
+  --target /sökväg/till/ny-datakatalog
+
+# 2. Verifiera 0 öres avvikelse och aktiva BFL-triggers
+cargo run -p grundbok-migrate -- verify \
+  --source-db /sökväg/till/db.sqlite3 \
+  --target /sökväg/till/ny-datakatalog
+```
+
+---
+
+## 8. Säkerhetskopiering (7-årsregeln i BFL)
+
+Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och med det sjunde året efter utgången av det kalenderår då räkenskapsåret avslutades.
+
+Säkerhetskopiera regelbundet:
+1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
+2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår och alla kvittofiler).

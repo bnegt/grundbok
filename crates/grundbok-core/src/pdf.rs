@@ -1,0 +1,232 @@
+//! Beroendefri ren-Rust PDF 1.4-generator med WinAnsi-kodning (åäöÅÄÖ) och vektor-QR-koder.
+
+use qrcode::QrCode;
+
+use crate::arsbokslut::ForenklatArsbokslut;
+use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
+use crate::foretag::Foretag;
+use crate::types::Result;
+
+/// Kodar UTF-8-text till PDF WinAnsiEncoding (ISO-8859-1 / CP1252 för svenska tecken) och escape:ar PDF-parenteser.
+fn pdf_str(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(b'(');
+    for ch in s.chars() {
+        let b = match ch {
+            '(' => {
+                out.extend_from_slice(b"\\(");
+                continue;
+            }
+            ')' => {
+                out.extend_from_slice(b"\\)");
+                continue;
+            }
+            '\\' => {
+                out.extend_from_slice(b"\\\\");
+                continue;
+            }
+            '\u{00a0}' => b' ',
+            '–' | '—' | '−' => b'-',
+            c if (c as u32) <= 0xFF => c as u8,
+            _ => b'?',
+        };
+        out.push(b);
+    }
+    out.push(b')');
+    out
+}
+
+/// Bygger en komplett en-sidig A4 PDF 1.4 ur ett content-stream.
+fn build_single_page_pdf(stream: &[u8]) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets = Vec::new();
+    let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+
+    push_obj(&mut pdf, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    push_obj(&mut pdf, &mut offsets, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+    );
+
+    let mut content_obj = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+    content_obj.extend_from_slice(stream);
+    content_obj.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, &mut offsets, 6, &content_obj);
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+struct PdfCanvas {
+    buf: Vec<u8>,
+}
+
+impl PdfCanvas {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn text(&mut self, font: &str, size: f32, x: f32, y: f32, text: &str) {
+        self.buf
+            .extend_from_slice(format!("BT /{font} {size:.1} Tf {x:.1} {y:.1} Td ").as_bytes());
+        self.buf.extend_from_slice(&pdf_str(text));
+        self.buf.extend_from_slice(b" Tj ET\n");
+    }
+
+    fn hline(&mut self, x1: f32, x2: f32, y: f32) {
+        self.buf
+            .extend_from_slice(format!("0.5 w {x1:.1} {y:.1} m {x2:.1} {y:.1} l S\n").as_bytes());
+    }
+
+    /// Ritar en skarp vektor-QR-kod på angiven plats (x, y = nedre vänstra hörnet).
+    fn qr(&mut self, payload: &str, x: f32, y: f32, size_pt: f32) {
+        let Ok(code) = QrCode::new(payload.as_bytes()) else {
+            return;
+        };
+        let width = code.width();
+        let cell = size_pt / width as f32;
+        self.buf.extend_from_slice(b"0 0 0 rg\n");
+        for row in 0..width {
+            for col in 0..width {
+                if code[(col, row)] == qrcode::Color::Dark {
+                    let rx = x + col as f32 * cell;
+                    let ry = y + (width - 1 - row) as f32 * cell;
+                    self.buf.extend_from_slice(
+                        format!("{rx:.2} {ry:.2} {cell:.2} {cell:.2} re f\n").as_bytes(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Genererar kundfaktura som PDF med rader, momssummering och valfri Swish-QR.
+pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[FakturaRad]) -> Result<Vec<u8>> {
+    let mut c = PdfCanvas::new();
+    let rubrik = match (faktura.krediterar_id.is_some(), faktura.nummer) {
+        (true, Some(n)) => format!("Kreditfaktura {n}"),
+        (false, Some(n)) => format!("Faktura {n}"),
+        (true, None) => "Kreditfaktura (utkast)".to_string(),
+        (false, None) => "Faktura (utkast)".to_string(),
+    };
+
+    c.text("F2", 18.0, 50.0, 790.0, &foretag.namn);
+    c.text("F2", 16.0, 380.0, 790.0, &rubrik);
+    c.text("F1", 10.0, 380.0, 770.0, &format!("Datum: {}", faktura.datum.as_deref().unwrap_or("-")));
+    c.text(
+        "F1",
+        10.0,
+        380.0,
+        756.0,
+        &format!("Förfallodatum: {}", faktura.forfallodatum.as_deref().unwrap_or("-")),
+    );
+
+    c.text("F2", 10.0, 50.0, 730.0, "Kund");
+    c.text("F1", 10.0, 50.0, 716.0, &kund.namn);
+    c.text("F1", 10.0, 50.0, 702.0, &kund.adress);
+    c.text("F1", 10.0, 50.0, 688.0, format!("{} {}", kund.postnr, kund.ort).trim());
+
+    let mut y = 640.0;
+    c.text("F2", 10.0, 50.0, y, "Beskrivning");
+    c.text("F2", 10.0, 340.0, y, "Antal");
+    c.text("F2", 10.0, 410.0, y, "Moms");
+    c.text("F2", 10.0, 470.0, y, "Belopp (kr)");
+    y -= 6.0;
+    c.hline(50.0, 545.0, y);
+    y -= 16.0;
+
+    for r in rader {
+        c.text("F1", 10.0, 50.0, y, &r.beskrivning);
+        let antal = format!("{:.2} {}", r.antal_tusendelar as f64 / 1000.0, r.enhet);
+        c.text("F1", 10.0, 340.0, y, antal.trim());
+        c.text("F1", 10.0, 410.0, y, &format!("{} %", r.momssats));
+        c.text("F1", 10.0, 470.0, y, &r.netto().kr());
+        y -= 16.0;
+    }
+
+    let summor = fakturasummor(rader);
+    y -= 6.0;
+    c.hline(340.0, 545.0, y);
+    y -= 16.0;
+    c.text("F1", 10.0, 340.0, y, "Netto:");
+    c.text("F1", 10.0, 470.0, y, &format!("{} kr", summor.netto.kr()));
+    y -= 15.0;
+    c.text("F1", 10.0, 340.0, y, "Moms:");
+    c.text("F1", 10.0, 470.0, y, &format!("{} kr", summor.moms.kr()));
+    y -= 17.0;
+    c.text("F2", 11.0, 340.0, y, "Att betala:");
+    c.text("F2", 11.0, 470.0, y, &format!("{} kr", summor.total.kr()));
+
+    // Valfri Swish-QR (endast för 123-företagsnummer)
+    if let Some(payload) = swish_payload(&foretag.swish, summor.total, &rubrik) {
+        c.text("F1", 9.0, 50.0, 165.0, "Betala med Swish:");
+        c.qr(&payload, 50.0, 75.0, 82.0);
+    }
+
+    // Sidfot
+    c.hline(50.0, 545.0, 60.0);
+    let fot = format!(
+        "{}  |  Org.nr: {}  |  BG: {}  |  {}",
+        foretag.namn,
+        foretag.orgnr,
+        foretag.bankgiro,
+        if foretag.f_skatt { "Godkänd för F-skatt" } else { "" }
+    );
+    c.text("F1", 8.5, 50.0, 45.0, &fot);
+
+    Ok(build_single_page_pdf(&c.buf))
+}
+
+/// Genererar förenklat årsbokslut (K1/NE) som PDF.
+pub fn arsbokslut_pdf(foretag: &Foretag, k1: &ForenklatArsbokslut) -> Result<Vec<u8>> {
+    let mut c = PdfCanvas::new();
+    c.text("F2", 16.0, 50.0, 790.0, &format!("Förenklat årsbokslut {}", k1.ar));
+    c.text("F1", 10.0, 50.0, 772.0, &format!("{} ({})", foretag.namn, foretag.orgnr));
+    c.hline(50.0, 545.0, 762.0);
+
+    let mut y = 740.0;
+    for (ruta, kr) in &k1.rutor {
+        if *kr == 0 {
+            continue;
+        }
+        c.text("F1", 10.0, 50.0, y, ruta);
+        c.text("F1", 10.0, 420.0, y, &format!("{kr} kr"));
+        y -= 15.0;
+        if y < 60.0 {
+            break;
+        }
+    }
+    Ok(build_single_page_pdf(&c.buf))
+}

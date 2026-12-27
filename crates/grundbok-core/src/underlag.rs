@@ -1,0 +1,204 @@
+//! Hantering av kvitton, leverantörsfakturor och bilagor (`underlag`).
+
+use chrono::{Datelike, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::filstore::{validera_bild, FileStore};
+use crate::kontoplan;
+use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
+use crate::types::{Fel, Ore, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Underlag {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub fil: String,
+    pub visning: String,
+    pub filnamn: String,
+    pub mime: String,
+    pub sha256: String,
+    pub skapad: String,
+    pub skapad_av_id: i64,
+    pub status: String,
+    pub forsok: i64,
+    pub leverantor: String,
+    pub datum: Option<String>,
+    pub forfallodatum: Option<String>,
+    pub total_ore: Option<i64>,
+    pub moms_ore: i64,
+    pub valuta: String,
+    pub konto_id: Option<i64>,
+    pub betalt_med: String,
+    pub bankkonto_id: Option<i64>,
+    pub delagare_id: Option<i64>,
+    pub utlagg_av_id: Option<i64>,
+    pub omvand: String,
+    pub beskrivning: String,
+    pub egna_rader: Option<String>,
+    pub tolkning: Option<String>,
+    pub varningar: String,
+}
+
+/// Laddar upp ett nytt underlag (kvitto eller leverantörsfaktura) med SHA-256-kontroll.
+pub async fn spara(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    filnamn: &str,
+    mime: &str,
+    data: &[u8],
+) -> Result<Underlag> {
+    if data.is_empty() {
+        return Err(Fel::regel("Filen är tom"));
+    }
+    if mime.starts_with("image/") {
+        validera_bild(data)?;
+    }
+
+    let sha = FileStore::sha256_hex(data);
+    let finns: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM underlag WHERE foretag_id = ? AND sha256 = ? LIMIT 1")
+            .bind(ctx.id())
+            .bind(&sha)
+            .fetch_optional(db.pool())
+            .await?;
+    if finns.is_some() {
+        return Err(Fel::konflikt("Den här filen är redan uppladdad"));
+    }
+
+    let nu = Utc::now().date_naive();
+    let safe_name = FileStore::sanitize_filename(filnamn);
+    let rel_path = format!(
+        "{}/underlag/{}/{:02}/{}_{}",
+        ctx.id(),
+        nu.year(),
+        nu.month(),
+        &sha[..12],
+        safe_name
+    );
+    let sparad = store.write_atomic(&rel_path, data)?;
+
+    let mut tx = db.begin_write().await?;
+    let res = sqlx::query(
+        "INSERT INTO underlag (foretag_id, fil, filnamn, mime, sha256, skapad_av_id, status) \
+         VALUES (?, ?, ?, ?, ?, ?, 'ny')",
+    )
+    .bind(ctx.id())
+    .bind(&sparad.rel_path)
+    .bind(filnamn.chars().take(200).collect::<String>())
+    .bind(mime.chars().take(40).collect::<String>())
+    .bind(&sparad.sha256)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let id = res.last_insert_rowid();
+
+    let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ?")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Underlag",
+        u.id,
+        "ny",
+        &u.filnamn,
+        &serde_json::json!({"filnamn": u.filnamn}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(u)
+}
+
+/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
+#[allow(clippy::too_many_arguments)]
+pub async fn bokfor_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    leverantor: &str,
+    text: &str,
+    kostnadskonto: u16,
+    total_ore: Ore,
+    moms_ore: Ore,
+    motkonto: Option<u16>,
+) -> Result<VerifikationMedRader> {
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    if u.status == "bokford" {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    if total_ore.raw() <= 0 {
+        return Err(Fel::regel("Beloppet måste vara större än noll"));
+    }
+    if moms_ore.raw() < 0 || moms_ore.raw() >= total_ore.raw() {
+        return Err(Fel::regel("Ogiltigt momsbelopp"));
+    }
+
+    let netto = total_ore - moms_ore;
+    let mot = motkonto.unwrap_or(kontoplan::BANK);
+    let mut rader = vec![NyRad {
+        konto: kostnadskonto,
+        ore: netto,
+    }];
+    if !moms_ore.is_zero() {
+        rader.push(NyRad {
+            konto: kontoplan::INGAENDE_MOMS,
+            ore: moms_ore,
+        });
+    }
+    rader.push(NyRad {
+        konto: mot,
+        ore: -total_ore,
+    });
+
+    let ver = tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum,
+            text: text.to_string(),
+            motpart: leverantor.to_string(),
+            hanvisning: u.filnamn.clone(),
+            kalla: "kvitto".to_string(),
+            rader,
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await?;
+
+    let mut tx = db.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
+    )
+    .bind(ver.verifikation.id)
+    .bind(u.id)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = ?, total_ore = ?, moms_ore = ?, konto_id = ? \
+         WHERE id = ?",
+    )
+    .bind(leverantor.trim())
+    .bind(datum.format("%Y-%m-%d").to_string())
+    .bind(total_ore.raw())
+    .bind(moms_ore.raw())
+    .bind(i64::from(kostnadskonto))
+    .bind(u.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ver)
+}

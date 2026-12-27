@@ -1,0 +1,303 @@
+//! Bankimport (CSV och inklistrad text), standardregler, matchning och bankavstämning.
+
+use chrono::NaiveDate;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::FromRow;
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::filstore::FileStore;
+use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
+use crate::types::{Fel, Ore, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Banktransaktion {
+    pub id: i64,
+    pub imp_id: i64,
+    pub datum: String,
+    pub text: String,
+    pub ore: i64,
+    pub saldo_ore: Option<i64>,
+    pub nyckel: String,
+    pub status: String,
+    pub verifikation_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Regel {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub innehaller: String,
+    pub riktning: String,
+    pub konto_id: i64,
+    pub namn: String,
+    pub motpart: String,
+    pub ore: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Avstamning {
+    pub id: i64,
+    pub foretag_id: i64,
+    pub ar_id: i64,
+    pub konto_id: i64,
+    pub datum: String,
+    pub bank_ore: i64,
+    pub bokfort_ore: i64,
+    pub forklaring: String,
+    pub skapad: String,
+    pub skapad_av_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImporteradRad {
+    pub datum: NaiveDate,
+    pub text: String,
+    pub ore: Ore,
+    pub saldo_ore: Option<Ore>,
+}
+
+fn radnyckel(foretag_id: i64, konto: u16, r: &ImporteradRad, ordning: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(format!(
+        "{foretag_id}:{konto}:{}:{}:{}:{ordning}",
+        r.datum.format("%Y-%m-%d"),
+        r.text.trim().to_lowercase(),
+        r.ore.raw()
+    ));
+    hex::encode(h.finalize())
+}
+
+/// Tolkar en bank-CSV med valfri avgränsare (`;` eller `,`) och angivna kolumnindex.
+pub fn tolka_csv(
+    data: &[u8],
+    delimiter: u8,
+    datum_col: usize,
+    text_col: usize,
+    belopp_col: usize,
+    saldo_col: Option<usize>,
+) -> Result<Vec<ImporteradRad>> {
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_reader(data);
+    let mut rader = Vec::new();
+    for (idx, rec) in rdr.records().enumerate() {
+        let rec = rec.map_err(|e| Fel::regel(format!("Rad {} i filen: {e}", idx + 2)))?;
+        let d_raw = rec.get(datum_col).unwrap_or("").trim();
+        let t_raw = rec.get(text_col).unwrap_or("").trim();
+        let b_raw = rec.get(belopp_col).unwrap_or("").trim();
+        if d_raw.is_empty() && b_raw.is_empty() {
+            continue;
+        }
+        let datum = NaiveDate::parse_from_str(d_raw, "%Y-%m-%d")
+            .map_err(|_| Fel::regel(format!("Rad {}: ogiltigt datum '{d_raw}'", idx + 2)))?;
+        let ore = Ore::parse_kr(b_raw)?;
+        let saldo_ore = match saldo_col.and_then(|c| rec.get(c)).map(str::trim) {
+            Some(s) if !s.is_empty() => Some(Ore::parse_kr(s)?),
+            _ => None,
+        };
+        rader.push(ImporteradRad {
+            datum,
+            text: t_raw.to_string(),
+            ore,
+            saldo_ore,
+        });
+    }
+    Ok(rader)
+}
+
+/// Tolkar inklistrad banktext (tabb-separerade rader `ÅÅÅÅ-MM-DD \t Text \t Belopp [\t Saldo]`).
+pub fn tolka_klistrad(text: &str) -> Result<Vec<ImporteradRad>> {
+    let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\s\u{00a0}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\s\u{00a0}]*[,.]\d{2}))?$")
+        .expect("giltigt regex");
+    let mut ut = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(cap) = re.captures(l) {
+            let datum = NaiveDate::parse_from_str(&cap[1], "%Y-%m-%d")
+                .map_err(|_| Fel::regel(format!("Ogiltigt datum: {}", &cap[1])))?;
+            let beskrivning = cap[2].trim().to_string();
+            let ore = Ore::parse_kr(&cap[3])?;
+            let saldo_ore = cap.get(4).map(|m| Ore::parse_kr(m.as_str())).transpose()?;
+            ut.push(ImporteradRad {
+                datum,
+                text: beskrivning,
+                ore,
+                saldo_ore,
+            });
+        }
+    }
+    if ut.is_empty() {
+        return Err(Fel::regel("Hittade inga giltiga bankrader i den inklistrade texten"));
+    }
+    Ok(ut)
+}
+
+/// Sparar importerade bankrader i databasen med dubblettskydd på `nyckel`.
+#[allow(clippy::too_many_arguments)]
+pub async fn spara_bankimport(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    filnamn: &str,
+    konto: u16,
+    raw_data: &[u8],
+    rader: &[ImporteradRad],
+    inklistrad: bool,
+) -> Result<(i64, usize, usize)> {
+    let sha = FileStore::sha256_hex(raw_data);
+    let rel = format!(
+        "{}/bank/{}_{}",
+        ctx.id(),
+        &sha[..12],
+        FileStore::sanitize_filename(filnamn)
+    );
+    let sparad = store.write_atomic(&rel, raw_data)?;
+
+    let mut tx = db.begin_write().await?;
+    let imp_res = sqlx::query(
+        "INSERT INTO bankimport (foretag_id, fil, filnamn, konto_id, klar, inklistrad, skapad_av_id) \
+         VALUES (?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(&sparad.rel_path)
+    .bind(filnamn)
+    .bind(i64::from(konto))
+    .bind(i64::from(inklistrad))
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let imp_id = imp_res.last_insert_rowid();
+
+    let mut nya = 0usize;
+    let mut dubb = 0usize;
+    for (idx, r) in rader.iter().enumerate() {
+        let nyckel = radnyckel(ctx.id(), konto, r, idx);
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO banktransaktion (imp_id, datum, text, ore, saldo_ore, nyckel, status) \
+             VALUES (?, ?, ?, ?, ?, ?, 'ny')",
+        )
+        .bind(imp_id)
+        .bind(r.datum.format("%Y-%m-%d").to_string())
+        .bind(&r.text)
+        .bind(r.ore.raw())
+        .bind(r.saldo_ore.map(|o| o.raw()))
+        .bind(&nyckel)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            nya += 1;
+        } else {
+            dubb += 1;
+        }
+    }
+
+    sqlx::query("UPDATE bankimport SET antal_nya = ?, antal_dubbletter = ? WHERE id = ?")
+        .bind(nya as i64)
+        .bind(dubb as i64)
+        .bind(imp_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((imp_id, nya, dubb))
+}
+
+/// Bokför en bankrad mot ett motkonto.
+pub async fn bokfor_bankrad(
+    db: &Db,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+    motkonto: u16,
+    text: Option<&str>,
+    motpart: &str,
+) -> Result<VerifikationMedRader> {
+    let (rad, bankkonto_id): (Banktransaktion, i64) = {
+        let r: Banktransaktion = sqlx::query_as(
+            "SELECT t.* FROM banktransaktion t \
+             JOIN bankimport i ON i.id = t.imp_id \
+             WHERE t.id = ? AND i.foretag_id = ?",
+        )
+        .bind(bankrad_id)
+        .bind(ctx.id())
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
+        let (bk,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
+            .bind(r.imp_id)
+            .fetch_one(db.pool())
+            .await?;
+        (r, bk)
+    };
+    if rad.status != "ny" {
+        return Err(Fel::konflikt("Bankraden är redan hanterad"));
+    }
+    let datum = NaiveDate::parse_from_str(&rad.datum, "%Y-%m-%d")
+        .map_err(|_| Fel::regel("Ogiltigt bankdatum"))?;
+    let ver = tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum,
+            text: text.unwrap_or(&rad.text).to_string(),
+            motpart: motpart.to_string(),
+            hanvisning: format!("Bankrad #{}", rad.id),
+            kalla: "bank".to_string(),
+            rader: vec![
+                NyRad {
+                    konto: bankkonto_id as u16,
+                    ore: Ore(rad.ore),
+                },
+                NyRad {
+                    konto: motkonto,
+                    ore: Ore(-rad.ore),
+                },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await?;
+
+    sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")
+        .bind(ver.verifikation.id)
+        .bind(rad.id)
+        .execute(db.pool())
+        .await?;
+    Ok(ver)
+}
+
+/// Registrerar en bankavstämning (låst av BFL-trigger efter skapande).
+#[allow(clippy::too_many_arguments)]
+pub async fn skapa_avstamning(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+    konto: u16,
+    datum: NaiveDate,
+    bank_ore: Ore,
+    bokfort_ore: Ore,
+    forklaring: &str,
+) -> Result<Avstamning> {
+    let res = sqlx::query(
+        "INSERT INTO avstamning (foretag_id, ar_id, konto_id, datum, bank_ore, bokfort_ore, forklaring, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(ar_id)
+    .bind(i64::from(konto))
+    .bind(datum.format("%Y-%m-%d").to_string())
+    .bind(bank_ore.raw())
+    .bind(bokfort_ore.raw())
+    .bind(forklaring.trim())
+    .bind(ctx.actor.user_id)
+    .execute(db.pool())
+    .await?;
+    let avst: Avstamning = sqlx::query_as("SELECT * FROM avstamning WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(db.pool())
+        .await?;
+    Ok(avst)
+}

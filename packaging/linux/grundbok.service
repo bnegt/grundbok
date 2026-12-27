@@ -1,0 +1,25 @@
+[Unit]
+Description=Grundbok – fristående bokföringstjänst
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=grundbok
+EnvironmentFile=-/etc/grundbok/grundbok.env
+ExecStart=/usr/local/bin/grundbok-server --local --bind 127.0.0.1:8100 --data-dir /var/lib/grundbok
+Restart=on-failure
+RestartSec=3
+
+# Säkerhetshärdning
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/grundbok
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

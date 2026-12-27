@@ -1,0 +1,635 @@
+//! Bokföringens kärnregler: `bokfor()` är enda vägen in för nya verifikationer.
+
+use std::collections::BTreeMap;
+
+use chrono::{NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::foretag::{alla_konton, ar_for_tx, hamta_foretag, Konto, Rakenskapsar};
+use crate::kontoplan;
+use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
+
+/// 5 kap. 7 § BFL kräver motpart. Interna bokslutsposter använder denna konvention.
+pub const INTERN: &str = "Internt, ingen motpart";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NyRad {
+    pub konto: u16,
+    pub ore: Ore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NyVerifikation {
+    pub datum: NaiveDate,
+    pub text: String,
+    pub motpart: String,
+    pub hanvisning: String,
+    pub kalla: String,
+    pub rader: Vec<NyRad>,
+    pub rattar_id: Option<i64>,
+    pub i_last_period: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Verifikation {
+    pub id: i64,
+    pub ar_id: i64,
+    pub serie: String,
+    pub nummer: i64,
+    pub datum: String,
+    pub text: String,
+    pub motpart: String,
+    pub hanvisning: String,
+    pub kalla: String,
+    pub rattar_id: Option<i64>,
+    pub skapad: String,
+    pub skapad_av_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct VerifikationRad {
+    pub id: i64,
+    pub verifikation_id: i64,
+    pub konto_id: i64,
+    pub ore: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifikationMedRader {
+    pub verifikation: Verifikation,
+    pub ar_etikett: String,
+    pub nr: String,
+    pub omslutning: Ore,
+    pub rader: Vec<VerifikationRad>,
+}
+
+/// Förhandsgranskning vid provkörning (`provkor()`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvkorResultat {
+    pub datum: NaiveDate,
+    pub text: String,
+    pub motpart: String,
+    pub kalla: String,
+    pub omslutning: Ore,
+    pub rader: Vec<ProvkorRad>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvkorRad {
+    pub konto: u16,
+    pub kontonamn: String,
+    pub ore: Ore,
+}
+
+fn ar_momsneutral(konton: &BTreeMap<u16, Konto>, nummer: &[u16]) -> bool {
+    !nummer.iter().any(|&n| {
+        konton.get(&n).is_some_and(|k| !k.momskod.is_empty())
+            || matches!(n, kontoplan::MOMSKONTO | 1650 | kontoplan::SKATTEKONTO)
+            || (2600..=2699).contains(&n)
+            || (1900..=1999).contains(&n)
+    })
+}
+
+fn validera_indata(
+    indata: &NyVerifikation,
+    konton: &BTreeMap<u16, Konto>,
+) -> Result<Vec<NyRad>> {
+    let text = indata.text.trim();
+    if text.is_empty() {
+        return Err(Fel::regel("Skriv vad verifikationen gäller"));
+    }
+    let rader: Vec<NyRad> = indata
+        .rader
+        .iter()
+        .filter(|r| !r.ore.is_zero())
+        .cloned()
+        .collect();
+    if rader.len() < 2 {
+        return Err(Fel::regel("En verifikation behöver minst två rader med belopp"));
+    }
+    if indata.motpart.trim().is_empty() {
+        return Err(Fel::regel(
+            "Fyll i motpart: vem affärshändelsen gäller med. Det krävs av bokföringslagen.",
+        ));
+    }
+    let summa: Ore = rader.iter().map(|r| r.ore).sum();
+    if !summa.is_zero() {
+        return Err(Fel::regel(format!(
+            "Debet och kredit är inte lika. Det skiljer {} kr.",
+            summa.abs().kr()
+        )));
+    }
+    if indata.datum > Utc::now().date_naive() {
+        return Err(Fel::regel("Datumet ligger i framtiden"));
+    }
+    for r in &rader {
+        let Some(k) = konton.get(&r.konto) else {
+            return Err(Fel::regel(format!(
+                "Konto {} finns inte i kontoplanen",
+                r.konto
+            )));
+        };
+        if !k.aktiv && indata.rattar_id.is_none() {
+            return Err(Fel::regel(format!("Konto {} är avstängt", r.konto)));
+        }
+    }
+    Ok(rader)
+}
+
+/// Provkör en verifikation utan att spara något i databasen (Princip #5).
+pub async fn provkor(
+    db: &Db,
+    ctx: &ForetagCtx,
+    indata: &NyVerifikation,
+) -> Result<ProvkorResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let rader = validera_indata(indata, &konton)?;
+    let omslutning = rader
+        .iter()
+        .filter(|r| r.ore.raw() > 0)
+        .map(|r| r.ore)
+        .sum();
+    let prov_rader = rader
+        .into_iter()
+        .map(|r| ProvkorRad {
+            konto: r.konto,
+            kontonamn: konton
+                .get(&r.konto)
+                .map(|k| k.namn.clone())
+                .unwrap_or_default(),
+            ore: r.ore,
+        })
+        .collect();
+    Ok(ProvkorResultat {
+        datum: indata.datum,
+        text: indata.text.trim().to_string(),
+        motpart: indata.motpart.trim().to_string(),
+        kalla: indata.kalla.clone(),
+        omslutning,
+        rader: prov_rader,
+    })
+}
+
+/// Skapar en verifikation i obruten nummerserie (enda vägen in – Princip #2).
+pub async fn bokfor(
+    db: &Db,
+    ctx: &ForetagCtx,
+    indata: &NyVerifikation,
+) -> Result<VerifikationMedRader> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let rader = validera_indata(indata, &konton)?;
+
+    let mut tx = db.begin_write().await?;
+    let ar = ar_for_tx(&mut tx, ctx.id(), indata.datum).await?;
+    if ar.stangt {
+        return Err(Fel::regel(format!(
+            "Räkenskapsåret {} är avslutat",
+            ar.etikett()
+        )));
+    }
+
+    let ar_slut = ar.slut_date()?;
+    let kontonr: Vec<u16> = rader.iter().map(|r| r.konto).collect();
+    let bokslut_ok = (indata.i_last_period
+        || (indata.kalla == "bokslut" && indata.datum == ar_slut))
+        && ar_momsneutral(&konton, &kontonr);
+    if let Some(ref last_str) = ar.last_till {
+        let last = NaiveDate::parse_from_str(last_str, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt låsdatum"))?;
+        if indata.datum <= last && !(indata.kalla == "avskrivning" || bokslut_ok) {
+            return Err(Fel::regel(format!(
+                "Perioden till och med {last_str} är låst. Välj ett senare datum."
+            )));
+        }
+    }
+
+    // Räkna upp verifikationsnummer atomärt under skrivlås
+    let nummer = ar.nasta_vernr;
+    sqlx::query("UPDATE rakenskapsar SET nasta_vernr = nasta_vernr + 1 WHERE id = ?")
+        .bind(ar.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let text: String = indata.text.trim().chars().take(200).collect();
+    let motpart: String = indata.motpart.trim().chars().take(120).collect();
+    let hanvisning: String = indata.hanvisning.trim().chars().take(200).collect();
+
+    let res = sqlx::query(
+        "INSERT INTO verifikation (ar_id, serie, nummer, datum, text, motpart, hanvisning, kalla, rattar_id, skapad_av_id) \
+         VALUES (?, 'A', ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ar.id)
+    .bind(nummer)
+    .bind(indata.datum.format("%Y-%m-%d").to_string())
+    .bind(&text)
+    .bind(&motpart)
+    .bind(&hanvisning)
+    .bind(&indata.kalla)
+    .bind(indata.rattar_id)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let ver_id = res.last_insert_rowid();
+
+    let mut sparade_rader = Vec::with_capacity(rader.len());
+    for r in &rader {
+        let r_res = sqlx::query(
+            "INSERT INTO verifikationrad (verifikation_id, konto_id, ore) VALUES (?, ?, ?)",
+        )
+        .bind(ver_id)
+        .bind(i64::from(r.konto))
+        .bind(r.ore.raw())
+        .execute(&mut *tx)
+        .await?;
+        sparade_rader.push(VerifikationRad {
+            id: r_res.last_insert_rowid(),
+            verifikation_id: ver_id,
+            konto_id: i64::from(r.konto),
+            ore: r.ore.raw(),
+        });
+    }
+
+    let ver: Verifikation = sqlx::query_as("SELECT * FROM verifikation WHERE id = ?")
+        .bind(ver_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Verifikation",
+        ver.id,
+        "ny",
+        &format!("{nr} {}", ver.text),
+        &serde_json::json!({}),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    let omslutning = sparade_rader
+        .iter()
+        .filter(|r| r.ore > 0)
+        .map(|r| Ore(r.ore))
+        .sum();
+    Ok(VerifikationMedRader {
+        verifikation: ver,
+        ar_etikett: ar.etikett(),
+        nr,
+        omslutning,
+        rader: sparade_rader,
+    })
+}
+
+/// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
+pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
+    match ver.kalla.as_str() {
+        "moms" => {
+            return Ok(Some(
+                "Återkalla momsperioden i stället, under Rapporter → Moms.".to_string(),
+            ))
+        }
+        "arsavslut" => return Ok(Some("Årsavslutet kan inte rättas.".to_string())),
+        "utfardad" => {
+            return Ok(Some(
+                "En utfärdad faktura rättas med en kreditfaktura.".to_string(),
+            ))
+        }
+        _ => {}
+    }
+    if ver.rattar_id.is_some() {
+        return Ok(Some(
+            "Det här är redan en rättelse. Bokför en ny verifikation i stället.".to_string(),
+        ));
+    }
+    let redan: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
+            .bind(ver.id)
+            .fetch_optional(db.pool())
+            .await?;
+    if redan.is_some() {
+        return Ok(Some("Verifikationen är redan rättad.".to_string()));
+    }
+    Ok(None)
+}
+
+/// Rättar en verifikation genom att skapa en vändande verifikation (och valfritt en ny ersättande).
+pub async fn ratta(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ver_id: i64,
+    datum: Option<NaiveDate>,
+    nya_rader: Option<Vec<NyRad>>,
+    ny_text: Option<String>,
+) -> Result<(VerifikationMedRader, Option<VerifikationMedRader>)> {
+    let ver: Verifikation = sqlx::query_as(
+        "SELECT v.* FROM verifikation v \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE v.id = ? AND a.foretag_id = ?",
+    )
+    .bind(ver_id)
+    .bind(ctx.id())
+    .fetch_optional(db.pool())
+    .await?
+    .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
+
+    if let Some(hinder) = kan_rattas(db, &ver).await? {
+        return Err(Fel::regel(hinder));
+    }
+
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(ver.ar_id)
+        .fetch_one(db.pool())
+        .await?;
+    let ver_datum = NaiveDate::parse_from_str(&ver.datum, "%Y-%m-%d")
+        .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+    let ratt_datum = datum.unwrap_or_else(|| Utc::now().date_naive());
+    if ratt_datum < ver_datum {
+        return Err(Fel::regel(
+            "Rättelsen kan inte ha tidigare datum än verifikationen den rättar",
+        ));
+    }
+
+    let gamla_rader: Vec<VerifikationRad> =
+        sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id")
+            .bind(ver.id)
+            .fetch_all(db.pool())
+            .await?;
+
+    let ver_nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
+    let motpart = if ver.motpart.is_empty() {
+        INTERN.to_string()
+    } else {
+        ver.motpart.clone()
+    };
+
+    let vandning = bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: ratt_datum,
+            text: format!("Rättelse av {ver_nr}: {}", ver.text),
+            motpart: motpart.clone(),
+            hanvisning: format!("Rättar {ver_nr}"),
+            kalla: "rattelse".to_string(),
+            rader: gamla_rader
+                .iter()
+                .map(|r| NyRad {
+                    konto: r.konto_id as u16,
+                    ore: Ore(-r.ore),
+                })
+                .collect(),
+            rattar_id: Some(ver.id),
+            i_last_period: false,
+        },
+    )
+    .await?;
+
+    let ny = if let Some(rader) = nya_rader {
+        let ersatt = bokfor(
+            db,
+            ctx,
+            &NyVerifikation {
+                datum: ratt_datum,
+                text: ny_text.unwrap_or_else(|| ver.text.clone()),
+                motpart,
+                hanvisning: format!("Ersätter {ver_nr}. {}", ver.hanvisning)
+                    .trim()
+                    .to_string(),
+                kalla: ver.kalla.clone(),
+                rader,
+                rattar_id: None,
+                i_last_period: false,
+            },
+        )
+        .await?;
+        Some(ersatt)
+    } else {
+        None
+    };
+
+    // Makulera aktiva kopplingar på den rättade verifikationen
+    sqlx::query("UPDATE koppling SET makulerad = 1 WHERE verifikation_id = ? AND makulerad = 0")
+        .bind(ver.id)
+        .execute(db.pool())
+        .await?;
+
+    Ok((vandning, ny))
+}
+
+/// Summerar rörelser per konto under ett räkenskapsår (valfritt filtrerat på datum och källor).
+pub async fn rorelser(
+    db: &Db,
+    ar_id: i64,
+    fran: Option<NaiveDate>,
+    tom: Option<NaiveDate>,
+    utom_arsavslut: bool,
+) -> Result<BTreeMap<u16, Ore>> {
+    let mut sql = String::from(
+        "SELECT r.konto_id, SUM(r.ore) as s \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ?",
+    );
+    if fran.is_some() {
+        sql.push_str(" AND v.datum >= ?");
+    }
+    if tom.is_some() {
+        sql.push_str(" AND v.datum <= ?");
+    }
+    if utom_arsavslut {
+        sql.push_str(" AND v.kalla <> 'arsavslut'");
+    }
+    sql.push_str(" GROUP BY r.konto_id HAVING s <> 0");
+
+    let mut q = sqlx::query_as::<_, (i64, i64)>(&sql).bind(ar_id);
+    if let Some(f) = fran {
+        q = q.bind(f.format("%Y-%m-%d").to_string());
+    }
+    if let Some(t) = tom {
+        q = q.bind(t.format("%Y-%m-%d").to_string());
+    }
+    let rows = q.fetch_all(db.pool()).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(k, s)| (k as u16, Ore(s)))
+        .collect())
+}
+
+/// Föregående räkenskapsår (slutar dagen före `ar.start`).
+pub async fn foregaende_ar(db: &Db, ar: &Rakenskapsar) -> Result<Option<Rakenskapsar>> {
+    let fore_slut = (ar.start_date()? - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let res = sqlx::query_as::<_, Rakenskapsar>(
+        "SELECT * FROM rakenskapsar WHERE foretag_id = ? AND slut = ? LIMIT 1",
+    )
+    .bind(ar.foretag_id)
+    .bind(fore_slut)
+    .fetch_optional(db.pool())
+    .await?;
+    Ok(res)
+}
+
+/// Ingående balans för ett räkenskapsår (från `ingaendebalans` första året, annars från föregående års UB).
+pub async fn ingaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> {
+    // Iterativ kedja bakåt för att undvika rekursiv async fn
+    let mut kedja = vec![ar.clone()];
+    while let Some(fore) = foregaende_ar(db, kedja.last().unwrap()).await? {
+        kedja.push(fore);
+    }
+    kedja.reverse();
+
+    let foretag = hamta_foretag(db, ar.foretag_id).await?;
+    let mut ib: BTreeMap<u16, Ore> = BTreeMap::new();
+
+    for (idx, a) in kedja.iter().enumerate() {
+        if idx == 0 {
+            let rows: Vec<(i64, i64)> =
+                sqlx::query_as("SELECT konto_id, ore FROM ingaendebalans WHERE ar_id = ? AND ore <> 0")
+                    .bind(a.id)
+                    .fetch_all(db.pool())
+                    .await?;
+            for (k, o) in rows {
+                ib.insert(k as u16, Ore(o));
+            }
+        } else {
+            let fore = &kedja[idx - 1];
+            let ror = rorelser(db, fore.id, None, None, false).await?;
+            let mut ub = ib.clone();
+            for (&k, &o) in &ror {
+                if k < 3000 {
+                    *ub.entry(k).or_insert(Ore::ZERO) += o;
+                }
+            }
+            let kvar: Ore = ror
+                .iter()
+                .filter(|(&k, _)| k >= 3000)
+                .map(|(_, &o)| o)
+                .sum();
+            let mut ny_ib: BTreeMap<u16, Ore> = BTreeMap::new();
+            for (k, o) in ub {
+                if o.is_zero() {
+                    continue;
+                }
+                let mal = kapitalkonto(k, foretag.bolagsform());
+                *ny_ib.entry(mal).or_insert(Ore::ZERO) += o;
+            }
+            if !kvar.is_zero() {
+                let mal = match foretag.bolagsform() {
+                    Bolagsform::Ab => kontoplan::FOREGAENDE_RESULTAT,
+                    Bolagsform::Enskild | Bolagsform::Hb => kontoplan::EGET_KAPITAL,
+                };
+                *ny_ib.entry(mal).or_insert(Ore::ZERO) += kvar;
+            }
+            ny_ib.retain(|_, v| !v.is_zero());
+            ib = ny_ib;
+        }
+    }
+    Ok(ib)
+}
+
+fn kapitalkonto(konto: u16, form: Bolagsform) -> u16 {
+    match form {
+        Bolagsform::Ab => {
+            if konto == kontoplan::ARETS_RESULTAT_AB {
+                kontoplan::FOREGAENDE_RESULTAT
+            } else {
+                konto
+            }
+        }
+        Bolagsform::Enskild | Bolagsform::Hb => {
+            if (2010..=2049).contains(&konto) {
+                (konto / 10) * 10
+            } else {
+                konto
+            }
+        }
+    }
+}
+
+/// Utgående balans för balanskonton (1000–2999).
+pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> {
+    let mut ut = ingaende(db, ar).await?;
+    for (k, o) in rorelser(db, ar.id, None, None, false).await? {
+        if k < 3000 {
+            *ut.entry(k).or_insert(Ore::ZERO) += o;
+        }
+    }
+    ut.retain(|_, v| !v.is_zero());
+    Ok(ut)
+}
+
+/// Årets resultat som det är bokfört (vinst är minus, före årsavslut).
+pub async fn resultat(db: &Db, ar_id: i64) -> Result<Ore> {
+    let ror = rorelser(db, ar_id, None, None, true).await?;
+    Ok(ror
+        .into_iter()
+        .filter(|(k, _)| *k >= 3000)
+        .map(|(_, o)| o)
+        .sum())
+}
+
+/// Beräknar momsdeklarationens rutor (i hela kronor, avrundade enligt Skatteverket) för en period.
+pub async fn momsrutor(
+    db: &Db,
+    foretag_id: i64,
+    fran: NaiveDate,
+    tom: NaiveDate,
+) -> Result<BTreeMap<String, i64>> {
+    let konton = alla_konton(db, foretag_id).await?;
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT r.konto_id, SUM(r.ore) as s \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE a.foretag_id = ? AND v.datum >= ? AND v.datum <= ? AND v.kalla <> 'moms' \
+         GROUP BY r.konto_id",
+    )
+    .bind(foretag_id)
+    .bind(fran.format("%Y-%m-%d").to_string())
+    .bind(tom.format("%Y-%m-%d").to_string())
+    .fetch_all(db.pool())
+    .await?;
+
+    let mut ore_per_ruta: BTreeMap<String, i64> = BTreeMap::new();
+    for (konto_id, summa) in rows {
+        if let Some(k) = konton.get(&(konto_id as u16)) {
+            if !k.momskod.is_empty() {
+                let tecken = if kontoplan::is_debetruta(&k.momskod) {
+                    summa
+                } else {
+                    -summa
+                };
+                *ore_per_ruta.entry(k.momskod.clone()).or_insert(0) += tecken;
+            }
+        }
+    }
+
+    let mut rutor: BTreeMap<String, i64> = BTreeMap::new();
+    for &(kod, _) in kontoplan::RUTOR {
+        if kod == "49" {
+            continue;
+        }
+        let ore = *ore_per_ruta.get(kod).unwrap_or(&0);
+        // Avrunda till hela kronor (Skatteverket)
+        let kr = avrunda_kvot(i128::from(ore), 100);
+        rutor.insert(kod.to_string(), kr);
+    }
+    let utgaende_moms: i64 = ["10", "11", "12", "30", "31", "32"]
+        .iter()
+        .map(|k| *rutor.get(*k).unwrap_or(&0))
+        .sum();
+    let ingaende_moms = *rutor.get("48").unwrap_or(&0);
+    rutor.insert("49".to_string(), utgaende_moms - ingaende_moms);
+    Ok(rutor)
+}
+
+/// Beräknar moms på nettobelopp (heltalsavrundning half-away-from-zero).
+pub fn moms_pa(netto: Ore, sats: u8) -> Ore {
+    Ore(avrunda_kvot(i128::from(netto.raw()) * i128::from(sats), 100))
+}

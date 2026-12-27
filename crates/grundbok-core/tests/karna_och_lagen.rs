@@ -348,3 +348,64 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn ersattande_verifikation_behaller_underlag_vid_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+
+    let u = underlag::spara(
+        &db,
+        &store,
+        &ctx,
+        "kvitto_rattelse.pdf",
+        "application/pdf",
+        b"%PDF-1.4 kvitto",
+    )
+    .await
+    .unwrap();
+    let v = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara fel konto",
+        5420,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (_vandning, ersatt) = tjanst::ratta(
+        &db,
+        &ctx,
+        v.verifikation.id,
+        Some(datum),
+        Some(vec![
+            NyRad { konto: 6540, ore: Ore(10_000) },
+            NyRad { konto: 2641, ore: Ore(2_500) },
+            NyRad { konto: 1930, ore: Ore(-12_500) },
+        ]),
+        Some("IT-tjänster rätt konto".to_string()),
+    )
+    .await
+    .unwrap();
+    let ersatt = ersatt.expect("ersättande verifikation ska skapas");
+
+    // Den gamla verifikationen ska ha sin koppling makulerad
+    assert!(
+        underlag::for_verifikation(&db, ctx.id(), v.verifikation.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Den ersättande verifikationen ska ha fått med sig underlaget
+    let nya_underlag = underlag::for_verifikation(&db, ctx.id(), ersatt.verifikation.id)
+        .await
+        .unwrap();
+    assert_eq!(nya_underlag.len(), 1);
+    assert_eq!(nya_underlag[0].id, u.id);
+}

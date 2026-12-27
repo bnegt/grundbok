@@ -173,17 +173,16 @@ pub async fn provkor(
     })
 }
 
-/// Skapar en verifikation i obruten nummerserie (enda vägen in – Princip #2).
-pub async fn bokfor(
-    db: &Db,
+/// Skapar en verifikation i obruten nummerserie inom en pågående skrivtransaktion.
+pub(crate) async fn bokfor_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
 ) -> Result<VerifikationMedRader> {
-    let konton = alla_konton(db, ctx.id()).await?;
-    let rader = validera_indata(indata, &konton)?;
+    let rader = validera_indata(indata, konton)?;
 
-    let mut tx = db.begin_write().await?;
-    let ar = ar_for_tx(&mut tx, ctx.id(), indata.datum).await?;
+    let ar = ar_for_tx(tx, ctx.id(), indata.datum).await?;
     if ar.stangt {
         return Err(Fel::regel(format!(
             "Räkenskapsåret {} är avslutat",
@@ -195,7 +194,7 @@ pub async fn bokfor(
     let kontonr: Vec<u16> = rader.iter().map(|r| r.konto).collect();
     let bokslut_ok = (indata.i_last_period
         || (indata.kalla == "bokslut" && indata.datum == ar_slut))
-        && ar_momsneutral(&konton, &kontonr);
+        && ar_momsneutral(konton, &kontonr);
     if let Some(ref last_str) = ar.last_till {
         let last = NaiveDate::parse_from_str(last_str, "%Y-%m-%d")
             .map_err(|_| Fel::regel("Ogiltigt låsdatum"))?;
@@ -210,7 +209,7 @@ pub async fn bokfor(
     let nummer = ar.nasta_vernr;
     sqlx::query("UPDATE rakenskapsar SET nasta_vernr = nasta_vernr + 1 WHERE id = ?")
         .bind(ar.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     let text: String = indata.text.trim().chars().take(200).collect();
@@ -230,7 +229,7 @@ pub async fn bokfor(
     .bind(&indata.kalla)
     .bind(indata.rattar_id)
     .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let ver_id = res.last_insert_rowid();
 
@@ -242,7 +241,7 @@ pub async fn bokfor(
         .bind(ver_id)
         .bind(i64::from(r.konto))
         .bind(r.ore.raw())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sparade_rader.push(VerifikationRad {
             id: r_res.last_insert_rowid(),
@@ -254,12 +253,12 @@ pub async fn bokfor(
 
     let ver: Verifikation = sqlx::query_as("SELECT * FROM verifikation WHERE id = ?")
         .bind(ver_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     let nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
     Db::logga_andring(
-        &mut tx,
+        tx,
         ctx,
         "Verifikation",
         ver.id,
@@ -268,8 +267,6 @@ pub async fn bokfor(
         &serde_json::json!({}),
     )
     .await?;
-
-    tx.commit().await?;
 
     let omslutning = sparade_rader
         .iter()
@@ -283,6 +280,19 @@ pub async fn bokfor(
         omslutning,
         rader: sparade_rader,
     })
+}
+
+/// Skapar en verifikation i obruten nummerserie (enda vägen in – Princip #2).
+pub async fn bokfor(
+    db: &Db,
+    ctx: &ForetagCtx,
+    indata: &NyVerifikation,
+) -> Result<VerifikationMedRader> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let res = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
+    tx.commit().await?;
+    Ok(res)
 }
 
 /// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
@@ -562,6 +572,23 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
     }
     ut.retain(|_, v| !v.is_zero());
     Ok(ut)
+}
+
+/// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
+pub(crate) async fn resultat_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ar_id: i64,
+) -> Result<Ore> {
+    let (summa,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id >= 3000",
+    )
+    .bind(ar_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Ore(summa))
 }
 
 /// Årets resultat som det är bokfört (vinst är minus, före årsavslut).

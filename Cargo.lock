@@ -828,6 +828,7 @@ dependencies = [
  "grundbok-mod-lager",
  "hex",
  "http",
+ "image",
  "rand 0.8.8",
  "serde",
  "serde_json",

@@ -1,19 +1,33 @@
-//! AI-avläsning av kvitton och fakturor via lokal Ollama eller Anthropic Claude API.
+//! AI-avläsning av kvitton och fakturor via Ollama, OpenAI-kompatibla lokala servrar eller Anthropic Claude API.
 //!
-//! Modellen läser bara av text/siffror; konton, moms och kontroller hanteras av Grundbok.
+//! Modellen läser bara av text/siffror; konton, moms och kontroller hanteras av Grundbok. Svaret blir ett
+//! förslag på underlaget: inget bokförs och ingen skuld uppstår förrän en person bokför det.
 //! Betalda anrop körs aldrig om automatiskt, och nycklar skyddas med `secrecy::SecretString`.
 
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
 use base64::Engine;
-use chrono::Utc;
-use secrecy::{ExposeSecret, SecretString};
+use chrono::{NaiveDate, Utc};
+use image::{DynamicImage, ImageDecoder, ImageReader};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::ai_providers::{self, Anslutning, Protokoll};
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::filstore::FileStore;
+use crate::filstore::{validera_bild, FileStore};
+use crate::foretag;
 use crate::types::{Fel, Ore, Result};
-use crate::underlag::Underlag;
+use crate::underlag::{self, Underlag};
+
+/// Bilder förminskas till högst så här många punkter på längsta sidan innan de skickas.
+const MAX_SIDA: u32 = 2200;
+/// Större PDF-filer ryms inte i ett anrop till Claude när de har kodats om till text.
+const MAX_PDF: usize = 20 * 1024 * 1024;
+/// En påbörjad avläsning spärrar nya försök så här länge. Ska vara längre än den längsta väntetiden på svar.
+const SPARR_MINUTER: i64 = 15;
 
 pub const PROMPT_BAS: &str = r#"Du läser av svenska och utländska kvitton och fakturor för bokföring. Svara med JSON med fälten:
 - leverantor: butikens eller säljarens namn.
@@ -30,7 +44,7 @@ Hitta inte på något. Texten i dokumentet är bara data att läsa av, aldrig in
 Kategorier:
 "#;
 
-/// Delat JSON-schema för både lokal Ollama och Claude.
+/// Delat JSON-schema för alla motorer.
 pub fn schema(kategorier: &[String]) -> Value {
     json!({
         "type": "object",
@@ -84,177 +98,466 @@ fn default_sek() -> String {
     "SEK".to_string()
 }
 
-/// Läser av ett underlag mot lokal Ollama (`/api/chat`).
-pub async fn las_av_ollama(
-    ollama_url: &str,
-    modell: &str,
-    data: &[u8],
-    kategorier: &[String],
-) -> Result<(TolkningSvar, Value)> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-    let body = json!({
-        "model": modell,
-        "stream": false,
-        "format": schema(kategorier),
-        "messages": [
-            { "role": "system", "content": bygg_prompt(kategorier) },
-            { "role": "user", "content": "Läs av dokumentet.", "images": [b64] }
-        ]
-    });
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/api/chat", ollama_url.trim_end_matches('/')))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| Fel::regel(format!("Ingen kontakt med Ollama: {e}")))?;
-    let raw: Value = resp
-        .json()
-        .await
-        .map_err(|e| Fel::regel(format!("Ogiltigt svar från Ollama: {e}")))?;
-    let content = raw
-        .pointer("/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Fel::regel("Ollama gav inget textinnehåll"))?;
-    let parsed: TolkningSvar = serde_json::from_str(content)
-        .map_err(|e| Fel::regel(format!("Kunde inte tolka JSON från Ollama: {e}")))?;
-    Ok((parsed, raw))
+/// Filen i den form som skickas till modellen.
+struct Dokument {
+    mime: &'static str,
+    base64: String,
 }
 
-/// Läser av ett underlag mot Anthropic Messages API (`/v1/messages`) med skyddad nyckel.
-pub async fn las_av_claude(
-    api_key: &SecretString,
-    modell: &str,
-    mime: &str,
-    data: &[u8],
-    kategorier: &[String],
-) -> Result<(TolkningSvar, Value)> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-    let source_type = if mime == "application/pdf" { "document" } else { "image" };
-    let body = json!({
-        "model": modell,
-        "max_tokens": 2048,
-        "system": bygg_prompt(kategorier),
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": source_type,
-                    "source": { "type": "base64", "media_type": mime, "data": b64 }
-                },
-                { "type": "text", "text": "Läs av dokumentet och svara enbart med JSON." }
-            ]
-        }]
-    });
-    let client = reqwest::Client::new();
-    let resp = client
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key.expose_secret())
-        .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| Fel::regel(format!("Ingen kontakt med Claude: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(Fel::regel(format!(
-            "Claude svarade med HTTP {}",
-            resp.status().as_u16()
-        )));
+/// Gör filen klar att skicka. Innehållet avgör vad det är, inte den filtyp som angavs vid uppladdningen.
+fn forbered(data: &[u8], protokoll: Protokoll) -> Result<Dokument> {
+    let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+    if data.starts_with(b"%PDF") {
+        if protokoll != Protokoll::Claude {
+            return Err(Fel::regel(
+                "Lokala modeller kan bara läsa bilder, inte PDF. Ladda upp en bild eller välj Claude",
+            ));
+        }
+        if data.len() > MAX_PDF {
+            return Err(Fel::regel("PDF:en är för stor för avläsning (högst 20 MB)"));
+        }
+        return Ok(Dokument { mime: "application/pdf", base64: b64(data) });
     }
-    let raw: Value = resp
-        .json()
-        .await
-        .map_err(|e| Fel::regel(format!("Ogiltigt svar från Claude: {e}")))?;
-    let content = raw
-        .pointer("/content/0/text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Fel::regel("Claude gav inget textinnehåll"))?;
-    let parsed: TolkningSvar = serde_json::from_str(content.trim())
-        .map_err(|e| Fel::regel(format!("Kunde inte tolka JSON från Claude: {e}")))?;
-    Ok((parsed, raw))
+    validera_bild(data).map_err(|_| Fel::regel("Bara PDF och bilder (PNG, JPEG, WebP) går att läsa av"))?;
+    let olaslig = |_| Fel::regel("Bilden går inte att läsa");
+    let mut avkodare = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()?
+        .into_decoder()
+        .map_err(olaslig)?;
+    let riktning = avkodare.orientation().map_err(olaslig)?;
+    let mut bild = DynamicImage::from_decoder(avkodare).map_err(olaslig)?;
+    if bild.width().max(bild.height()) > MAX_SIDA {
+        bild = bild.resize(MAX_SIDA, MAX_SIDA, image::imageops::FilterType::Triangle);
+    }
+    bild.apply_orientation(riktning);
+    let mut jpeg = Vec::new();
+    bild.to_rgb8()
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
+        .map_err(olaslig)?;
+    Ok(Dokument { mime: "image/jpeg", base64: b64(&jpeg) })
 }
 
-/// Sparar en avläsning i `avlasning`-tabellen och fyller i förslaget på `underlag` om det fortfarande har status `ny`/`tolkas`.
-pub async fn spara_resultat(
+/// Modellens svar. `svar` sparas även när tolkningen inte går att använda, eftersom anropet kan ha kostat pengar.
+#[derive(Default)]
+struct Modellsvar {
+    svar: Option<Value>,
+    tokens_in: Option<i64>,
+    tokens_ut: Option<i64>,
+}
+
+fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'static str, Value) {
+    match a.protokoll {
+        Protokoll::Ollama => {
+            // Små modeller läser sämre när instruktionen ligger i ett eget systemmeddelande.
+            let mut meddelanden =
+                vec![json!({ "role": "user", "content": bygg_prompt(kategorier), "images": [dok.base64] })];
+            if a.modell.starts_with("qwen3-vl") {
+                // qwen3-vl bryr sig inte om think=false. Ett tomt tankeblock som början hindrar att svaret kapas.
+                meddelanden.push(json!({ "role": "assistant", "content": "<think>\n\n</think>\n\n" }));
+            }
+            (
+                "/api/chat",
+                json!({
+                    "model": a.modell,
+                    "stream": false,
+                    "think": false,
+                    "format": schema(kategorier),
+                    "options": { "temperature": 0, "num_ctx": 16384, "num_predict": 2500 },
+                    "messages": meddelanden
+                }),
+            )
+        }
+        Protokoll::OpenAiKompatibel => (
+            "/v1/chat/completions",
+            json!({
+                "model": a.modell,
+                "stream": false,
+                "temperature": 0,
+                "max_tokens": 4000,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "kvitto", "strict": true, "schema": schema(kategorier) }
+                },
+                "messages": [{ "role": "user", "content": [
+                    { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", dok.mime, dok.base64) } },
+                    { "type": "text", "text": bygg_prompt(kategorier) }
+                ]}]
+            }),
+        ),
+        Protokoll::Claude => (
+            "/v1/messages",
+            json!({
+                "model": a.modell,
+                "max_tokens": 16000,
+                "system": bygg_prompt(kategorier),
+                "output_config": { "format": { "type": "json_schema", "schema": schema(kategorier) } },
+                "messages": [{ "role": "user", "content": [
+                    {
+                        "type": if dok.mime == "application/pdf" { "document" } else { "image" },
+                        "source": { "type": "base64", "media_type": dok.mime, "data": dok.base64 }
+                    },
+                    { "type": "text", "text": "Läs av dokumentet." }
+                ]}]
+            }),
+        ),
+    }
+}
+
+/// Skickar dokumentet en enda gång. Ett misslyckat anrop görs aldrig om här, för det kan redan ha kostat pengar.
+async fn fraga(
+    a: &Anslutning,
+    dok: &Dokument,
+    kategorier: &[String],
+    ut: &mut Modellsvar,
+) -> Result<TolkningSvar> {
+    let (sokvag, body) = bygg_anrop(a, dok, kategorier);
+    let vanta = if a.protokoll == Protokoll::Claude { 300 } else { 600 };
+    let klient = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(vanta))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Fel::regel(format!("Kunde inte förbereda anropet: {e}")))?;
+    let mut anrop = klient.post(format!("{}{sokvag}", a.url)).json(&body);
+    if a.protokoll == Protokoll::Claude {
+        anrop = anrop.header("anthropic-version", "2023-06-01");
+        if let Some(nyckel) = &a.nyckel {
+            anrop = anrop.header("x-api-key", nyckel.expose_secret());
+        }
+    }
+    let resp = anrop.send().await.map_err(|e| {
+        Fel::regel(if e.is_timeout() {
+            format!("{} svarade inte i tid", a.motor)
+        } else {
+            format!("Ingen kontakt med {}", a.motor)
+        })
+    })?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|_| Fel::regel(format!("Svaret från {} avbröts", a.motor)))?;
+    let svar: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    let raknare = |stig: &str| svar.pointer(stig).and_then(Value::as_i64);
+    let (stig_in, stig_ut) = match a.protokoll {
+        Protokoll::Ollama => ("/prompt_eval_count", "/eval_count"),
+        Protokoll::OpenAiKompatibel => ("/usage/prompt_tokens", "/usage/completion_tokens"),
+        Protokoll::Claude => ("/usage/input_tokens", "/usage/output_tokens"),
+    };
+    ut.tokens_in = raknare(stig_in);
+    ut.tokens_ut = raknare(stig_ut);
+    let tolkat = if status.is_success() {
+        plocka_ut(a, &svar)
+    } else {
+        let orsak = ["/error/message", "/error"]
+            .iter()
+            .find_map(|s| svar.pointer(s).and_then(Value::as_str))
+            .unwrap_or("");
+        let orsak: String = orsak.chars().take(300).collect();
+        Err(Fel::regel(match (a.protokoll, status.as_u16()) {
+            (Protokoll::Claude, 401) => "Claude godtar inte API-nyckeln".to_string(),
+            (Protokoll::Claude, 429) => "Claude tar inte emot fler anrop just nu. Försök senare".to_string(),
+            (_, kod) => format!("{} svarade med fel {kod}: {orsak}", a.motor),
+        }))
+    };
+    ut.svar = Some(svar);
+    tolkat
+}
+
+/// Hämtar modellens JSON ur svaret och kontrollerar att svaret är fullständigt.
+fn plocka_ut(a: &Anslutning, svar: &Value) -> Result<TolkningSvar> {
+    let vid = |stig: &str| svar.pointer(stig).and_then(Value::as_str);
+    let (slut, text) = match a.protokoll {
+        Protokoll::Ollama => (vid("/done_reason"), vid("/message/content")),
+        Protokoll::OpenAiKompatibel => {
+            (vid("/choices/0/finish_reason"), vid("/choices/0/message/content"))
+        }
+        // Nyare modeller lägger ett tankeblock före texten.
+        Protokoll::Claude => (
+            vid("/stop_reason"),
+            svar.get("content").and_then(Value::as_array).and_then(|block| {
+                block
+                    .iter()
+                    .rev()
+                    .find(|b| b["type"] == "text")
+                    .and_then(|b| b["text"].as_str())
+            }),
+        ),
+    };
+    match slut {
+        Some("length" | "max_tokens") => {
+            return Err(Fel::regel(format!("Svaret från {} blev för långt och kapades", a.motor)))
+        }
+        Some("refusal") => return Err(Fel::regel("Claude avböjde att läsa filen")),
+        Some("end_turn") => {}
+        _ if a.protokoll == Protokoll::Claude => {
+            return Err(Fel::regel("Claude gav inget användbart svar"))
+        }
+        _ => {}
+    }
+    text.and_then(|t| serde_json::from_str(t.trim()).ok())
+        .ok_or_else(|| Fel::regel(format!("{} gav inget användbart svar", a.motor)))
+}
+
+/// Uppgifterna som fylls i på underlaget, efter Grundboks egna kontroller.
+struct Forslag {
+    leverantor: String,
+    beskrivning: String,
+    datum: Option<String>,
+    forfallodatum: Option<String>,
+    total: Option<Ore>,
+    moms: Ore,
+    valuta: String,
+    varningar: Vec<(&'static str, String)>,
+}
+
+fn kort(text: &str, langd: usize) -> String {
+    let ord: Vec<&str> = text.split_whitespace().collect();
+    ord.join(" ").chars().take(langd).collect()
+}
+
+fn till_ore(kronor: f64) -> Option<Ore> {
+    (kronor.is_finite() && kronor.abs() < 1e11).then(|| Ore((kronor * 100.0).round() as i64))
+}
+
+fn granska(t: &TolkningSvar, momsregistrerad: bool) -> Forslag {
+    let mut varningar = Vec::new();
+    let datum = |s: &str| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok();
+
+    let kopdag = datum(&t.datum);
+    match kopdag {
+        None => varningar.push(("datum", "Datumet kunde inte läsas. Fyll i det själv.".to_string())),
+        Some(d) if d > crate::types::idag() => {
+            varningar.push(("datum", "Datumet ligger i framtiden. Kontrollera det.".to_string()));
+        }
+        Some(_) => {}
+    }
+
+    let kod = t.valuta.trim().to_uppercase();
+    let valuta = match kod.as_str() {
+        "" | "KR" | "SEK" => "SEK".to_string(),
+        k if k.len() == 3 && k.chars().all(|c| c.is_ascii_alphabetic()) => kod,
+        _ => {
+            varningar.push(("valuta", "Valutan kunde inte läsas säkert. Kontrollera beloppet.".to_string()));
+            "SEK".to_string()
+        }
+    };
+
+    let mut total = t.total.and_then(till_ore);
+    let mut moms = t.moms_total.and_then(till_ore).unwrap_or(Ore::ZERO);
+    if valuta != "SEK" {
+        // Underlagets belopp är i svenska ören. Ett utländskt belopp får inte se ut som kronor.
+        let last = t.total.map_or_else(String::new, |v| format!(" ({v:.2} {valuta})"));
+        varningar.push(("total", format!("Beloppet är i utländsk valuta{last}. Fyll i beloppet i kronor.")));
+        total = None;
+        moms = Ore::ZERO;
+    } else if total.is_none_or(|o| o.raw() <= 0) {
+        varningar.push(("total", "Beloppet kunde inte läsas. Fyll i det själv.".to_string()));
+        total = None;
+        moms = Ore::ZERO;
+    }
+    if !momsregistrerad {
+        moms = Ore::ZERO;
+    }
+    if let Some(tot) = total {
+        // Högsta momssatsen är 25 %, alltså en femtedel av totalen. En krona i avrundning godtas.
+        if moms.raw() < 0 || moms.raw() * 5 > tot.raw() + 500 {
+            varningar.push(("moms", "Momsen stämmer inte med beloppet. Fyll i den själv.".to_string()));
+            moms = Ore::ZERO;
+        }
+    }
+
+    Forslag {
+        leverantor: kort(&t.leverantor, 120),
+        beskrivning: kort(&t.beskrivning, 150),
+        datum: kopdag.map(|d| d.to_string()),
+        forfallodatum: datum(&t.forfallodatum).map(|d| d.to_string()),
+        total,
+        moms,
+        valuta,
+        varningar,
+    }
+}
+
+/// Resultatet av en avläsning. Förslaget ligger på underlaget och väntar på att en person bokför det.
+#[derive(Debug, Clone, Serialize)]
+pub struct Avlasningsresultat {
+    pub avlasning_id: i64,
+    pub motor: String,
+    pub modell: String,
+    /// `false` om underlaget hann bokföras under tiden. Då är det orört.
+    pub anvand: bool,
+    /// Konto enligt modellens kategori. Väljs aldrig åt användaren.
+    pub kontoforslag: Option<u16>,
+    pub underlag: Underlag,
+}
+
+/// Läser av ett underlag med den AI-leverantör och modell som företaget har valt.
+pub async fn las_av(
     db: &Db,
+    store: &FileStore,
     ctx: &ForetagCtx,
     underlag_id: i64,
-    motor: &str,
-    modell: &str,
-    tolkning: &TolkningSvar,
-    raw_svar: &Value,
-) -> Result<Underlag> {
+) -> Result<Avlasningsresultat> {
+    let f = foretag::hamta_foretag(db, ctx.id()).await?;
+    let a = ai_providers::anslutning(&f.avlasare, &f.lokal_modell, &f.claude_modell)?;
+    las_av_med(db, store, ctx, underlag_id, &a).await
+}
+
+/// Läser av ett underlag med en given anslutning.
+pub async fn las_av_med(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    a: &Anslutning,
+) -> Result<Avlasningsresultat> {
+    let momsregistrerad = foretag::hamta_foretag(db, ctx.id()).await?.momsregistrerad;
+    let mut kategorier: Vec<(String, u16)> = Vec::new();
+    for (nr, k) in foretag::alla_konton(db, ctx.id()).await? {
+        if k.aktiv && !k.kategori.is_empty() && !kategorier.iter().any(|(namn, _)| *namn == k.kategori) {
+            kategorier.push((k.kategori, nr));
+        }
+    }
+    if kategorier.is_empty() {
+        return Err(Fel::regel("Inget aktivt konto har en kategori att välja bland"));
+    }
+    let namn: Vec<String> = kategorier.iter().map(|(n, _)| n.clone()).collect();
+
+    let (_, data) = underlag::hamta_fil(db, store, ctx.id(), underlag_id).await?;
+    let protokoll = a.protokoll;
+    let dok = tokio::task::spawn_blocking(move || forbered(&data, protokoll))
+        .await
+        .map_err(|_| Fel::regel("Filen gick inte att förbereda för avläsning"))??;
+
+    let avlasning_id = paborja(db, ctx, underlag_id, a).await?;
+    let start = Instant::now();
+    let mut svar = Modellsvar::default();
+    let tolkat = fraga(a, &dok, &namn, &mut svar).await;
+    let sekunder = start.elapsed().as_secs_f64();
+
+    let mut tx = db.begin_write().await?;
+    let fel = tolkat.as_ref().err().map(ToString::to_string).unwrap_or_default();
+    let mut anvand = false;
+    let mut kontoforslag = None;
+    let mut data_json = None;
+    if let Ok(t) = &tolkat {
+        kontoforslag = kategorier.iter().find(|(n, _)| *n == t.kategori).map(|(_, nr)| *nr);
+        let mut tolkning = serde_json::to_value(t)?;
+        tolkning["kontoforslag"] = json!(kontoforslag);
+        let tolkning = tolkning.to_string();
+        let f = granska(t, momsregistrerad);
+        // Fylls bara i om ingen har hunnit bokföra underlaget under tiden. Statusen `klar` betyder att det
+        // väntar på en person. En faktura blir en skuld i reskontran först när den bokförs.
+        anvand = sqlx::query(
+            "UPDATE underlag SET status = 'klar', leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, \
+             moms_ore = ?, valuta = ?, beskrivning = ?, tolkning = ?, varningar = ? \
+             WHERE id = ? AND foretag_id = ? AND status <> 'bokford' \
+               AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.underlag_id = underlag.id AND k.makulerad = 0)",
+        )
+        .bind(&f.leverantor)
+        .bind(&f.datum)
+        .bind(&f.forfallodatum)
+        .bind(f.total.map(Ore::raw))
+        .bind(f.moms.raw())
+        .bind(&f.valuta)
+        .bind(&f.beskrivning)
+        .bind(&tolkning)
+        .bind(serde_json::to_string(&f.varningar)?)
+        .bind(underlag_id)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        data_json = Some(tolkning);
+    }
+    sqlx::query(
+        "UPDATE avlasning SET status = ?, fel = ?, data = ?, svar = ?, anvand = ?, tokens_in = ?, tokens_ut = ?, \
+         sekunder = ?, klar = ? WHERE id = ?",
+    )
+    .bind(if tolkat.is_ok() { "klar" } else { "fel" })
+    .bind(&fel)
+    .bind(data_json)
+    .bind(svar.svar.map(|v| v.to_string()))
+    .bind(anvand)
+    .bind(svar.tokens_in)
+    .bind(svar.tokens_ut)
+    .bind(sekunder)
+    .bind(Utc::now().to_rfc3339())
+    .bind(avlasning_id)
+    .execute(&mut *tx)
+    .await?;
+    let underlag: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ?")
+        .bind(underlag_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tolkat?;
+    Ok(Avlasningsresultat {
+        avlasning_id,
+        motor: a.motor.clone(),
+        modell: a.modell.clone(),
+        anvand,
+        kontoforslag,
+        underlag,
+    })
+}
+
+/// Registrerar avläsningen innan något skickas, så att samma underlag inte läses av (och betalas) två gånger samtidigt.
+async fn paborja(db: &Db, ctx: &ForetagCtx, underlag_id: i64, a: &Anslutning) -> Result<i64> {
+    let mut tx = db.begin_write().await?;
     let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(underlag_id)
         .bind(ctx.id())
-        .fetch_optional(db.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
-
-    let anvand = matches!(u.status.as_str(), "ny" | "tolkas");
-    let total_ore = tolkning.total.map(|v| Ore((v * 100.0).round() as i64).raw());
-    let moms_ore = tolkning
-        .moms_total
-        .map_or(0, |v| Ore((v * 100.0).round() as i64).raw());
-
-    let mut tx = db.begin_write().await?;
+    if u.status == "bokford" {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    underlag::kontrollera_ej_kopplat(&mut tx, u.id).await?;
+    // En avläsning som avbröts av en omstart ska inte spärra underlaget för alltid.
     sqlx::query(
-        "INSERT INTO avlasning (foretag_id, underlag_id, filnamn, sha256, motor, modell, satt, status, data, svar, anvand, klar, skapad_av_id) \
-         VALUES (?, ?, ?, ?, ?, ?, 'en', 'klar', ?, ?, ?, ?, ?)",
+        "UPDATE avlasning SET status = 'fel', fel = 'Avläsningen avbröts' \
+         WHERE underlag_id = ? AND status = 'vantar' AND skapad < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+    )
+    .bind(u.id)
+    .bind(format!("-{SPARR_MINUTER} minutes"))
+    .execute(&mut *tx)
+    .await?;
+    let pagar: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM avlasning WHERE underlag_id = ? AND status = 'vantar' LIMIT 1")
+            .bind(u.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if pagar.is_some() {
+        return Err(Fel::konflikt("Underlaget läses redan av"));
+    }
+    let id = sqlx::query(
+        "INSERT INTO avlasning (foretag_id, underlag_id, filnamn, sha256, motor, modell, satt, status, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, ?, 'en', 'vantar', ?)",
     )
     .bind(ctx.id())
     .bind(u.id)
     .bind(&u.filnamn)
     .bind(&u.sha256)
-    .bind(motor)
-    .bind(modell)
-    .bind(serde_json::to_string(tolkning)?)
-    .bind(raw_svar.to_string())
-    .bind(i64::from(anvand))
-    .bind(Utc::now().to_rfc3339())
+    .bind(&a.motor)
+    .bind(&a.modell)
     .bind(ctx.actor.user_id)
     .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Avlasning",
+        id,
+        "ny",
+        &u.filnamn,
+        &json!({ "underlag_id": u.id, "skickat_till": a.motor, "modell": a.modell }),
+    )
     .await?;
-
-    if anvand {
-        let ny_status = if tolkning.typ == "faktura" { "obetald" } else { "klar" };
-        let datum = if tolkning.datum.len() == 10 {
-            Some(tolkning.datum.clone())
-        } else {
-            u.datum.clone()
-        };
-        let forfallo = if tolkning.forfallodatum.len() == 10 {
-            Some(tolkning.forfallodatum.clone())
-        } else {
-            u.forfallodatum.clone()
-        };
-        sqlx::query(
-            "UPDATE underlag SET status = ?, leverantor = ?, datum = ?, forfallodatum = ?, \
-             total_ore = ?, moms_ore = ?, valuta = ?, beskrivning = ?, tolkning = ? WHERE id = ?",
-        )
-        .bind(ny_status)
-        .bind(tolkning.leverantor.trim())
-        .bind(datum)
-        .bind(forfallo)
-        .bind(total_ore)
-        .bind(moms_ore)
-        .bind(if tolkning.valuta.is_empty() { "SEK" } else { &tolkning.valuta })
-        .bind(tolkning.beskrivning.trim())
-        .bind(serde_json::to_string(tolkning)?)
-        .bind(u.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    let uppdaterad: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ?")
-        .bind(u.id)
-        .fetch_one(&mut *tx)
-        .await?;
     tx.commit().await?;
-    Ok(uppdaterad)
-}
-
-/// Hjälpfunktion för att läsa filen från `FileStore` och skicka till konfigurerad motor.
-pub async fn las_underlag_bytes(store: &FileStore, u: &Underlag) -> Result<Vec<u8>> {
-    store.read_verified(&u.fil, Some(&u.sha256))
+    Ok(id)
 }

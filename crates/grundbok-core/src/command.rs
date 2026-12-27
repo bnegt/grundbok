@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::ab;
 use crate::ai_providers;
+use crate::avlasning;
 use crate::bank;
 use crate::betalning;
 use crate::bokslut;
@@ -18,6 +19,7 @@ use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::dokument;
 use crate::faktura::{self, FakturaRad, NyFakturaRad};
+use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
 use crate::forslag;
 use crate::inventarier;
@@ -51,6 +53,9 @@ pub enum Command {
     },
     KopplaUnderlag {
         verifikation_id: i64,
+        underlag_id: i64,
+    },
+    LasAvUnderlag {
         underlag_id: i64,
     },
     BokforUnderlag {
@@ -331,6 +336,7 @@ impl Command {
         match self {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
             Self::KopplaUnderlag { .. } => "koppla_underlag",
+            Self::LasAvUnderlag { .. } => "las_av_underlag",
             Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
@@ -389,6 +395,7 @@ impl Command {
         &[
             CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
             CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
+            CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
@@ -457,6 +464,18 @@ pub async fn execute(
     cmd: Command,
     dry_run: bool,
 ) -> Result<CommandResponse> {
+    execute_med_filer(db, None, moduler, ctx, cmd, dry_run).await
+}
+
+/// Som [`execute`], med fillagringen som krävs för kommandon som läser uppladdade filer.
+pub async fn execute_med_filer(
+    db: &Db,
+    store: Option<&FileStore>,
+    moduler: &ModulRegistry,
+    ctx: &ForetagCtx,
+    cmd: Command,
+    dry_run: bool,
+) -> Result<CommandResponse> {
     let cmd_name = cmd.namn().to_string();
     let stoder_dry_run = Command::katalog()
         .iter()
@@ -500,6 +519,10 @@ pub async fn execute(
         Command::KopplaUnderlag { verifikation_id, underlag_id } => {
             let kid = underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id).await?;
             json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
+        }
+        Command::LasAvUnderlag { underlag_id } => {
+            let store = store.ok_or_else(|| Fel::regel("las_av_underlag kräver tillgång till fillagringen"))?;
+            serde_json::to_value(avlasning::las_av(db, store, ctx, underlag_id).await?)?
         }
         Command::BokforUnderlag {
             underlag_id,

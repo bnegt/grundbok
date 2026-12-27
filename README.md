@@ -39,7 +39,7 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 
 - **Bolagsformer & metoder:** Enskild firma (EF), handelsbolag (HB), kommanditbolag (KB med komplementär/kommanditdelägare & insatsbelopp) och aktiebolag (AB), med kontantmetoden eller faktureringsmetoden.
 - **Löpande bokföring:** Verifikationer i obruten nummerserie (`2026-A1, A2 …`), rättelser som egna verifikationer, 23 BFL-skyddstriggers i databasen och låst ändringslogg.
-- **Underlag & AI-avläsning:** Kvitton och leverantörsfakturor med atomisk fillagring, SHA-256-kontrollsumma och bildvalidering, samt kvittotolkning via lokal **Ollama** eller **Anthropic Claude API** (skyddad med `secrecy`).
+- **Underlag & AI-avläsning:** Kvitton och leverantörsfakturor med atomisk fillagring, SHA-256-kontrollsumma och bildvalidering, samt kvittotolkning med kommandot `las_av_underlag` via lokal **Ollama**, OpenAI-kompatibla lokala servrar eller **Anthropic Claude API** (skyddad med `secrecy`).
 - **Fakturor, offerter & PDF:** Kundfakturor, kreditfakturor, offerter, följesedlar, reskontra i 4 åldershinkar (med avstämning mot 1510/2440) samt inbäddad ren-Rust PDF-generering med vektor-QR (Swish/UsingQR).
 - **Bank & moms:** Bankimport via CSV eller inklistrad text, dubblettskydd, standardregler, bankavstämning och momsdeklarationens rutor.
 - **Rapporter, bokslut & deklaration:** Resultat- och balansräkning, huvudbok, månadsöversikt, inventarier & avskrivning (EF 30 % / 20 % / 0,5 PBB samt HB/KB/AB planenlig + överavskrivning 8850/2150), förenklat årsbokslut (K1/NE B1–U4), INK4 (HB/KB), INK2 + bolagsskatt (20,6 %) + periodiseringsfond + vinstdisposition + 2893-ägarskuld (AB) samt SIE 4-export och import.

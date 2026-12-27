@@ -134,7 +134,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 ### Steg 3: Viktiga endpoints
 | Metod & Sökväg | Beskrivning |
 |---|---|
-| `GET /api/v1/commands` | Katalog över alla 38 stödda kommandon, behörigheter och `dry_run`-stöd |
+| `GET /api/v1/commands` | Katalog över alla 39 stödda kommandon, behörigheter och `dry_run`-stöd |
 | `POST /api/v1/companies/{id}/commands` | **Gemensam kommandokanal (Single-Lane):** tar `{"command": "...", "payload": {...}}` med `?dry_run=true` och `Idempotency-Key` |
 | `GET /api/v1/companies/{id}/events` | **Realtidsström (SSE):** strömmar varje utfört kommando & uppladdning i realtid till andra anslutna appar/UI:n för samma företag |
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
@@ -167,6 +167,26 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/package` | Exportera komplett företagspaket + kvitton som `.zip` |
 
 Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för att provköra API:et grafiskt.
+
+### Läsa av kvitton med AI
+
+1. Välj leverantör och modell en gång (kräver `admin`): `{"command": "valj_ai_leverantor", "payload": {"leverantor": "ollama", "modell": "qwen3-vl:8b"}}`
+2. Ladda upp filen med `POST /receipts`.
+3. Läs av den (kräver `skriv`): `{"command": "las_av_underlag", "payload": {"underlag_id": 1}}`
+4. Granska förslaget och bokför med `bokfor_underlag`. Avläsningen bokför aldrig något själv.
+
+| Leverantör | Läser | Inställning |
+|---|---|---|
+| `ollama` | Bilder | `OLLAMA_HOST` (förval `http://127.0.0.1:11434`) |
+| `strata` | Bilder | `STRATA_URL` (förval `http://127.0.0.1:8080`) |
+| `lmstudio`, `vllm` | Bilder | Port 1234 respektive 8000 på samma dator |
+| `claude` | Bilder och PDF | `GRUNDBOK_ANTHROPIC_KEY`. Tom modell ger `claude-opus-5-6` |
+
+- **Claude skickar filen till Anthropic och kostar pengar per avläsning.** De lokala leverantörerna skickar filen bara till den server du har angett.
+- Svaret kan dröja flera minuter med en lokal modell. Kopplar klienten ner sparas svaret ändå på underlaget.
+- Ett misslyckat anrop görs aldrig om av sig självt. Felet sparas i tabellen `avlasning`.
+- `varningar` på underlaget visar vad som behöver kontrolleras. Belopp i utländsk valuta fylls inte i, eftersom underlaget räknas i kronor.
+- `codex`, `agy` och `claude_batch` går att välja men kan inte läsa av kvitton ännu.
 
 ---
 

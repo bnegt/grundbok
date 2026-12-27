@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -109,16 +110,13 @@ pub async fn upptack_lokala_servrar() -> Vec<AiLeverantorInfo> {
         .build()
         .unwrap_or_default();
 
-    let ollama_url = std::env::var("OLLAMA_HOST")
-        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
-    let strata_url = std::env::var("STRATA_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-
+    let [ollama_url, strata_url, lmstudio_url, vllm_url] =
+        ["ollama", "strata", "lmstudio", "vllm"].map(lokal_url);
     let (ollama, strata, lmstudio, vllm) = tokio::join!(
         proba_lokal(&client, "ollama", "Ollama (lokal)", "ollama", &ollama_url),
         proba_lokal(&client, "strata", "Strata / llama.cpp (lokal)", "openai_kompatibel", &strata_url),
-        proba_lokal(&client, "lmstudio", "LM Studio (lokal)", "openai_kompatibel", "http://127.0.0.1:1234"),
-        proba_lokal(&client, "vllm", "vLLM / OpenAI-kompatibel (lokal)", "openai_kompatibel", "http://127.0.0.1:8000"),
+        proba_lokal(&client, "lmstudio", "LM Studio (lokal)", "openai_kompatibel", &lmstudio_url),
+        proba_lokal(&client, "vllm", "vLLM / OpenAI-kompatibel (lokal)", "openai_kompatibel", &vllm_url),
     );
 
     let mut ut = vec![ollama, strata, lmstudio, vllm];
@@ -141,9 +139,94 @@ pub async fn upptack_lokala_servrar() -> Vec<AiLeverantorInfo> {
     ut
 }
 
-fn har_env(namn: &[&str]) -> bool {
+/// Adressen till en lokal AI-server. `OLLAMA_HOST` skrivs ofta utan `http://`.
+fn lokal_url(id: &str) -> String {
+    let (variabel, forval) = match id {
+        "strata" => ("STRATA_URL", "http://127.0.0.1:8080"),
+        "lmstudio" => ("", "http://127.0.0.1:1234"),
+        "vllm" => ("", "http://127.0.0.1:8000"),
+        _ => ("OLLAMA_HOST", "http://127.0.0.1:11434"),
+    };
+    let vald = if variabel.is_empty() { None } else { std::env::var(variabel).ok() };
+    med_http(vald.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(forval))
+}
+
+fn med_http(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if url.contains("://") {
+        url.to_string()
+    } else {
+        format!("http://{url}")
+    }
+}
+
+const CLAUDE_URL: &str = "https://api.anthropic.com";
+const CLAUDE_NYCKLAR: &[&str] = &["GRUNDBOK_ANTHROPIC_KEY", "ANTHROPIC_API_KEY"];
+const CLAUDE_FORVAL: &str = "claude-opus-5-6";
+
+/// Hur en AI-server anropas vid avläsning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protokoll {
+    Ollama,
+    OpenAiKompatibel,
+    Claude,
+}
+
+/// Allt som behövs för att läsa av ett underlag med en viss leverantör och modell.
+#[derive(Debug, Clone)]
+pub struct Anslutning {
+    pub motor: String,
+    pub modell: String,
+    pub url: String,
+    pub protokoll: Protokoll,
+    pub nyckel: Option<SecretString>,
+}
+
+/// Översätter företagets val av leverantör och modell till en anslutning för avläsning.
+pub fn anslutning(leverantor: &str, lokal_modell: &str, claude_modell: &str) -> Result<Anslutning> {
+    let protokoll = match leverantor {
+        "lokal" | "ollama" => Protokoll::Ollama,
+        "strata" | "lmstudio" | "vllm" => Protokoll::OpenAiKompatibel,
+        "claude" => Protokoll::Claude,
+        "claude_batch" => {
+            return Err(Fel::regel("Claude i omgångar (batch) stöds inte för avläsning ännu. Välj claude"))
+        }
+        annan => return Err(Fel::regel(format!("Avläsning med {annan} stöds inte ännu. Välj en annan AI-leverantör"))),
+    };
+    let motor = if leverantor == "lokal" { "ollama" } else { leverantor }.to_string();
+    if protokoll == Protokoll::Claude {
+        let nyckel = env_varde(CLAUDE_NYCKLAR)
+            .ok_or_else(|| Fel::regel("Det finns ingen API-nyckel till Claude (GRUNDBOK_ANTHROPIC_KEY)"))?;
+        let modell = if claude_modell.is_empty() { CLAUDE_FORVAL } else { claude_modell };
+        return Ok(Anslutning {
+            motor,
+            modell: modell.to_string(),
+            url: CLAUDE_URL.to_string(),
+            protokoll,
+            nyckel: Some(SecretString::from(nyckel)),
+        });
+    }
+    if lokal_modell.is_empty() {
+        return Err(Fel::regel("Välj först en AI-leverantör och modell med valj_ai_leverantor"));
+    }
+    Ok(Anslutning {
+        url: lokal_url(&motor),
+        motor,
+        modell: lokal_modell.to_string(),
+        protokoll,
+        nyckel: None,
+    })
+}
+
+fn env_varde(namn: &[&str]) -> Option<String> {
     namn.iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+fn har_env(namn: &[&str]) -> bool {
+    env_varde(namn).is_some()
 }
 
 /// Listar molnleverantörer (Claude, OpenAI/Codex, Gemini/AGY) och om API-nyckel finns konfigurerad.
@@ -155,8 +238,8 @@ pub fn moln_leverantorer() -> Vec<AiLeverantorInfo> {
             namn: "Claude (Anthropic)".to_string(),
             plats: "moln".to_string(),
             protokoll: "anthropic".to_string(),
-            url: "https://api.anthropic.com".to_string(),
-            tillganglig: har_env(&["GRUNDBOK_ANTHROPIC_KEY", "ANTHROPIC_API_KEY"]),
+            url: CLAUDE_URL.to_string(),
+            tillganglig: har_env(CLAUDE_NYCKLAR),
             modeller: vec![
                 "claude-sonnet-4-6".to_string(),
                 "claude-opus-4-6".to_string(),
@@ -252,6 +335,22 @@ pub async fn valj_leverantor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adress_utan_http_kompletteras() {
+        assert_eq!(med_http("127.0.0.1:11434"), "http://127.0.0.1:11434");
+        assert_eq!(med_http("https://ai.example.com/"), "https://ai.example.com");
+    }
+
+    #[test]
+    fn bara_leverantorer_med_avlasning_gar_att_anvanda() {
+        assert_eq!(anslutning("strata", "m", "").unwrap().protokoll, Protokoll::OpenAiKompatibel);
+        assert_eq!(anslutning("lokal", "m", "").unwrap().motor, "ollama");
+        assert!(anslutning("lokal", "", "").is_err(), "modell måste vara vald");
+        for lev in ["codex", "agy", "claude_batch"] {
+            assert!(anslutning(lev, "m", "m").is_err(), "{lev}");
+        }
+    }
 
     #[test]
     fn parsa_modeller_och_mcp_mallar() {

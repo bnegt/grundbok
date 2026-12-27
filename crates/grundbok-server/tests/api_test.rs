@@ -1068,6 +1068,31 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
 }
 
 #[tokio::test]
+async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/ai/discover"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::HOST, "bokforing.local:9200")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let args = body["agent_mcp"]["claude"]["mcpServers"]["grundbok"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(args[1], "https://bokforing.local:9200");
+}
+
+#[tokio::test]
 async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
     let (app, fid, token, _dir) = test_app().await;
 

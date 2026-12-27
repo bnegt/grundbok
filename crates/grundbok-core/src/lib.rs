@@ -13,6 +13,7 @@ pub mod bokslut;
 pub mod command;
 pub mod ctx;
 pub mod db;
+pub mod demo;
 pub mod dokument;
 pub mod faktura;
 pub mod filstore;

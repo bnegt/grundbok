@@ -172,6 +172,16 @@ impl PdfCanvas {
     }
 }
 
+/// En sida med rubrik och textrader.
+pub(crate) fn text_pdf(rubrik: &str, rader: &[String]) -> Vec<u8> {
+    let mut c = PdfCanvas::new();
+    c.text("F2", 16.0, 50.0, 780.0, rubrik);
+    for (i, rad) in rader.iter().enumerate() {
+        c.text("F1", 11.0, 50.0, 750.0 - 18.0 * i as f32, rad);
+    }
+    build_single_page_pdf(&c.buf)
+}
+
 /// Genererar kundfaktura som PDF med rader, momssummering och valfri Swish-QR.
 pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[FakturaRad]) -> Result<Vec<u8>> {
     let mut c = PdfCanvas::new();

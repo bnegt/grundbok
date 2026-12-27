@@ -643,6 +643,8 @@ pub async fn execute_med_filer(
     if dry_run && !stoder_dry_run {
         return Err(Fel::regel(format!("Provkörning stöds inte för {cmd_name}")));
     }
+    // Allt kommandot sparar hör till samma rad i händelseloggen
+    let ctx = &ctx.for_kommando(cmd_name.as_str());
 
     let result: Value = match cmd {
         Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader, underlag_ids } => {
@@ -659,10 +661,7 @@ pub async fn execute_med_filer(
             if dry_run {
                 serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
             } else {
-                let ver = tjanst::bokfor(db, ctx, &indata).await?;
-                for uid in underlag_ids {
-                    underlag::koppla_till_verifikation(db, ctx, ver.verifikation.id, uid).await?;
-                }
+                let ver = tjanst::bokfor_med_underlag(db, ctx, &indata, &underlag_ids).await?;
                 moduler
                     .publicera(
                         db,

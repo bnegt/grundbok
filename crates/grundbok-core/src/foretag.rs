@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::FromRow;
 
 use crate::auth::{generate_api_key, hash_password};
 use crate::ctx::{Actor, ForetagCtx};
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::kontoplan;
 use crate::types::{Bolagsform, Fel, Metod, Ore, Result};
 
@@ -133,7 +133,7 @@ pub async fn skapa_anvandare(
     epost: &str,
     losenord: &str,
 ) -> Result<i64> {
-    spara_anvandare(db, anvandarnamn, namn, epost, losenord, false).await
+    spara_anvandare(db, &Actor::new(0, "system", ""), None, anvandarnamn, namn, epost, losenord, false).await
 }
 
 /// Som [`skapa_anvandare`], men bara om det inte finns någon användare än.
@@ -144,11 +144,27 @@ pub async fn skapa_forsta_anvandare(
     epost: &str,
     losenord: &str,
 ) -> Result<i64> {
-    spara_anvandare(db, anvandarnamn, namn, epost, losenord, true).await
+    spara_anvandare(db, &Actor::new(0, "system", ""), None, anvandarnamn, namn, epost, losenord, true).await
 }
 
+/// Som [`skapa_anvandare`], men `actor` är den som utför det och `foretag_id` företaget hen gör det från.
+pub async fn skapa_anvandare_som(
+    db: &Db,
+    actor: &Actor,
+    foretag_id: Option<i64>,
+    anvandarnamn: &str,
+    namn: &str,
+    epost: &str,
+    losenord: &str,
+) -> Result<i64> {
+    spara_anvandare(db, actor, foretag_id, anvandarnamn, namn, epost, losenord, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn spara_anvandare(
     db: &Db,
+    actor: &Actor,
+    foretag_id: Option<i64>,
     anvandarnamn: &str,
     namn: &str,
     epost: &str,
@@ -160,7 +176,7 @@ async fn spara_anvandare(
         return Err(Fel::regel("Ange ett användarnamn"));
     }
     let hash = hash_password(losenord)?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse_utan_foretag(foretag_id, actor, "skapa_anvandare").await?;
     if bara_forsta {
         let (finns,): (bool,) =
             sqlx::query_as("SELECT EXISTS (SELECT 1 FROM anvandare)").fetch_one(&mut *tx).await?;
@@ -184,8 +200,11 @@ async fn spara_anvandare(
             Fel::Databas(e)
         }
     })?;
+    let id = res.last_insert_rowid();
+    let falt = serde_json::json!({ "anvandarnamn": uname });
+    Db::logga_andring_utan_foretag(&mut tx, foretag_id, actor, "Anvandare", id, "ny", uname, &falt).await?;
     tx.commit().await?;
-    Ok(res.last_insert_rowid())
+    Ok(id)
 }
 
 /// Skapar ett nytt företag och gör skaparen till företagsadministratör.
@@ -215,10 +234,21 @@ pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttF
     if !finns {
         return Err(Fel::regel(format!("Användare {user_id} finns inte eller är inaktiv")));
     }
-    let res = sqlx::query(
-        "INSERT INTO foretag (form, metod, ar_borjar, namn, orgnr, momsregistrerad, momsperiod) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    // Händelsen pekar på företaget och skapas före det, så id:t bestäms här och kontrolleras vid commit
+    sqlx::query("PRAGMA defer_foreign_keys = ON").execute(&mut *tx).await?;
+    let (fid,): (i64,) = sqlx::query_as(
+        "SELECT MAX((SELECT COALESCE(MAX(id), 0) FROM foretag), \
+                    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'foretag'), 0)) + 1",
     )
+    .fetch_one(&mut *tx)
+    .await?;
+    let ctx = ForetagCtx::new(fid, actor.clone());
+    let mut tx = SkrivTx::starta(tx, &ctx, "skapa_foretag").await?;
+    sqlx::query(
+        "INSERT INTO foretag (id, form, metod, ar_borjar, namn, orgnr, momsregistrerad, momsperiod) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(fid)
     .bind(data.form.as_str())
     .bind(data.metod.as_str())
     .bind(i64::from(ar_borjar))
@@ -228,7 +258,6 @@ pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttF
     .bind(&momsperiod)
     .execute(&mut *tx)
     .await?;
-    let fid = res.last_insert_rowid();
 
     sqlx::query(
         "INSERT INTO medlemskap (foretag_id, anvandare_id, admin, ratter) VALUES (?, ?, 1, '[\"las\",\"forslag\",\"skriv\",\"admin\"]')",
@@ -249,7 +278,6 @@ pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttF
         .bind(fid)
         .fetch_one(&mut *tx)
         .await?;
-    let ctx = ForetagCtx::new(fid, actor.clone());
     let falt = serde_json::json!({ "orgnr": foretag.orgnr, "administrator": user_id });
     Db::logga_andring(&mut tx, &ctx, "Foretag", fid, "ny", &foretag.namn, &falt).await?;
     tx.commit().await?;
@@ -265,7 +293,7 @@ pub async fn skapa_api_nyckel(
 ) -> Result<(i64, String)> {
     let (raw, prefix, key_hash) = generate_api_key();
     let ratter_json = serde_json::to_string(ratter)?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_api_nyckel").await?;
     let res = sqlx::query(
         "INSERT INTO api_nyckel (foretag_id, anvandare_id, namn, prefix, nyckel_hash, ratter, aktiv) \
          VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -396,7 +424,7 @@ pub fn arets_start(datum: NaiveDate, borjar: u32) -> NaiveDate {
 
 /// Hämtar eller skapar räkenskapsåret som `datum` hör till inom en pågående skrivtransaktion.
 pub async fn ar_for_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     foretag_id: i64,
     datum: NaiveDate,
 ) -> Result<Rakenskapsar> {
@@ -481,7 +509,7 @@ pub struct IngaendeBalansResultat {
 }
 
 async fn validera_ingaende_balans(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     foretag_id: i64,
     ar_id: i64,
@@ -559,7 +587,7 @@ pub async fn provkor_ingaende_balans(
     poster: &[(u16, Ore)],
 ) -> Result<IngaendeBalansResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "satt_ingaende_balans").await?;
     let (ar, rader, omslutning) =
         validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
     tx.rollback().await?;
@@ -579,7 +607,7 @@ pub async fn satt_ingaende_balans(
     poster: &[(u16, Ore)],
 ) -> Result<IngaendeBalansResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "satt_ingaende_balans").await?;
     let (ar, rader, omslutning) =
         validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
     let fore: Vec<(i64, i64)> =
@@ -599,12 +627,6 @@ pub async fn satt_ingaende_balans(
             .execute(&mut *tx)
             .await?;
     }
-    Db::logga_handelse(
-        &mut tx,
-        ctx,
-        &format!("Ingående balans sparad för {}", ar.etikett()),
-    )
-    .await?;
     let fore: Vec<_> = fore.iter().map(|(konto, ore)| serde_json::json!({ "konto": konto, "ore": ore })).collect();
     let handling = if fore.is_empty() { "ny" } else { "andrad" };
     let falt = serde_json::json!({ "rader": [fore, rader] });
@@ -631,45 +653,7 @@ pub async fn lagg_till_delagare(
     andel_t: i64,
     andel_n: i64,
 ) -> Result<Delagare> {
-    if !(1..=4).contains(&plats) {
-        return Err(Fel::regel("Delägarens plats måste vara 1–4"));
-    }
-    if !matches!(slag, "person" | "foretag") {
-        return Err(Fel::regel("Ogiltigt delägarslag (välj person eller foretag)"));
-    }
-    if andel_t <= 0 || andel_n <= 0 {
-        return Err(Fel::regel("Andelen måste vara större än noll"));
-    }
-    let mut tx = db.begin_write().await?;
-    let res = sqlx::query(
-        "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
-         VALUES (?, ?, ?, ?, 'bolagsman', 0, ?, ?, ?)",
-    )
-    .bind(ctx.id())
-    .bind(i64::from(plats))
-    .bind(namn.trim())
-    .bind(slag)
-    .bind(nr.trim())
-    .bind(andel_t)
-    .bind(andel_n)
-    .execute(&mut *tx)
-    .await?;
-    let d: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ?")
-        .bind(res.last_insert_rowid())
-        .fetch_one(&mut *tx)
-        .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Delagare",
-        d.id,
-        "ny",
-        &d.namn,
-        &serde_json::json!({"plats": plats, "slag": slag}),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(d)
+    spara_delagare(db, ctx, plats, namn, slag, "bolagsman", Ore(0), nr, andel_t, andel_n).await
 }
 
 /// Lägger till en delägare i ett kommanditbolag (komplementär eller kommanditdelägare med insatsbelopp).
@@ -692,18 +676,55 @@ pub async fn lagg_till_kb_delagare(
     if roll == "kommanditdelagare" && insats_ore.raw() <= 0 {
         return Err(Fel::regel("En kommanditdelägare måste ha ett insatsbelopp större än noll"));
     }
-    let d = lagg_till_delagare(db, ctx, plats, namn, slag, nr, andel_t, andel_n).await?;
-    sqlx::query("UPDATE delagare SET roll = ?, insats_ore = ? WHERE id = ?")
-        .bind(roll)
-        .bind(insats_ore.raw())
-        .bind(d.id)
-        .execute(db.pool())
+    spara_delagare(db, ctx, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spara_delagare(
+    db: &Db,
+    ctx: &ForetagCtx,
+    plats: u8,
+    namn: &str,
+    slag: &str,
+    roll: &str,
+    insats_ore: Ore,
+    nr: &str,
+    andel_t: i64,
+    andel_n: i64,
+) -> Result<Delagare> {
+    if !(1..=4).contains(&plats) {
+        return Err(Fel::regel("Delägarens plats måste vara 1–4"));
+    }
+    if !matches!(slag, "person" | "foretag") {
+        return Err(Fel::regel("Ogiltigt delägarslag (välj person eller foretag)"));
+    }
+    if andel_t <= 0 || andel_n <= 0 {
+        return Err(Fel::regel("Andelen måste vara större än noll"));
+    }
+    let mut tx = db.begin_handelse(ctx, "lagg_till_delagare").await?;
+    let res = sqlx::query(
+        "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(i64::from(plats))
+    .bind(namn.trim())
+    .bind(slag)
+    .bind(roll)
+    .bind(insats_ore.raw())
+    .bind(nr.trim())
+    .bind(andel_t)
+    .bind(andel_n)
+    .execute(&mut *tx)
+    .await?;
+    let d: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ?")
+        .bind(res.last_insert_rowid())
+        .fetch_one(&mut *tx)
         .await?;
-    let uppd: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ?")
-        .bind(d.id)
-        .fetch_one(db.pool())
-        .await?;
-    Ok(uppd)
+    let falt = serde_json::json!({ "plats": plats, "slag": slag, "roll": roll, "insats_ore": insats_ore });
+    Db::logga_andring(&mut tx, ctx, "Delagare", d.id, "ny", &d.namn, &falt).await?;
+    tx.commit().await?;
+    Ok(d)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -759,7 +780,7 @@ pub async fn uppdatera_foretag(
         }
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "uppdatera_foretag").await?;
     let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_optional(&mut *tx)
@@ -856,7 +877,7 @@ pub async fn uppdatera_foretag(
 /// Byter bokföringsmetod (`kontant` <-> `faktura`).
 /// Tillåts inte om något öppet räkenskapsår redan har bokförda verifikationer.
 pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> Result<Foretag> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "byt_bokforingsmetod").await?;
     let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_optional(&mut *tx)
@@ -939,7 +960,7 @@ pub async fn byt_momsperiod(db: &Db, ctx: &ForetagCtx, ny_period: &str) -> Resul
         return Err(Fel::regel("Ogiltig momsperiod. Välj ar, kvartal eller manad."));
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "byt_momsperiod").await?;
     let fore: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_optional(&mut *tx)
@@ -1012,7 +1033,7 @@ pub async fn spara_kontoval(
         }
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "spara_kontoval").await?;
     let befintligt: Option<Konto> = sqlx::query_as("SELECT * FROM konto WHERE nummer = ?")
         .bind(i64::from(konto))
         .fetch_optional(&mut *tx)
@@ -1115,7 +1136,7 @@ pub async fn lagg_till_bankkonto(
     let kontonr = kontonr.trim();
 
     let finns = alla_konton(db, ctx.id()).await?.contains_key(&konto);
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "lagg_till_bankkonto").await?;
     if !finns {
         return Err(Fel::regel(format!(
             "Konto {konto} finns inte i kontoplanen. Lägg till kontot först."
@@ -1162,7 +1183,7 @@ pub async fn lagg_till_bankkonto(
 
 /// Tar bort ett bankkonto från företagets lista över bankkonton.
 pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<()> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ta_bort_bankkonto").await?;
     let bk: Bankkonto =
         sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? AND konto_id = ?")
             .bind(ctx.id())
@@ -1189,7 +1210,7 @@ pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, FromRow)]
 pub struct Mall {
     pub id: i64,
     pub foretag_id: i64,
@@ -1251,22 +1272,43 @@ pub struct UppdateraMall {
     pub visa_qr: Option<bool>,
 }
 
-/// Hämtar företagets faktura- och dokumentmall (skapar standardrad vid behov).
+impl Mall {
+    /// Det som gäller innan företaget har sparat något. Samma värden som schemats standardvärden.
+    fn standard(foretag_id: i64) -> Self {
+        Self {
+            foretag_id,
+            logotyp_bredd: 45,
+            farg: "#333333".into(),
+            typsnitt: "DejaVuSans".into(),
+            topp: 45,
+            visa_fot: true,
+            offert_rubrik: "Offert".into(),
+            offert_dagar: 30,
+            offert_underskrift: true,
+            foljesedel_rubrik: "Följesedel".into(),
+            foljesedel_underskrift: true,
+            bestallning_rubrik: "Beställning".into(),
+            val: "{}".into(),
+            nasta_offert: 1,
+            nasta_foljesedel: 1,
+            visa_qr: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Hämtar företagets faktura- och dokumentmall, eller standardmallen om ingen är sparad.
 pub async fn hamta_mall(db: &Db, foretag_id: i64) -> Result<Mall> {
-    sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)")
+    let mall: Option<Mall> = sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?")
         .bind(foretag_id)
-        .execute(db.pool())
+        .fetch_optional(db.pool())
         .await?;
-    let mall: Mall = sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?")
-        .bind(foretag_id)
-        .fetch_one(db.pool())
-        .await?;
-    Ok(mall)
+    Ok(mall.unwrap_or_else(|| Mall::standard(foretag_id)))
 }
 
 /// Uppdaterar företagets faktura- och dokumentmall och loggar ändringen.
 pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) -> Result<Mall> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "uppdatera_mall").await?;
     sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)")
         .bind(ctx.id())
         .execute(&mut *tx)

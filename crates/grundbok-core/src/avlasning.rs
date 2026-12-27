@@ -436,7 +436,7 @@ pub async fn las_av_med(
     let tolkat = fraga(a, &dok, &namn, &mut svar).await;
     let sekunder = start.elapsed().as_secs_f64();
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "las_av_underlag").await?;
     let fel = tolkat.as_ref().err().map(ToString::to_string).unwrap_or_default();
     let mut anvand = false;
     let mut kontoforslag = None;
@@ -508,7 +508,7 @@ pub async fn las_av_med(
 
 /// Registrerar avläsningen innan något skickas, så att samma underlag inte läses av (och betalas) två gånger samtidigt.
 async fn paborja(db: &Db, ctx: &ForetagCtx, underlag_id: i64, a: &Anslutning) -> Result<i64> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "las_av_underlag").await?;
     let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(underlag_id)
         .bind(ctx.id())

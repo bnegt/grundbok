@@ -4,6 +4,8 @@
 //! en explicit `ForetagCtx`, vilket gör att kompilatorn garanterar att inget anrop kan
 //! blanda ihop data mellan företag.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::types::ForetagId;
 
 /// Vem som utför en åtgärd (hamnar i `skapad_av`, `Handelse` och `Andring`).
@@ -29,6 +31,16 @@ impl Actor {
 pub struct ForetagCtx {
     pub foretag_id: ForetagId,
     pub actor: Actor,
+    pub(crate) kommando: Option<Arc<Kommando>>,
+}
+
+/// Ett pågående kommando. Alla dess transaktioner hör till samma rad i `handelse`.
+#[derive(Debug)]
+pub(crate) struct Kommando {
+    pub namn: String,
+    pub orsakad_av: Option<i64>,
+    /// Sätts när kommandots första transaktion har sparats.
+    pub handelse_id: OnceLock<i64>,
 }
 
 impl ForetagCtx {
@@ -36,7 +48,28 @@ impl ForetagCtx {
         Self {
             foretag_id: ForetagId(foretag_id),
             actor,
+            kommando: None,
         }
+    }
+
+    /// Samma företag och aktör, för ett nytt kommando.
+    pub fn for_kommando(&self, namn: impl Into<String>) -> Self {
+        self.med_kommando(namn.into(), None)
+    }
+
+    /// Samma företag och aktör, för något som händer till följd av det här kommandot.
+    pub fn for_foljd(&self, namn: impl Into<String>) -> Self {
+        self.med_kommando(namn.into(), self.handelse_id())
+    }
+
+    fn med_kommando(&self, namn: String, orsakad_av: Option<i64>) -> Self {
+        let kommando = Kommando { namn, orsakad_av, handelse_id: OnceLock::new() };
+        Self { kommando: Some(Arc::new(kommando)), ..self.clone() }
+    }
+
+    /// Kommandots rad i händelseloggen, när något har sparats.
+    pub fn handelse_id(&self) -> Option<i64> {
+        self.kommando.as_ref().and_then(|k| k.handelse_id.get().copied())
     }
 
     pub fn id(&self) -> i64 {

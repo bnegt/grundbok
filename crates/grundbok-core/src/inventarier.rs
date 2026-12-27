@@ -2,10 +2,10 @@
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::foretag::{Foretag, Rakenskapsar};
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
 use crate::types::{Bolagsform, Fel, Ore, Result};
@@ -139,7 +139,7 @@ pub async fn skapa_inventarie(
     if anskaffning_ore.raw() <= 0 {
         return Err(Fel::regel("Anskaffningsvärdet måste vara större än noll"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_inventarie").await?;
     let res = sqlx::query(
         "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, anvandningstid, anteckning) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -381,7 +381,7 @@ pub async fn bokfor_avskrivning(
     let ib = summa_12xx(&tjanst::ingaende(db, ar).await?);
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_avskrivning_ef").await?;
     let underlag = berakna_fran(&mut tx, ar, ib, forsta, manader).await?;
 
     if !underlag.bokford.is_zero() {
@@ -634,7 +634,7 @@ pub async fn avyttra(
     avyttring: &Avyttring,
 ) -> Result<(Inventarie, Option<VerifikationMedRader>)> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "avyttra_inventarie").await?;
     let (inv, ver) = forbered_avyttring(&mut tx, ctx, inventarie_id, avyttring).await?;
     let ver = match ver {
         Some(ver) => Some(tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?),
@@ -649,7 +649,7 @@ pub async fn avyttra(
 }
 
 async fn satt_avgang(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     inv: &Inventarie,
     slag: &str,
@@ -679,7 +679,7 @@ async fn satt_avgang(
 /// Ångrar en registrerad försäljning eller utrangering. Finns en verifikation vänds den.
 pub async fn angra_avyttring(db: &Db, ctx: &ForetagCtx, inventarie_id: i64) -> Result<Inventarie> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "angra_avyttring").await?;
     let inv: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
         .bind(inventarie_id)
         .bind(ctx.id())
@@ -710,7 +710,7 @@ pub async fn angra_avyttring(db: &Db, ctx: &ForetagCtx, inventarie_id: i64) -> R
 
 /// När avyttringens verifikation vänds finns inventariet kvar igen. Anropas av `tjanst::ratta_tx()`.
 pub(crate) async fn aterstall_vid_rattelse(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     ver_id: i64,
     datum: NaiveDate,

@@ -137,7 +137,7 @@ impl ModulRegistry {
     /// Skickar en domänhändelse till alla inbyggda moduler + externa webhooks.
     pub async fn publicera(&self, db: &Db, ctx: &ForetagCtx, handelse: &DomanHandelse) {
         for m in &self.moduler {
-            if let Err(e) = m.pa_handelse(db, ctx, handelse).await {
+            if let Err(e) = m.pa_handelse(db, &ctx.for_foljd(format!("modul_{}", m.namn())), handelse).await {
                 tracing::error!("Modulen '{}' misslyckades på {}: {}", m.namn(), handelse.namn(), e);
             }
         }
@@ -192,7 +192,7 @@ pub async fn registrera_extern(
     if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
         return Err(Fel::regel("Ogiltigt modulnamn (använd a-z, 0-9, - eller _)"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "registrera_extern_modul").await?;
     let fore: Option<ExternModul> = sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
         .bind(ctx.id())
         .bind(&n)

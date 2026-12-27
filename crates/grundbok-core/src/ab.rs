@@ -239,7 +239,7 @@ pub async fn bokfor_vinstdisposition(
     }
     // Året skapas först när något bokförs i det, så transaktionen rullas tillbaka här.
     let ar = {
-        let mut tx = db.begin_write().await?;
+        let mut tx = db.begin_handelse(ctx, "ab_bokfor_vinstdisposition").await?;
         let ar = ar_for_tx(&mut tx, ctx.id(), stamma_datum).await?;
         tx.rollback().await?;
         ar
@@ -324,7 +324,7 @@ pub async fn bokfor_agarskuld(
     // Kredit (minus) på 2893 = bolaget är skyldigt personen; debet (plus) = återbetalning.
     let ore_2893 = if slag == "aterbetalning" { belopp } else { -belopp };
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ab_bokfor_agarskuld").await?;
 
     let ver = tjanst::bokfor_tx(
         &mut tx,

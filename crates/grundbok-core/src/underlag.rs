@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::filstore::{validera_bild, FileStore};
 use crate::kontoplan;
 use crate::foretag::{alla_konton, hamta_foretag, Foretag, Konto};
@@ -84,7 +84,7 @@ pub async fn spara(
     );
     let sparad = store.write_atomic(&rel_path, data)?;
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ladda_upp_underlag").await?;
     let res = sqlx::query(
         "INSERT INTO underlag (foretag_id, fil, filnamn, mime, sha256, skapad_av_id, status) \
          VALUES (?, ?, ?, ?, ?, ?, 'ny')",
@@ -282,7 +282,7 @@ pub async fn bokfor_underlag(
     motkonto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_underlag").await?;
     let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_one(&mut *tx)
@@ -343,6 +343,19 @@ pub async fn koppla_till_verifikation(
     verifikation_id: i64,
     underlag_id: i64,
 ) -> Result<i64> {
+    let mut tx = db.begin_handelse(ctx, "koppla_underlag").await?;
+    let id = koppla_underlag_tx(&mut tx, ctx, verifikation_id, underlag_id).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Kopplar underlaget inom en pågående transaktion och loggar det.
+pub(crate) async fn koppla_underlag_tx(
+    tx: &mut SkrivTx<'_>,
+    ctx: &ForetagCtx,
+    verifikation_id: i64,
+    underlag_id: i64,
+) -> Result<i64> {
     // Verifiera att både verifikationen och underlaget tillhör företaget
     let ver_ok: Option<(i64,)> = sqlx::query_as(
         "SELECT v.id FROM verifikation v \
@@ -351,7 +364,7 @@ pub async fn koppla_till_verifikation(
     )
     .bind(verifikation_id)
     .bind(ctx.id())
-    .fetch_optional(db.pool())
+    .fetch_optional(&mut **tx)
     .await?;
     if ver_ok.is_none() {
         return Err(Fel::saknas("Verifikationen finns inte"));
@@ -360,29 +373,28 @@ pub async fn koppla_till_verifikation(
     let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(underlag_id)
         .bind(ctx.id())
-        .fetch_optional(db.pool())
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
 
-    let mut tx = db.begin_write().await?;
     let res = sqlx::query(
         "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
     )
     .bind(verifikation_id)
     .bind(u.id)
     .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let kid = res.last_insert_rowid();
 
     if matches!(u.status.as_str(), "ny" | "klar") {
         sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?")
             .bind(u.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     Db::logga_andring(
-        &mut tx,
+        tx,
         ctx,
         "Koppling",
         kid,
@@ -391,7 +403,6 @@ pub async fn koppla_till_verifikation(
         &serde_json::json!({ "verifikation_id": verifikation_id, "underlag_id": u.id }),
     )
     .await?;
-    tx.commit().await?;
     Ok(kid)
 }
 
@@ -420,7 +431,7 @@ pub struct UnderlagUppgifter {
     pub obetald: Option<bool>,
 }
 
-async fn hamta_obokfort(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
+async fn hamta_obokfort(tx: &mut SkrivTx<'_>, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
     let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(id)
         .bind(ctx.id())
@@ -435,7 +446,7 @@ async fn hamta_obokfort(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, ctx: &Fore
 }
 
 /// En avläsning som pågår får inte skriva över det en person just har bestämt.
-async fn avbryt_avlasning(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, underlag_id: i64) -> Result<()> {
+async fn avbryt_avlasning(tx: &mut SkrivTx<'_>, underlag_id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE avlasning SET status = 'fel', fel = 'Underlaget ändrades av en person under avläsningen' \
          WHERE underlag_id = ? AND status = 'vantar'",
@@ -454,7 +465,7 @@ pub async fn spara_uppgifter(
     nya: &UnderlagUppgifter,
 ) -> Result<Underlag> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "spara_underlag_uppgifter").await?;
     let gammalt = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
     let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
@@ -553,14 +564,14 @@ pub async fn markera_bilaga(
     underlag_id: i64,
     beskrivning: Option<&str>,
 ) -> Result<Underlag> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "markera_bilaga").await?;
     let u = markera_bilaga_tx(&mut tx, ctx, underlag_id, beskrivning).await?;
     tx.commit().await?;
     Ok(u)
 }
 
 pub(crate) async fn markera_bilaga_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     underlag_id: i64,
     beskrivning: Option<&str>,
@@ -584,7 +595,7 @@ pub(crate) async fn markera_bilaga_tx(
 
 /// Skriver de ändrade fälten med gammalt och nytt värde till ändringsloggen.
 async fn logga_uppgifter(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     fore: &Underlag,
     efter: &Underlag,
@@ -623,7 +634,7 @@ pub async fn komplettera(
     datum: Option<NaiveDate>,
 ) -> Result<Komplettering> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "komplettera_kvitto").await?;
     let ut = komplettera_tx(&mut tx, &konton, ctx, underlag_id, verifikation_id, datum).await?;
     tx.commit().await?;
     Ok(ut)
@@ -638,7 +649,7 @@ pub async fn provkor_komplettera(
     datum: Option<NaiveDate>,
 ) -> Result<Option<ProvkorResultat>> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "komplettera_kvitto").await?;
     let ut = komplettera_tx(&mut tx, &konton, ctx, underlag_id, verifikation_id, datum).await?;
     tx.rollback().await?;
     ut.ny
@@ -651,7 +662,7 @@ pub async fn provkor_komplettera(
 }
 
 async fn komplettera_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, crate::foretag::Konto>,
     ctx: &ForetagCtx,
     underlag_id: i64,
@@ -803,7 +814,7 @@ async fn komplettera_tx(
 }
 
 async fn koppla_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     verifikation_id: i64,
     underlag_id: i64,

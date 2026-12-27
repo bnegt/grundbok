@@ -258,6 +258,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 - **Loggas:** alla skrivande kommandon, till exempel verifikationer, kunder, fakturor, offerter, bankimporter, bankregler, avstämningar, ingående balans, bokslut, inventarier, förslag och inställningar. Dessutom nya API-nycklar, webhooks, moduler, lagerartiklar och lagersaldon.
 - **`handling`** är `ny`, `andrad` eller `bort`. Vid en ändring visar `falt` värdet före och efter, `[före, efter]`. När en bankregel tas bort sparas hela regeln.
+- **`handelse_id`** visar vilka ändringar som hör till samma kommando. Rader från tiden före händelseloggen saknar det.
 - **Hemligheter loggas aldrig.** För en API-nyckel sparas namn, prefix och rättigheter. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
 - **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
 
@@ -400,6 +401,9 @@ Säkerhetskopiera regelbundet:
 Saknas en fil eller stämmer den inte med sin kontrollsumma nekas exporten med `409` och en lista på filerna. Leta då upp filen i en äldre säkerhetskopia. Behöver du paketet ändå lägger du till `?tillat_trasiga=true`. Filerna som fattas står då under `trasiga_filer` i manifestet, och antalet i svarshuvudet `X-Grundbok-Trasiga-Filer`.
 
 Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler och sparade dokument har ingen kontrollsumma, så för dem märks bara om filen saknas.
+
+### Nya versioner av Grundbok
+En ny version uppgraderar databasens schema själv när den startar. Går något fel ändras ingenting. Säkerhetskopiera ändå `--data-dir` först, eftersom en äldre version inte ska användas på en uppgraderad databas.
 
 ---
 

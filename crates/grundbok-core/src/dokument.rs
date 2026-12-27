@@ -64,7 +64,7 @@ pub async fn skapa_och_numrera(
     if rader.is_empty() {
         return Err(Fel::regel("Lägg till minst en rad"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_dokument").await?;
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
         .bind(kund_id)
         .bind(ctx.id())
@@ -144,7 +144,7 @@ pub async fn skapa_och_numrera(
 
 /// Konverterar en offert/följesedel till ett fakturautkast och länkar dem.
 pub async fn till_faktura(db: &Db, ctx: &ForetagCtx, dokument_id: i64, betalningsvillkor: i64) -> Result<Faktura> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "gor_faktura_av_dokument").await?;
     let dok: Dokument = sqlx::query_as("SELECT * FROM dokument WHERE id = ? AND foretag_id = ?")
         .bind(dokument_id)
         .bind(ctx.id())

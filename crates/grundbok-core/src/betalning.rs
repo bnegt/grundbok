@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 
 use crate::bank::Banktransaktion;
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
 use crate::foretag::{alla_konton, hamta_foretag};
 use crate::kontoplan;
@@ -68,7 +68,7 @@ pub(crate) const REGLERAT: &str =
 
 /// Väljer bankkonto för en betalning. Kommer den från en bankrad måste belopp, datum och konto stämma med raden.
 async fn valj_bankkonto_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     foretag_id: i64,
     bankrad_id: Option<i64>,
     bankkonto: Option<u16>,
@@ -123,7 +123,7 @@ async fn valj_bankkonto_tx(
 /// Sätter ett bokfört underlag till `obetald` så länge något återstår att betala, annars `bokford`.
 /// Underlag utan aktiv koppling lämnas orörda.
 pub(crate) async fn uppdatera_betalstatus_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     foretag_id: i64,
     underlag_id: i64,
 ) -> Result<()> {
@@ -180,7 +180,7 @@ pub async fn betala_kundfaktura(
     }
     let foretag = hamta_foretag(db, ctx.id()).await?;
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "betala_kundfaktura").await?;
 
     let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
         .bind(faktura_id)
@@ -371,7 +371,7 @@ pub async fn bokfor_kundforlust(
 ) -> Result<VerifikationMedRader> {
     let foretag = hamta_foretag(db, ctx.id()).await?;
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_kundforlust").await?;
 
     let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
         .bind(faktura_id)
@@ -503,7 +503,7 @@ pub async fn betala_leverantorsfaktura(
         return Err(Fel::regel("Betalningsbeloppet måste vara större än noll"));
     }
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "betala_leverantorsfaktura").await?;
     let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_one(&mut *tx)

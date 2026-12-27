@@ -162,7 +162,7 @@ pub async fn spara_bankimport(
     );
     let sparad = store.write_atomic(&rel, raw_data)?;
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "importera_bank").await?;
     let imp_res = sqlx::query(
         "INSERT INTO bankimport (foretag_id, fil, filnamn, konto_id, klar, inklistrad, skapad_av_id) \
          VALUES (?, ?, ?, ?, 1, ?, ?)",
@@ -279,7 +279,7 @@ pub async fn bokfor_bankrad(
     motpart: &str,
 ) -> Result<VerifikationMedRader> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_bankrad").await?;
 
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t \
@@ -343,7 +343,7 @@ pub async fn ignorera_bankrad(
     ctx: &ForetagCtx,
     bankrad_id: i64,
 ) -> Result<Banktransaktion> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ignorera_bankrad").await?;
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t \
          JOIN bankimport i ON i.id = t.imp_id \
@@ -388,7 +388,7 @@ pub async fn aterstall_bankrad(
     ctx: &ForetagCtx,
     bankrad_id: i64,
 ) -> Result<Banktransaktion> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "aterstall_bankrad").await?;
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t \
          JOIN bankimport i ON i.id = t.imp_id \
@@ -430,7 +430,7 @@ pub async fn aterstall_bankrad(
 /// Ångrar och tar bort en hel bankimport om ingen av dess rader är bokförd.
 /// Returnerar antal borttagna bankrader.
 pub async fn angra_bankimport(db: &Db, ctx: &ForetagCtx, import_id: i64) -> Result<usize> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "angra_bankimport").await?;
     let imp: Option<(i64, String, i64)> = sqlx::query_as(
         "SELECT id, filnamn, konto_id FROM bankimport WHERE id = ? AND foretag_id = ?",
     )
@@ -539,7 +539,7 @@ pub async fn skapa_regel(
     ore: Ore,
 ) -> Result<Regel> {
     validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_bankregel").await?;
     let res = sqlx::query(
         "INSERT INTO regel (foretag_id, innehaller, riktning, konto_id, namn, motpart, ore) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -577,7 +577,7 @@ pub async fn andra_regel(
     ore: Ore,
 ) -> Result<Regel> {
     validera_regel(db, ctx.id(), innehaller, riktning, konto, ore).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "andra_bankregel").await?;
     let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
         .bind(regel_id)
         .bind(ctx.id())
@@ -611,7 +611,7 @@ pub async fn andra_regel(
 
 /// Tar bort en standardregel.
 pub async fn ta_bort_regel(db: &Db, ctx: &ForetagCtx, regel_id: i64) -> Result<()> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ta_bort_bankregel").await?;
     let fore: Regel = sqlx::query_as("SELECT * FROM regel WHERE id = ? AND foretag_id = ?")
         .bind(regel_id)
         .bind(ctx.id())
@@ -710,7 +710,7 @@ pub async fn skapa_avstamning(
         )));
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_avstamning").await?;
     // Saldot räknades utanför skrivlåset. Har något bokförts sedan dess gäller det kanske inte.
     let (efter,): (i64,) = sqlx::query_as(SENASTE).fetch_one(&mut *tx).await?;
     if efter != fore {

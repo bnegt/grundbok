@@ -148,6 +148,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
+| `GET /api/v1/companies/{id}/closing/k2` | K2-årsredovisning för AB som JSON (inkl. flerårsöversikt & jämförelseår) |
+| `GET /api/v1/companies/{id}/closing/k2/pdf` | Komplett 4-sidig K2-årsredovisning (PDF inkl. fastställelseintyg) |
 | `GET /api/v1/companies/{id}/closing/ink2` | INK2R, INK2S och bolagsskatt 20,6 % (AB) |
 | `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB/KB) |
 | `GET /api/v1/companies/{id}/ab/owner-debt` | Ägarskuld per person på konto 2893 (AB) |

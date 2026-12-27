@@ -3,6 +3,8 @@ use grundbok_core::ab;
 use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
+use grundbok_core::k2_ab;
+use grundbok_core::pdf;
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
 use grundbok_core::{Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
 
@@ -118,6 +120,37 @@ async fn ab_bolagsskatt_pfond_utdelning_agarskuld_och_ink2() {
     .unwrap();
     let saldon = ab::agarskuld_saldon(&db, ctx.id()).await.unwrap();
     assert_eq!(saldon, vec![("Karin".to_string(), Ore(100_000))]);
+
+    // Betald F-skatt (2518) 20 000 kr mot beräknad skatt (2512) 16 480 kr -> skattefordran (1640) 3 520 kr
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 7, 1).unwrap(),
+            text: "Preliminär F-skatt".into(),
+            motpart: "Skatteverket".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 2518, ore: Ore(2_000_000) },
+                NyRad { konto: 1630, ore: Ore(-2_000_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let avrak = ab::avrakna_fskatt(&db, &ctx, &ar).await.unwrap();
+    assert!(avrak.rader.iter().any(|r| r.konto_id == 1640 && r.ore == 352_000));
+
+    // K2-årsredovisning (JSON + 4-sidig PDF)
+    let k2 = k2_ab::berakna(&db, &ar).await.unwrap();
+    assert_eq!(k2.flerarsoversikt.len(), 1);
+    assert_eq!(k2.flerarsoversikt[0].nettoomsattning_kr, 100_000);
+    let pdf_bytes = pdf::k2_arsredovisning_pdf(&k2).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+    assert!(String::from_utf8_lossy(&pdf_bytes).contains("/Count 4"));
 }
 
 #[tokio::test]

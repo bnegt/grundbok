@@ -18,6 +18,7 @@ use grundbok_core::foretag::{self, Foretag, Konto, NyttForetag, Rakenskapsar};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier;
+use grundbok_core::k2_ab;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
 use grundbok_core::paket;
@@ -210,6 +211,8 @@ fn default_version() -> String {
         godkann_forslag_ep,
         oversikt_ep,
         k1_ep,
+        k2_ep,
+        k2_pdf_ep,
         ink2_ep,
         ink4_ep,
         ab_agarskuld_ep,
@@ -751,6 +754,40 @@ async fn k1_ep(
     Ok(Json(serde_json::to_value(k1).map_err(Fel::Json)?))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2", responses((status = 200)))]
+async fn k2_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    Ok(Json(serde_json::to_value(k2).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2/pdf", responses((status = 200)))]
+async fn k2_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf"),
+            (header::CONTENT_DISPOSITION, "inline; filename=\"arsredovisning-k2.pdf\""),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink2", responses((status = 200)))]
 async fn ink2_ep(
     State(state): State<Arc<AppState>>,
@@ -956,6 +993,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
+        .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
+        .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
         .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))

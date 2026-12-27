@@ -256,3 +256,48 @@ pub async fn agarskuld_saldon(db: &Db, foretag_id: i64) -> Result<Vec<(String, O
     .await?;
     Ok(rows.into_iter().map(|(n, s)| (n, Ore(-s))).collect())
 }
+
+/// Avräknar betald F-skatt (2518) mot beräknad inkomstskatt (2512) på balansdagen.
+/// Överskott blir skattefordran (1640), underskott blir skatteskuld (2510).
+pub async fn avrakna_fskatt(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+) -> Result<VerifikationMedRader> {
+    krav_ab(db, ctx.id()).await?;
+    let ub = tjanst::utgaende(db, ar).await?;
+    let fskatt = *ub.get(&kontoplan::BETALD_FSKATT).unwrap_or(&Ore::ZERO); // normalt debet (+)
+    let beraknad = *ub.get(&kontoplan::BERAKNAD_SKATT).unwrap_or(&Ore::ZERO); // normalt kredit (-)
+    if fskatt.is_zero() && beraknad.is_zero() {
+        return Err(Fel::regel("Det finns varken betald F-skatt (2518) eller beräknad skatt (2512) att avräkna"));
+    }
+
+    let netto = fskatt + beraknad; // > 0 => fordran (1640 debet), < 0 => skuld (2510 kredit)
+    let mut rader = Vec::new();
+    if !fskatt.is_zero() {
+        rader.push(NyRad { konto: kontoplan::BETALD_FSKATT, ore: -fskatt });
+    }
+    if !beraknad.is_zero() {
+        rader.push(NyRad { konto: kontoplan::BERAKNAD_SKATT, ore: -beraknad });
+    }
+    if netto.raw() > 0 {
+        rader.push(NyRad { konto: kontoplan::SKATTEFORDRAN, ore: netto });
+    } else if netto.raw() < 0 {
+        rader.push(NyRad { konto: kontoplan::SKATTESKULD, ore: netto });
+    }
+    tjanst::bokfor(
+        db,
+        ctx,
+        &NyVerifikation {
+            datum: ar.slut_date()?,
+            text: format!("Avräkning F-skatt mot beräknad skatt {}", ar.etikett()),
+            motpart: INTERN.to_string(),
+            hanvisning: format!("Skatteavräkning {}", ar.etikett()),
+            kalla: "bokslut".to_string(),
+            rader,
+            rattar_id: None,
+            i_last_period: true,
+        },
+    )
+    .await
+}

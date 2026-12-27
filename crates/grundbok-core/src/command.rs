@@ -156,6 +156,9 @@ pub enum Command {
         belopp: Ore,
         text: String,
     },
+    AbAvraknaFskatt {
+        ar_id: i64,
+    },
     LaggTillDelagare {
         plats: u8,
         namn: String,
@@ -233,6 +236,7 @@ impl Command {
             Self::AbBokforPeriodiseringsfond { .. } => "ab_bokfor_periodiseringsfond",
             Self::AbBokforVinstdisposition { .. } => "ab_bokfor_vinstdisposition",
             Self::AbBokforAgarskuld { .. } => "ab_bokfor_agarskuld",
+            Self::AbAvraknaFskatt { .. } => "ab_avrakna_fskatt",
             Self::LaggTillDelagare { .. } => "lagg_till_delagare",
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
@@ -274,6 +278,7 @@ impl Command {
             CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
             CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
             CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
+            CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
             CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
@@ -474,6 +479,10 @@ pub async fn execute(
         Command::AbBokforAgarskuld { datum, person_id, namn, slag, motkonto, belopp, text } => {
             let (ver, post) = ab::bokfor_agarskuld(db, ctx, datum, person_id, &namn, &slag, motkonto, belopp, &text).await?;
             json!({ "verifikation": ver, "agarskuld": post })
+        }
+        Command::AbAvraknaFskatt { ar_id } => {
+            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            serde_json::to_value(ab::avrakna_fskatt(db, ctx, &ar).await?)?
         }
         Command::LaggTillDelagare { plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n } => {
             let d = if let Some(r) = roll {

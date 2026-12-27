@@ -34,6 +34,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
 
+  test-django:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "Django>=5.2,<6" ./clients/python
+      - run: python -m django test --settings=tests.settings
+        working-directory: clients/django
+
   build-windows:
     runs-on: windows-latest
     steps:

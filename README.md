@@ -32,6 +32,7 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 | `grundbok-migrate` | `crates/grundbok-migrate` | Engångsverktyg som skrivskyddat migrerar bokföring och kvitton från en äldre Django/SQLite-databas (`db.sqlite3`) med 0 öres paritetskontroll. |
 | `grundbok-mod-lager` | `crates/grundbok-mod-lager` | Valbar lagermodul (`--features lager`) med egna `mod_lager_*`-tabeller och automatiskt lageruttag vid utfärdad faktura. |
 | Python-klient | `clients/python/grundbok_client.py` | Tunn, beroendefri HTTP-klient för Django eller andra Python-projekt. |
+| Django-app | [`clients/django`](clients/django/README.md) | Färdiga sidor för Django-projekt, med mallar som går att ersätta. Läser bara, än så länge. |
 | Bevis-UI | `examples/enkel-ui/index.html` | Enkel fristående HTML/JS-klient byggd enbart mot OpenAPI-specifikationen. |
 | Paketering | `packaging/` | Härdad Linux `systemd`-tjänst (`packaging/linux/grundbok.service`) och Windows Inno Setup-installerare (`packaging/windows/installer.iss`). |
 

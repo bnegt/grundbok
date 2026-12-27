@@ -133,6 +133,20 @@ class GrundbokClient:
         q = f"?ar_id={ar_id}" if ar_id else ""
         return self._request("GET", f"/api/v1/companies/{self.company_id}/reports/income-statement{q}")
 
+    def balance_sheet(self, ar_id: int | None = None) -> dict[str, Any]:
+        q = f"?ar_id={ar_id}" if ar_id else ""
+        return self._request("GET", f"/api/v1/companies/{self.company_id}/reports/balance-sheet{q}")
+
+    def general_ledger(self, ar_id: int | None = None, konto: int | None = None) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({k: v for k, v in (("ar_id", ar_id), ("konto", konto)) if v is not None})
+        return self._request(
+            "GET", f"/api/v1/companies/{self.company_id}/reports/general-ledger{'?' + q if q else ''}"
+        )
+
+    def fiscal_years(self) -> list[dict[str, Any]]:
+        """Räkenskapsåren, det senaste först."""
+        return self._request("GET", f"/api/v1/companies/{self.company_id}/fiscal-years")
+
     def upload_receipt(self, filename: str, data: bytes, mime: str = "application/pdf") -> dict[str, Any]:
         """Laddar upp ett kvitto/underlag direkt till Grundbok (sparas atomiskt med SHA-256)."""
         boundary = "----GrundbokBoundary7MA4YWxkTrZu0gW"

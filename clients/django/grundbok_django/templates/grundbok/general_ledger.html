@@ -1,0 +1,14 @@
+{% extends "grundbok/base.html" %}{% load grundbok %}
+{% block content %}{% include "grundbok/_header.html" %}
+{% if account %}<p><a href="{% url 'grundbok:general_ledger' %}?year={{ year.id|stringformat:'d' }}">Visa alla konton</a></p>{% endif %}
+{% for k in accounts %}
+<h2>{{ k.konto|stringformat:'d' }} {{ k.namn }}</h2>
+<table>
+<thead><tr><th scope="col">Datum</th><th scope="col">Nr</th><th scope="col">Text</th><th scope="col" class="amount">Belopp</th><th scope="col" class="amount">Saldo</th></tr></thead>
+<tbody>
+<tr><td></td><td></td><td>Ingående saldo</td><td></td><td class="amount">{{ k.ingaende|kr }}</td></tr>{% for p in k.poster %}
+<tr><td>{{ p.datum }}</td><td>{{ p.nr }}</td><td>{{ p.text }}{% if p.motpart %}<br><small>{{ p.motpart }}</small>{% endif %}</td><td class="amount">{{ p.ore|kr }}</td><td class="amount">{{ p.saldo|kr }}</td></tr>{% endfor %}
+</tbody>
+<tfoot><tr><th scope="row" colspan="4">Utgående saldo</th><td class="amount">{{ k.utgaende|kr }}</td></tr></tfoot>
+</table>
+{% empty %}{% if year %}<p>Inget är bokfört på kontot.</p>{% endif %}{% endfor %}{% endblock %}

@@ -1,0 +1,13 @@
+<h1>{{ title }}</h1>
+<nav aria-label="Rapporter">
+<a href="{% url 'grundbok:income_statement' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Resultaträkning</a>
+<a href="{% url 'grundbok:balance_sheet' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Balansräkning</a>
+<a href="{% url 'grundbok:general_ledger' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Huvudbok</a>
+</nav>
+{% if years|length > 1 %}<form method="get">
+<label for="gb-year">Räkenskapsår</label>
+<select id="gb-year" name="year">{% for y in years %}<option value="{{ y.id|stringformat:'d' }}"{% if y.id == year.id %} selected{% endif %}>{{ y.label }}</option>{% endfor %}</select>
+{% if account %}<input type="hidden" name="account" value="{{ account|stringformat:'d' }}">{% endif %}
+<button>Visa</button>
+</form>{% elif year %}<p>Räkenskapsår {{ year.label }}</p>{% endif %}
+{% if not year %}<p>Inget är bokfört än.</p>{% endif %}

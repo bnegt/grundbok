@@ -1,0 +1,7 @@
+{% extends "grundbok/base.html" %}{% load grundbok %}
+{% block content %}{% include "grundbok/_header.html" %}
+{% if year %}
+{% if difference %}<p class="error" role="alert">Balansräkningen går inte ihop. Skillnaden är {{ difference|kr }} kr.</p>{% endif %}
+{% include "grundbok/_rows.html" with heading="Tillgångar" rows=report.tillgangar total=report.summa_tillgangar result=None %}
+{% include "grundbok/_rows.html" with heading="Eget kapital och skulder" rows=report.eget_kapital_och_skulder total=total_equity_liabilities result=result %}
+{% endif %}{% endblock %}

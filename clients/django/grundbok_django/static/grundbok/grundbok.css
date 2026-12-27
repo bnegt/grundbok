@@ -1,0 +1,6 @@
+.grundbok { max-width: 60rem; margin: 0 auto; padding: 1rem; font-family: system-ui, sans-serif; }
+.grundbok nav { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; }
+.grundbok table { width: 100%; border-collapse: collapse; }
+.grundbok th, .grundbok td { padding: .35rem .5rem; text-align: left; border-bottom: 1px solid #8884; vertical-align: top; }
+.grundbok .amount { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.grundbok .error { padding: .75rem; border: 1px solid #c33; }

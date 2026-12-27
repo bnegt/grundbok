@@ -1,0 +1,7 @@
+{% extends "grundbok/base.html" %}{% load grundbok %}
+{% block content %}{% include "grundbok/_header.html" %}
+{% if year %}
+{% include "grundbok/_rows.html" with heading="Intäkter" rows=report.intakter total=report.summa_intakter result=None %}
+{% include "grundbok/_rows.html" with heading="Kostnader" rows=report.kostnader total=report.summa_kostnader result=None %}
+<p class="result">Resultat: <strong>{{ report.resultat|kr }} kr</strong></p>
+{% endif %}{% endblock %}

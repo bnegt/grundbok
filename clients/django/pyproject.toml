@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grundbok-django"
+version = "0.1.0"
+description = "Django-app som visar bokföringen i Grundbok"
+readme = "README.md"
+requires-python = ">=3.10"
+# Klienten hämtas från repot. Namnet finns inte på PyPI och ska inte kunna tas av någon annan där.
+dependencies = [
+    "Django>=4.2",
+    "grundbok-client @ git+https://github.com/bnegt/grundbok.git#subdirectory=clients/python",
+]
+
+[tool.setuptools]
+packages = ["grundbok_django", "grundbok_django.templatetags"]
+
+[tool.setuptools.package-data]
+grundbok_django = ["templates/grundbok/*.html", "static/grundbok/*"]

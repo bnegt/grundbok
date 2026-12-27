@@ -9,7 +9,7 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::hamta_foretag;
+use crate::foretag::{alla_konton, Foretag};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
@@ -200,15 +200,22 @@ pub async fn skapa_utkast(
     Ok(f)
 }
 
-/// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510 vid faktureringsmetoden.
+/// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510
+/// vid faktureringsmetoden – allt inom en enda atomär skrivtransaktion.
 pub async fn utfarda(
     db: &Db,
     ctx: &ForetagCtx,
     faktura_id: i64,
     datum: NaiveDate,
 ) -> Result<Faktura> {
-    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
+
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
 
     let f: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
         .bind(faktura_id)
@@ -262,9 +269,8 @@ pub async fn utfarda(
         .bind(f.id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
 
-    // Vid faktureringsmetoden bokförs kundfordran direkt mot 1510
+    // Vid faktureringsmetoden bokförs kundfordran direkt mot 1510 i samma transaktion
     if foretag.bokforingsmetod() == Metod::Faktura {
         let summor = fakturasummor(&rader);
         let mut vrader = vec![NyRad {
@@ -284,8 +290,8 @@ pub async fn utfarda(
                 });
             }
         }
-        let ver = tjanst::bokfor(
-            db,
+        let ver = tjanst::bokfor_tx(
+            &mut tx,
             ctx,
             &NyVerifikation {
                 datum,
@@ -297,6 +303,7 @@ pub async fn utfarda(
                 rattar_id: None,
                 i_last_period: false,
             },
+            &konton,
         )
         .await?;
         sqlx::query(
@@ -305,10 +312,11 @@ pub async fn utfarda(
         .bind(ver.verifikation.id)
         .bind(utfardad.id)
         .bind(ctx.actor.user_id)
-        .execute(db.pool())
+        .execute(&mut *tx)
         .await?;
     }
 
+    tx.commit().await?;
     Ok(utfardad)
 }
 

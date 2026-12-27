@@ -1690,7 +1690,7 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 4. Stäm av bank 1930 per 2025-12-31 och stäng året
+    // 4. Stäm av bank 1930 per 2025-12-31, redovisa momsen och stäng året
     let (st, _) = post_cmd(serde_json::json!({
         "command": "skapa_avstamning",
         "payload": {
@@ -1699,6 +1699,13 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
             "datum": "2025-12-31",
             "bank_ore": -10000
         }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "bokfor_momsperiod",
+        "payload": { "start": "2025-01-01", "slut": "2025-12-31" }
     }))
     .await;
     assert_eq!(st, StatusCode::CREATED);

@@ -748,7 +748,8 @@ async fn arsavslut_ar_atomart_vid_samtidig_bokforing_och_dubbelanrop() {
             orgnr: "559123-4571".to_string(),
             form: Bolagsform::Ab,
             metod: Metod::Faktura,
-            momsregistrerad: true,
+            // Utan moms, så att året är öppet för den samtidiga bokföringen
+            momsregistrerad: false,
             momsperiod: Some("ar".to_string()),
             ar_borjar: Some(1),
         },

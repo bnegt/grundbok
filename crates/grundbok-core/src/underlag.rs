@@ -10,9 +10,9 @@ use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::{validera_bild, FileStore};
 use crate::kontoplan;
-use crate::foretag::{alla_konton, hamta_foretag, Foretag, Konto};
+use crate::foretag::{alla_konton, Foretag, Konto};
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
-use crate::types::{avrunda_kvot, idag, Fel, Metod, Ore, Result};
+use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Underlag {
@@ -117,21 +117,64 @@ pub async fn spara(
     Ok(u)
 }
 
+/// Hur ett köp ska konteras: med egna rader, eller med ett kostnadskonto och eventuell omvänd moms.
+pub(crate) struct Kontering<'a> {
+    pub total: Ore,
+    pub egna: Option<Vec<(u16, i64)>>,
+    pub kostnadskonto: Option<u16>,
+    pub omvand: &'a str,
+}
+
+impl Underlag {
+    /// Den egna konteringen, om underlaget har en. Sparas som `[[konto, ören], …]`.
+    pub(crate) fn egen_kontering(&self) -> Result<Option<Vec<(u16, i64)>>> {
+        match self.egna_rader.as_deref().map(str::trim) {
+            None | Some("" | "null" | "[]") => Ok(None),
+            Some(t) => Ok(Some(serde_json::from_str(t)?)),
+        }
+    }
+
+    /// Den sparade konteringen. Ett angivet `kostnadskonto` går före den.
+    pub(crate) fn kontering(&self, total: Ore, kostnadskonto: Option<u16>) -> Result<Kontering<'_>> {
+        let egna = if kostnadskonto.is_some() { None } else { self.egen_kontering()? };
+        let kostnadskonto = kostnadskonto.or(self.konto_id.map(|k| k as u16));
+        Ok(Kontering { total, egna, kostnadskonto, omvand: &self.omvand })
+    }
+}
+
 /// Raderna för ett köp, utom betalningen. `belopp` är den del av fakturan som bokförs nu, `fore` det som redan är
-/// bokfört (så att momsen på delbetalningar tillsammans blir rätt på öret) och `moms_ore` den avlästa momsen på delen.
+/// bokfört (så att delbetalningar tillsammans blir rätt på öret) och `moms_ore` den avlästa momsen på delen.
+///
+/// Egna rader innehåller redan momsen, och delas efter hur stor del av fakturan som bokförs.
 ///
 /// Vid omvänd moms räknas momsen ut här. Beloppet förs till inköpskontot för rätt momsruta och tillbaka på 4598, så
 /// att kostnaden ligger på valt konto. Är valt konto redan ett konto för rutan behövs inte det.
 pub(crate) fn kopsrader(
     konton: &BTreeMap<u16, Konto>,
     momsregistrerad: bool,
-    omvand: &str,
-    kostnadskonto: u16,
+    kontering: &Kontering<'_>,
     fore: Ore,
     belopp: Ore,
     moms_ore: Ore,
 ) -> Result<Vec<NyRad>> {
     let rad = |konto, ore| NyRad { konto, ore: Ore(ore) };
+    if let Some(egna) = &kontering.egna {
+        let total = i128::from(kontering.total.raw());
+        if total == 0 || egna.iter().map(|(_, o)| o).sum::<i64>() != kontering.total.raw() {
+            return Err(Fel::regel("Kvittots egna kontering stämmer inte med beloppet. Spara den på nytt."));
+        }
+        let andel = |ore: i64, till: Ore| avrunda_kvot(i128::from(ore) * i128::from(till.raw()), total);
+        let mut rader: Vec<NyRad> =
+            egna.iter().map(|&(k, o)| rad(k, andel(o, fore + belopp) - andel(o, fore))).collect();
+        let summa: i64 = rader.iter().map(|r| r.ore.raw()).sum();
+        if let Some(storst) = (0..egna.len()).max_by_key(|&i| egna[i].1.abs()) {
+            rader[storst].ore += Ore(belopp.raw() - summa);
+        }
+        rader.retain(|r| !r.ore.is_zero());
+        return Ok(rader);
+    }
+    let kostnadskonto = kontering.kostnadskonto.ok_or_else(|| Fel::regel("Ange kostnadskonto för köpet"))?;
+    let omvand = kontering.omvand;
     if omvand.is_empty() {
         let mut rader = vec![rad(kostnadskonto, belopp.raw() - moms_ore.raw())];
         if !moms_ore.is_zero() {
@@ -170,46 +213,190 @@ pub(crate) fn kopsrader(
     Ok(rader)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bygg_underlag_verifikation(
-    konton: &BTreeMap<u16, Konto>,
-    momsregistrerad: bool,
-    u: &Underlag,
-    datum: NaiveDate,
-    leverantor: &str,
-    text: &str,
-    kostnadskonto: u16,
-    total_ore: Ore,
-    moms_ore: Ore,
-    motkonto: Option<u16>,
-) -> Result<NyVerifikation> {
-    if total_ore.raw() <= 0 {
-        return Err(Fel::regel("Beloppet måste vara större än noll"));
+/// Kontrollerar en egen kontering mot kvittots belopp. Betalningen väljs för sig och får inte ingå.
+fn validera_egna_rader(konton: &BTreeMap<u16, Konto>, form: Bolagsform, rader: &[NyRad], total: Ore) -> Result<()> {
+    for r in rader {
+        let betalkonto = matches!(r.konto, 1510 | 1900..=1999 | 2440 | 2018 | 2028 | 2038 | 2048)
+            || (r.konto == kontoplan::AGARSKULD && form == Bolagsform::Ab);
+        if betalkonto {
+            return Err(Fel::regel(format!("Konto {} hör till betalningen och kan inte ingå i konteringen", r.konto)));
+        }
+        if !konton.get(&r.konto).is_some_and(|k| k.aktiv) {
+            return Err(Fel::regel(format!("Kontot {} finns inte eller är inaktivt", r.konto)));
+        }
+        if r.ore.is_zero() {
+            return Err(Fel::regel("En rad i konteringen saknar belopp"));
+        }
     }
-    if moms_ore.raw() < 0 || moms_ore.raw() >= total_ore.raw() {
+    let summa = Ore(rader.iter().map(|r| r.ore.raw()).sum());
+    if summa != total {
+        return Err(Fel::regel(format!(
+            "Konteringens summa är {} kr men kvittot är på {} kr",
+            summa.decimal_str(),
+            total.decimal_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Momsen ska ha samma tecken som beloppet och vara mindre. En retur har minus på båda.
+fn validera_moms(total: Ore, moms: Ore) -> Result<()> {
+    if moms.is_zero() {
+        return Ok(());
+    }
+    if (moms.raw() > 0) != (total.raw() > 0) || moms.raw().abs() >= total.raw().abs() {
         return Err(Fel::regel("Ogiltigt momsbelopp"));
     }
+    Ok(())
+}
+
+/// Uppgifterna för att bokföra ett kvitto.
+#[derive(Debug, Clone, Default)]
+pub struct KvittoBokforing {
+    pub datum: NaiveDate,
+    pub leverantor: String,
+    pub text: String,
+    /// Går före en sparad egen kontering. Utelämnas det används kvittots sparade kontering eller konto.
+    pub kostnadskonto: Option<u16>,
+    /// Minus för en retur.
+    pub total_ore: Ore,
+    pub moms_ore: Ore,
+    pub motkonto: Option<u16>,
+    /// Egen kontering inklusive moms, utom betalningen.
+    pub rader: Option<Vec<NyRad>>,
+    /// `foretag` (standard) eller `privat`.
+    pub betalt_med: Option<String>,
+    /// Vem som betalade privat i ett aktiebolag.
+    pub person_id: Option<i64>,
+    /// Vem som betalade privat i ett handels- eller kommanditbolag.
+    pub delagare_id: Option<i64>,
+}
+
+struct Forberedd {
+    ver: NyVerifikation,
+    konto_id: Option<i64>,
+    egna_rader: Option<String>,
+    betalt_med: &'static str,
+    bankkonto_id: Option<i64>,
+    delagare_id: Option<i64>,
+    /// Aktiebolag: personen som har pengar att få på 2893.
+    utlagg_av: Option<(i64, String)>,
+}
+
+/// Kontrollerar uppgifterna och bygger verifikationen. Sparar inget.
+async fn forbered(
+    conn: &mut sqlx::SqliteConnection,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    u: &Underlag,
+    k: &KvittoBokforing,
+) -> Result<Forberedd> {
+    let foretag: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *conn).await?;
+    let form = foretag.bolagsform();
+    if k.total_ore.is_zero() {
+        return Err(Fel::regel("Beloppet får inte vara noll"));
+    }
+    validera_moms(k.total_ore, k.moms_ore)?;
     if u.status == "bokford" {
         return Err(Fel::konflikt("Underlaget är redan bokfört"));
     }
 
-    let mot = motkonto.unwrap_or(kontoplan::BANK);
-    let mut rader = kopsrader(konton, momsregistrerad, &u.omvand, kostnadskonto, Ore(0), total_ore, moms_ore)?;
-    rader.push(NyRad {
-        konto: mot,
-        ore: -total_ore,
-    });
+    if k.rader.is_some() && k.kostnadskonto.is_some() {
+        return Err(Fel::regel("Ange antingen kostnadskonto eller rader, inte båda"));
+    }
+    let mut kontering = u.kontering(k.total_ore, k.kostnadskonto)?;
+    if let Some(rader) = &k.rader {
+        kontering.egna = Some(rader.iter().map(|r| (r.konto, r.ore.raw())).collect());
+    }
+    if let Some(egna) = &kontering.egna {
+        let rader: Vec<NyRad> = egna.iter().map(|&(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect();
+        validera_egna_rader(konton, form, &rader, k.total_ore)?;
+    }
 
-    Ok(NyVerifikation {
-        datum,
-        text: text.to_string(),
-        motpart: leverantor.to_string(),
-        hanvisning: u.filnamn.clone(),
-        kalla: "kvitto".to_string(),
-        rader,
-        rattar_id: None,
-        i_last_period: false,
+    let privat = match k.betalt_med.as_deref() {
+        None => k.motkonto == Some(2018) && form == Bolagsform::Enskild,
+        Some("foretag") => false,
+        Some("privat") if k.motkonto.is_some() => {
+            return Err(Fel::regel("Motkontot väljs automatiskt när köpet är betalt privat"));
+        }
+        Some("privat") => true,
+        Some(annat) => return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat."))),
+    };
+    if !(privat && form == Bolagsform::Ab) && k.person_id.is_some() {
+        return Err(Fel::regel("person_id gäller bara privata utlägg i ett aktiebolag"));
+    }
+    if !(privat && matches!(form, Bolagsform::Hb | Bolagsform::Kb)) && k.delagare_id.is_some() {
+        return Err(Fel::regel("delagare_id gäller bara privata köp i ett handels- eller kommanditbolag"));
+    }
+    let (mut delagare_id, mut utlagg_av) = (None, None);
+    let mot = match form {
+        _ if !privat => k.motkonto.unwrap_or(kontoplan::BANK),
+        Bolagsform::Enskild => 2018,
+        Bolagsform::Ab => {
+            let id = k.person_id.ok_or_else(|| Fel::regel("Ange vem som gjorde utlägget (person_id)"))?;
+            let (namn,): (String,) = sqlx::query_as(
+                "SELECT COALESCE(NULLIF(TRIM(a.namn), ''), a.anvandarnamn) FROM anvandare a \
+                 JOIN medlemskap m ON m.anvandare_id = a.id WHERE a.id = ? AND m.foretag_id = ?",
+            )
+            .bind(id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| Fel::regel("Personen är inte med i företaget"))?;
+            utlagg_av = Some((id, namn));
+            kontoplan::AGARSKULD
+        }
+        Bolagsform::Hb | Bolagsform::Kb => {
+            let id = k.delagare_id.ok_or_else(|| Fel::regel("Ange vilken delägare som betalade (delagare_id)"))?;
+            let (plats,): (i64,) = sqlx::query_as("SELECT plats FROM delagare WHERE id = ? AND foretag_id = ?")
+                .bind(id)
+                .bind(ctx.id())
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| Fel::saknas("Delägaren finns inte"))?;
+            delagare_id = Some(id);
+            kontoplan::delagarkonto(plats as u8, "insattning").ok_or_else(|| Fel::regel("Ogiltig delägarplats"))?
+        }
+    };
+    if k.total_ore.raw() < 0 && mot == kontoplan::LEVSKULD {
+        return Err(Fel::regel("En retur kan bara bokföras mot pengar som kommit tillbaka, inte mot leverantörsskulden"));
+    }
+
+    let mut rader = kopsrader(konton, foretag.momsregistrerad, &kontering, Ore(0), k.total_ore, k.moms_ore)?;
+    rader.push(NyRad { konto: mot, ore: -k.total_ore });
+    let egna_rader = kontering.egna.as_ref().map(serde_json::to_string).transpose()?;
+    Ok(Forberedd {
+        ver: NyVerifikation {
+            datum: k.datum,
+            text: k.text.clone(),
+            motpart: k.leverantor.clone(),
+            hanvisning: u.filnamn.clone(),
+            kalla: "kvitto".to_string(),
+            rader,
+            rattar_id: None,
+            i_last_period: false,
+        },
+        konto_id: kontering.kostnadskonto.map(i64::from),
+        egna_rader,
+        betalt_med: match mot {
+            _ if privat => "privat",
+            kontoplan::LEVSKULD => "obetald",
+            _ => "foretag",
+        },
+        bankkonto_id: k.motkonto.filter(|m| (1900..=1999).contains(m)).map(i64::from),
+        delagare_id,
+        utlagg_av,
     })
+}
+
+async fn hamta_underlag(conn: &mut sqlx::SqliteConnection, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
+    sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+        .bind(id)
+        .bind(ctx.id())
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Fel::saknas("Underlaget finns inte"))
 }
 
 /// En leverantörsskuld är bokförd men `obetald`, så statusen räcker inte för att hindra dubbel bokföring.
@@ -226,6 +413,74 @@ pub(crate) async fn kontrollera_ej_kopplat(anslutning: &mut sqlx::SqliteConnecti
 }
 
 /// Provkör bokföring av ett underlag utan att spara något i databasen.
+pub async fn provkor_bokfor_kvitto(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    k: &KvittoBokforing,
+) -> Result<ProvkorResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let f = {
+        let mut conn = db.pool().acquire().await?;
+        let u = hamta_underlag(&mut conn, ctx, underlag_id).await?;
+        let f = forbered(&mut conn, &konton, ctx, &u, k).await?;
+        kontrollera_ej_kopplat(&mut conn, u.id).await?;
+        f
+    };
+    tjanst::provkor(db, ctx, &f.ver).await
+}
+
+/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
+pub async fn bokfor_kvitto(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    k: &KvittoBokforing,
+) -> Result<VerifikationMedRader> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let u = hamta_underlag(&mut tx, ctx, underlag_id).await?;
+    let f = forbered(&mut tx, &konton, ctx, &u, k).await?;
+    kontrollera_ej_kopplat(&mut tx, u.id).await?;
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &f.ver).await?;
+    koppla_tx(&mut tx, ctx, ver.verifikation.id, u.id).await?;
+
+    if let Some((person_id, namn)) = &f.utlagg_av {
+        sqlx::query(
+            "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+             VALUES (?, ?, ?, ?, 'utlagg', ?)",
+        )
+        .bind(ctx.id())
+        .bind(ver.verifikation.id)
+        .bind(person_id)
+        .bind(namn)
+        .bind(-k.total_ore.raw())
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = ?, total_ore = ?, moms_ore = ?, konto_id = ?, \
+         egna_rader = ?, betalt_med = ?, bankkonto_id = ?, delagare_id = ?, utlagg_av_id = ? WHERE id = ?",
+    )
+    .bind(k.leverantor.trim())
+    .bind(k.datum.format("%Y-%m-%d").to_string())
+    .bind(k.total_ore.raw())
+    .bind(k.moms_ore.raw())
+    .bind(f.konto_id)
+    .bind(&f.egna_rader)
+    .bind(f.betalt_med)
+    .bind(f.bankkonto_id)
+    .bind(f.delagare_id)
+    .bind(f.utlagg_av.as_ref().map(|p| p.0))
+    .bind(u.id)
+    .execute(&mut *tx)
+    .await?;
+    crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
+    tx.commit().await?;
+    Ok(ver)
+}
+
+/// Som [`provkor_bokfor_kvitto`], med ett kostnadskonto.
 #[allow(clippy::too_many_arguments)]
 pub async fn provkor_bokfor_underlag(
     db: &Db,
@@ -238,36 +493,21 @@ pub async fn provkor_bokfor_underlag(
     total_ore: Ore,
     moms_ore: Ore,
     motkonto: Option<u16>,
-) -> Result<tjanst::ProvkorResultat> {
-    let konton = alla_konton(db, ctx.id()).await?;
-    let momsregistrerad = hamta_foretag(db, ctx.id()).await?.momsregistrerad;
-    let u: Underlag =
-        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(db.pool())
-            .await?
-            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
-    let ny_ver = bygg_underlag_verifikation(
-        &konton,
-        momsregistrerad,
-        &u,
+) -> Result<ProvkorResultat> {
+    let k = KvittoBokforing {
         datum,
-        leverantor,
-        text,
-        kostnadskonto,
+        leverantor: leverantor.to_string(),
+        text: text.to_string(),
+        kostnadskonto: Some(kostnadskonto),
         total_ore,
         moms_ore,
         motkonto,
-    )?;
-    {
-        let mut anslutning = db.pool().acquire().await?;
-        kontrollera_ej_kopplat(&mut anslutning, u.id).await?;
-    }
-    tjanst::provkor(db, ctx, &ny_ver).await
+        ..Default::default()
+    };
+    provkor_bokfor_kvitto(db, ctx, underlag_id, &k).await
 }
 
-/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
+/// Som [`bokfor_kvitto`], med ett kostnadskonto.
 #[allow(clippy::too_many_arguments)]
 pub async fn bokfor_underlag(
     db: &Db,
@@ -281,59 +521,17 @@ pub async fn bokfor_underlag(
     moms_ore: Ore,
     motkonto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
-    let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
-    let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
-        .bind(ctx.id())
-        .fetch_one(&mut *tx)
-        .await?;
-
-    let u: Underlag =
-        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
-    let ny_ver = bygg_underlag_verifikation(
-        &konton,
-        momsregistrerad,
-        &u,
+    let k = KvittoBokforing {
         datum,
-        leverantor,
-        text,
-        kostnadskonto,
+        leverantor: leverantor.to_string(),
+        text: text.to_string(),
+        kostnadskonto: Some(kostnadskonto),
         total_ore,
         moms_ore,
         motkonto,
-    )?;
-
-    kontrollera_ej_kopplat(&mut tx, u.id).await?;
-    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
-
-    sqlx::query(
-        "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
-    )
-    .bind(ver.verifikation.id)
-    .bind(u.id)
-    .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = ?, total_ore = ?, moms_ore = ?, konto_id = ? \
-         WHERE id = ?",
-    )
-    .bind(leverantor.trim())
-    .bind(datum.format("%Y-%m-%d").to_string())
-    .bind(total_ore.raw())
-    .bind(moms_ore.raw())
-    .bind(i64::from(kostnadskonto))
-    .bind(u.id)
-    .execute(&mut *tx)
-    .await?;
-    crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
-    tx.commit().await?;
-    Ok(ver)
+        ..Default::default()
+    };
+    bokfor_kvitto(db, ctx, underlag_id, &k).await
 }
 
 /// Kopplar ett uppladdat underlag till en befintlig verifikation (låst av BFL-trigger i `koppling`).
@@ -415,6 +613,9 @@ pub struct UnderlagUppgifter {
     /// Omvänd moms: `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg`. Tom sträng tar bort valet.
     #[serde(default)]
     pub omvand: Option<String>,
+    /// Egen kontering inklusive moms, utom betalningen. Tom lista tar bort den, liksom ett nytt `konto`.
+    #[serde(default)]
+    pub rader: Option<Vec<NyRad>>,
     /// `true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden), `false` tar tillbaka godkännandet.
     #[serde(default)]
     pub obetald: Option<bool>,
@@ -482,6 +683,11 @@ pub async fn spara_uppgifter(
             return Err(Fel::regel(format!("Kontot {v} finns inte eller är inaktivt")));
         }
         u.konto_id = Some(i64::from(v));
+        u.egna_rader = None;
+    }
+    if let Some(rader) = &nya.rader {
+        let par: Vec<(u16, i64)> = rader.iter().map(|r| (r.konto, r.ore.raw())).collect();
+        u.egna_rader = if par.is_empty() { None } else { Some(serde_json::to_string(&par)?) };
     }
     if let Some(v) = &nya.beskrivning {
         u.beskrivning = v.trim().to_string();
@@ -497,13 +703,16 @@ pub async fn spara_uppgifter(
     if !u.omvand.is_empty() && u.moms_ore != 0 {
         return Err(Fel::regel("Ett köp med omvänd moms har ingen moms på fakturan. Sätt momsen till 0."));
     }
-    if u.total_ore.is_some_and(|t| t <= 0) {
-        return Err(Fel::regel("Beloppet måste vara större än noll"));
+    if u.total_ore == Some(0) {
+        return Err(Fel::regel("Beloppet får inte vara noll"));
     }
-    if u.moms_ore < 0 || (u.moms_ore > 0 && u.total_ore.is_none_or(|t| u.moms_ore >= t)) {
-        return Err(Fel::regel("Momsen måste vara lägre än totalbeloppet"));
+    validera_moms(Ore(u.total_ore.unwrap_or(0)), Ore(u.moms_ore))?;
+    if let Some(egna) = u.egen_kontering()? {
+        let total = u.total_ore.ok_or_else(|| Fel::regel("Ange kvittots belopp tillsammans med konteringen"))?;
+        let rader: Vec<NyRad> = egna.into_iter().map(|(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect();
+        validera_egna_rader(&konton, foretag.bolagsform(), &rader, Ore(total))?;
     }
-    if u.moms_ore > 0 && !foretag.momsregistrerad {
+    if u.moms_ore != 0 && !foretag.momsregistrerad {
         return Err(Fel::regel("Företaget är inte momsregistrerat och kan inte dra av moms"));
     }
 
@@ -514,11 +723,14 @@ pub async fn spara_uppgifter(
                 "Vid faktureringsmetoden bokförs en obetald faktura direkt: använd bokfor_underlag med motkonto 2440",
             ));
         }
-        if u.leverantor.is_empty() || u.datum.is_none() || u.total_ore.is_none() || u.konto_id.is_none() {
+        if u.leverantor.is_empty() || u.datum.is_none() || u.total_ore.is_none() || (u.konto_id.is_none() && u.egna_rader.is_none()) {
             return Err(Fel::regel(
                 "En obetald leverantörsfaktura måste ha leverantör, datum, belopp och konto",
             ));
         }
+    }
+    if obetald && u.total_ore.is_some_and(|t| t < 0) {
+        return Err(Fel::regel("En retur kan inte vara en obetald leverantörsfaktura. Bokför den när pengarna kommit."));
     }
     u.status = if obetald { "obetald" } else { "klar" }.to_string();
 
@@ -526,7 +738,7 @@ pub async fn spara_uppgifter(
     // Varningarna gällde de avlästa uppgifterna, som en person nu har gått igenom
     sqlx::query(
         "UPDATE underlag SET status = ?, leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, moms_ore = ?, \
-         konto_id = ?, beskrivning = ?, omvand = ?, varningar = '[]' WHERE id = ?",
+         konto_id = ?, beskrivning = ?, omvand = ?, egna_rader = ?, varningar = '[]' WHERE id = ?",
     )
     .bind(&u.status)
     .bind(&u.leverantor)
@@ -537,6 +749,7 @@ pub async fn spara_uppgifter(
     .bind(u.konto_id)
     .bind(&u.beskrivning)
     .bind(&u.omvand)
+    .bind(&u.egna_rader)
     .bind(u.id)
     .execute(&mut *tx)
     .await?;
@@ -593,7 +806,7 @@ async fn logga_uppgifter(
     let mut falt = serde_json::Map::new();
     for namn in [
         "status", "leverantor", "datum", "forfallodatum", "total_ore", "moms_ore", "konto_id", "beskrivning",
-        "omvand",
+        "omvand", "egna_rader",
     ] {
         if fore[namn] != efter_json[namn] {
             falt.insert(namn.to_string(), serde_json::json!([fore[namn], efter_json[namn]]));
@@ -728,7 +941,9 @@ async fn komplettera_tx(
     }
 
     let ar_moms = |k: u16| (2640..=2649).contains(&k);
-    let kostnadskonto = match u.konto_id {
+    let egna = u.egen_kontering()?;
+    let storst = egna.iter().flatten().filter(|(k, _)| !ar_moms(*k)).max_by_key(|(_, o)| o.abs()).map(|(k, _)| i64::from(*k));
+    let kostnadskonto = match u.konto_id.or(storst) {
         Some(k) => k as u16,
         None => {
             let mut kostnader = bokfort.keys().copied().filter(|&k| !ar_moms(k));
@@ -739,8 +954,12 @@ async fn komplettera_tx(
         }
     };
     let mut skillnad: BTreeMap<u16, i64> = bokfort.into_iter().map(|(k, o)| (k, -o)).collect();
-    *skillnad.entry(kostnadskonto).or_insert(0) += total - u.moms_ore;
-    *skillnad.entry(kontoplan::INGAENDE_MOMS).or_insert(0) += u.moms_ore;
+    let onskat = egna.unwrap_or_else(|| {
+        vec![(kostnadskonto, total - u.moms_ore), (kontoplan::INGAENDE_MOMS, u.moms_ore)]
+    });
+    for (k, o) in onskat {
+        *skillnad.entry(k).or_insert(0) += o;
+    }
     skillnad.retain(|_, o| *o != 0);
 
     if kopplingar.is_empty() {

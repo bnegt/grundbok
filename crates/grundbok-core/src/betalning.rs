@@ -570,9 +570,6 @@ pub async fn betala_leverantorsfaktura(
         if u.status == "bokford" {
             return Err(Fel::konflikt("Leverantörsfakturan är redan slutbetald"));
         }
-        let kk = kostnadskonto
-            .or_else(|| u.konto_id.map(|k| k as u16))
-            .ok_or_else(|| Fel::regel("Ange kostnadskonto för betalning enligt kontantmetoden"))?;
         let total = Ore(u.total_ore.unwrap_or(belopp.raw()));
         let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(-r.ore) FROM verifikationrad r \
@@ -597,7 +594,7 @@ pub async fn betala_leverantorsfaktura(
         } else {
             0
         };
-        vrader.extend(kopsrader(&konton, momsregistrerad, &u.omvand, kk, total - kvar, del, Ore(moms_del))?);
+        vrader.extend(kopsrader(&konton, momsregistrerad, &u.kontering(total, kostnadskonto)?, total - kvar, del, Ore(moms_del))?);
         vrader.push(NyRad {
             konto: bank_konto,
             ore: -belopp,

@@ -514,12 +514,13 @@ async fn samla_obokforda_kontant_poster(
         if kvar.raw() <= 0 {
             continue;
         }
-        let kk = u.konto_id.map(|k| k as u16).ok_or_else(|| {
-            Fel::regel(format!(
+        let kontering = u.kontering(total, None)?;
+        if kontering.egna.is_none() && kontering.kostnadskonto.is_none() {
+            return Err(Fel::regel(format!(
                 "Obetald leverantörsfaktura '{}' (#{}) saknar kostnadskonto",
                 u.filnamn, u.id
-            ))
-        })?;
+            )));
+        }
         let moms_del = if u.moms_ore > 0 {
             avrunda_kvot(
                 i128::from(u.moms_ore) * i128::from(kvar.raw()),
@@ -528,7 +529,7 @@ async fn samla_obokforda_kontant_poster(
         } else {
             0
         };
-        let mut vrader = kopsrader(konton, foretag.momsregistrerad, &u.omvand, kk, total - kvar, kvar, Ore(moms_del))?;
+        let mut vrader = kopsrader(konton, foretag.momsregistrerad, &kontering, total - kvar, kvar, Ore(moms_del))?;
         vrader.push(NyRad {
             konto: kontoplan::LEVSKULD,
             ore: -kvar,

@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use grundbok_core::betalning::betala_leverantorsfaktura;
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
-use grundbok_core::underlag::{self, Underlag, UnderlagUppgifter};
+use grundbok_core::underlag::{self, KvittoBokforing, Underlag, UnderlagUppgifter};
 use grundbok_core::{bokslut, moms, types};
 use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod, Ore};
 
@@ -22,6 +22,10 @@ fn d(m: u32, dag: u32) -> NaiveDate {
 }
 
 async fn miljo(metod: Metod, momsregistrerad: bool) -> Miljo {
+    miljo_for(Bolagsform::Enskild, metod, momsregistrerad).await
+}
+
+async fn miljo_for(form: Bolagsform, metod: Metod, momsregistrerad: bool) -> Miljo {
     let db = Db::connect_memory().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let store = FileStore::new(dir.path()).unwrap();
@@ -32,7 +36,7 @@ async fn miljo(metod: Metod, momsregistrerad: bool) -> Miljo {
         NyttForetag {
             namn: "Snickeri Test".into(),
             orgnr: "559000-0001".into(),
-            form: Bolagsform::Enskild,
+            form,
             metod,
             momsregistrerad,
             momsperiod: momsregistrerad.then(|| "kvartal".into()),
@@ -354,4 +358,191 @@ async fn utan_momsregistrering_bokfors_bara_kostnaden() {
     let m = miljo(Metod::Kontant, false).await;
     boka_omvand(&m, "eu_tjanst", 5420, 10_000, None).await.unwrap();
     assert_eq!(saldon(&m).await, BTreeMap::from([(5420, 10_000), (1930, -10_000)]));
+}
+
+fn rader(r: &[(u16, i64)]) -> Vec<NyRad> {
+    r.iter().map(|&(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect()
+}
+
+fn kvitto(total: i64, moms: i64) -> KvittoBokforing {
+    KvittoBokforing {
+        datum: d(2, 3),
+        leverantor: "Järnia".into(),
+        text: "Köp".into(),
+        total_ore: Ore(total),
+        moms_ore: Ore(moms),
+        ..Default::default()
+    }
+}
+
+async fn hamta(m: &Miljo, id: i64) -> Underlag {
+    sqlx::query_as("SELECT * FROM underlag WHERE id = ?").bind(id).fetch_one(m.db.pool()).await.unwrap()
+}
+
+/// Provkör, kontrollerar att inget sparades, och bokför sedan.
+async fn boka_kvitto(m: &Miljo, id: i64, k: &KvittoBokforing) -> grundbok_core::Result<VerifikationMedRader> {
+    let fore = m.antal_ver().await;
+    underlag::provkor_bokfor_kvitto(&m.db, &m.ctx, id, k).await?;
+    assert_eq!(m.antal_ver().await, fore);
+    underlag::bokfor_kvitto(&m.db, &m.ctx, id, k).await
+}
+
+#[tokio::test]
+async fn egen_kontering_med_flera_konton_och_momssatser() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 egen").await;
+    let egna = [(5410, 10_000), (6110, 5_000), (2641, 3_100)];
+    boka_kvitto(&m, id, &KvittoBokforing { rader: Some(rader(&egna)), ..kvitto(18_100, 3_100) }).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, 10_000), (6110, 5_000), (2641, 3_100), (1930, -18_100)]));
+    let u = hamta(&m, id).await;
+    assert_eq!((u.status.as_str(), u.egna_rader.as_deref()), ("bokford", Some("[[5410,10000],[6110,5000],[2641,3100]]")));
+}
+
+#[tokio::test]
+async fn sparad_egen_kontering_anvands_och_ersatts_av_nytt_konto() {
+    let m = miljo(Metod::Kontant, true).await;
+    let egna = UnderlagUppgifter { rader: Some(rader(&[(5410, 100_000), (2641, 25_000)])), ..kop() };
+    let id = m.ladda_upp(b"%PDF-1.4 sparad").await;
+    m.spara(id, egna.clone()).await.unwrap();
+    boka_kvitto(&m, id, &kvitto(125_000, 25_000)).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, 100_000), (2641, 25_000), (1930, -125_000)]));
+
+    let id = m.ladda_upp(b"%PDF-1.4 bytt").await;
+    m.spara(id, egna.clone()).await.unwrap();
+    assert!(m.spara(id, UnderlagUppgifter { total_ore: Some(Ore(90_000)), ..Default::default() }).await.is_err());
+    let u = m.spara(id, UnderlagUppgifter { konto: Some(5460), ..Default::default() }).await.unwrap();
+    assert_eq!((u.konto_id, u.egna_rader), (Some(5460), None));
+    m.spara(id, egna).await.unwrap();
+    assert!(m.spara(id, UnderlagUppgifter { rader: Some(vec![]), ..Default::default() }).await.unwrap().egna_rader.is_none());
+}
+
+#[tokio::test]
+async fn felaktig_egen_kontering_nekas() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 fel").await;
+    for (fel, r) in [
+        ("fel summa", vec![(5410, 9_000)]),
+        ("bankkonto", vec![(5410, 9_000), (1930, 1_000)]),
+        ("skuld", vec![(5410, 9_000), (2440, 1_000)]),
+        ("privat konto", vec![(5410, 9_000), (2018, 1_000)]),
+        ("okänt konto", vec![(9999, 10_000)]),
+        ("nollrad", vec![(5410, 10_000), (6110, 0)]),
+        ("inga rader", vec![]),
+    ] {
+        let k = KvittoBokforing { rader: Some(rader(&r)), ..kvitto(10_000, 0) };
+        assert!(boka_kvitto(&m, id, &k).await.is_err(), "{fel}");
+    }
+    let bada = KvittoBokforing { rader: Some(rader(&[(5410, 10_000)])), kostnadskonto: Some(5410), ..kvitto(10_000, 0) };
+    assert!(boka_kvitto(&m, id, &bada).await.is_err());
+    assert!(boka_kvitto(&m, id, &kvitto(10_000, 0)).await.is_err(), "varken konto eller rader");
+    assert_eq!((m.antal_ver().await, m.status(id).await.as_str()), (0, "ny"));
+}
+
+#[tokio::test]
+async fn egen_kontering_delbetalas_ratt_pa_oret() {
+    for bokslut in [false, true] {
+        let m = miljo(Metod::Kontant, true).await;
+        let id = m.ladda_upp(b"%PDF-1.4 delbetald").await;
+        let egna = Some(rader(&[(5410, 3_333), (6110, 3_334), (2641, 3_334)]));
+        m.spara(id, UnderlagUppgifter { total_ore: Some(Ore(10_001)), moms_ore: Some(Ore(2_000)), rader: egna, obetald: Some(true), ..kop() })
+            .await
+            .unwrap();
+        let betalningar: &[i64] = if bokslut { &[3_333] } else { &[3_333, 3_333, 3_335] };
+        for &ore in betalningar {
+            betala_leverantorsfaktura(&m.db, &m.ctx, id, d(3, 1), Ore(ore), None, None, false, None).await.unwrap();
+        }
+        let mut vantat = BTreeMap::from([(5410, 3_333), (6110, 3_334), (2641, 3_334), (1930, -10_001)]);
+        if bokslut {
+            let (ar_id,): (i64,) = sqlx::query_as("SELECT id FROM rakenskapsar").fetch_one(m.db.pool()).await.unwrap();
+            bokslut::bokfor_bokslutsfordringar(&m.db, &m.ctx, ar_id).await.unwrap();
+            vantat.extend([(1930, -3_333), (2440, -6_668)]);
+        }
+        assert_eq!(saldon(&m).await, vantat);
+    }
+}
+
+#[tokio::test]
+async fn egen_kontering_kompletterar_bankkop() {
+    let m = miljo(Metod::Kontant, true).await;
+    let ver = m.boka(d(2, 3), &[(5410, 12_500), (1930, -12_500)]).await;
+    let id = m.ladda_upp(b"%PDF-1.4 bankkop").await;
+    let egna = Some(rader(&[(5410, 6_000), (6110, 4_000), (2641, 2_500)]));
+    m.spara(id, UnderlagUppgifter { total_ore: Some(Ore(12_500)), moms_ore: Some(Ore(2_500)), rader: egna, ..kop() }).await.unwrap();
+    underlag::komplettera(&m.db, &m.ctx, id, ver.verifikation.id, None).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, 6_000), (6110, 4_000), (2641, 2_500), (1930, -12_500)]));
+}
+
+#[tokio::test]
+async fn retur_bokfors_med_omvanda_tecken() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 retur").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), ..kvitto(-12_500, -2_500) };
+    assert!(boka_kvitto(&m, id, &KvittoBokforing { moms_ore: Ore(2_500), ..k.clone() }).await.is_err(), "momsen har fel tecken");
+    assert!(boka_kvitto(&m, id, &KvittoBokforing { motkonto: Some(2440), ..k.clone() }).await.is_err());
+    boka_kvitto(&m, id, &k).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, -10_000), (2641, -2_500), (1930, 12_500)]));
+    assert_eq!((m.status(id).await.as_str(), ruta(&m, "48").await), ("bokford", -25));
+
+    let id = m.ladda_upp(b"%PDF-1.4 retur 2").await;
+    let retur = UnderlagUppgifter { total_ore: Some(Ore(-12_500)), moms_ore: Some(Ore(-2_500)), konto: Some(5410), ..kop() };
+    m.spara(id, retur).await.unwrap();
+    assert!(m.spara(id, UnderlagUppgifter { obetald: Some(true), ..Default::default() }).await.is_err());
+}
+
+#[tokio::test]
+async fn privat_kop_i_enskild_firma() {
+    let m = miljo(Metod::Kontant, true).await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), ..kvitto(12_500, 2_500) };
+    // Att bara ange 2018 som motkonto betyder samma sak
+    for (i, k) in [KvittoBokforing { betalt_med: Some("privat".into()), ..k.clone() }, KvittoBokforing { motkonto: Some(2018), ..k.clone() }]
+        .into_iter()
+        .enumerate()
+    {
+        let id = m.ladda_upp(format!("%PDF-1.4 privat {i}").as_bytes()).await;
+        boka_kvitto(&m, id, &k).await.unwrap();
+        let u = hamta(&m, id).await;
+        assert_eq!((u.status.as_str(), u.betalt_med.as_str()), ("bokford", "privat"));
+    }
+    assert_eq!(m.saldo(2018).await, -25_000);
+    let id = m.ladda_upp(b"%PDF-1.4 privat fel").await;
+    for fel in [
+        KvittoBokforing { betalt_med: Some("swish".into()), ..k.clone() },
+        KvittoBokforing { betalt_med: Some("privat".into()), motkonto: Some(1930), ..k.clone() },
+        KvittoBokforing { betalt_med: Some("privat".into()), person_id: Some(m.ctx.actor.user_id), ..k.clone() },
+    ] {
+        assert!(boka_kvitto(&m, id, &fel).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn utlagg_i_aktiebolag_foljs_per_person() {
+    let m = miljo_for(Bolagsform::Ab, Metod::Faktura, true).await;
+    let utomstaende = foretag::skapa_anvandare(&m.db, "olle", "Olle", "o@example.se", "hemligt123").await.unwrap();
+    let id = m.ladda_upp(b"%PDF-1.4 utlagg").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), betalt_med: Some("privat".into()), ..kvitto(12_500, 2_500) };
+    assert!(boka_kvitto(&m, id, &k).await.is_err(), "personen saknas");
+    assert!(boka_kvitto(&m, id, &KvittoBokforing { person_id: Some(utomstaende), ..k.clone() }).await.is_err(), "inte med i bolaget");
+    let karin = m.ctx.actor.user_id;
+    let ver = boka_kvitto(&m, id, &KvittoBokforing { person_id: Some(karin), ..k }).await.unwrap();
+    assert_eq!(m.saldo(2893).await, -12_500);
+    let skuld = grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(skuld, vec![("Karin".to_string(), Ore(12_500))]);
+    assert_eq!(hamta(&m, id).await.utlagg_av_id, Some(karin));
+    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, None, None, None).await.unwrap();
+    assert!(grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn privat_kop_i_handelsbolag_hamnar_hos_delagaren() {
+    let m = miljo_for(Bolagsform::Hb, Metod::Faktura, true).await;
+    let (id2,): (i64,) = sqlx::query_as("INSERT INTO delagare (foretag_id, plats, namn) VALUES (?, 2, 'Olle') RETURNING id")
+        .bind(m.ctx.id())
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    let id = m.ladda_upp(b"%PDF-1.4 delagare").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), betalt_med: Some("privat".into()), ..kvitto(12_500, 2_500) };
+    assert!(boka_kvitto(&m, id, &k).await.is_err(), "delägaren saknas");
+    boka_kvitto(&m, id, &KvittoBokforing { delagare_id: Some(id2), ..k }).await.unwrap();
+    assert_eq!((m.saldo(2028).await, hamta(&m, id).await.delagare_id), (-12_500, Some(id2)));
 }

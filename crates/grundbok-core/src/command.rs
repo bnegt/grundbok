@@ -79,12 +79,27 @@ pub enum Command {
         datum: NaiveDate,
         leverantor: String,
         text: String,
-        kostnadskonto: u16,
+        /// Utelämnas för att använda `rader`, eller det som sparats på kvittot
+        #[serde(default)]
+        kostnadskonto: Option<u16>,
+        /// Minus för en retur
         total_ore: Ore,
         #[serde(default)]
         moms_ore: Ore,
         #[serde(default)]
         motkonto: Option<u16>,
+        /// Egen kontering inklusive moms, utom betalningen
+        #[serde(default)]
+        rader: Option<Vec<NyRad>>,
+        /// `foretag` (standard) eller `privat`
+        #[serde(default)]
+        betalt_med: Option<String>,
+        /// Vem som gjorde utlägget i ett aktiebolag
+        #[serde(default)]
+        person_id: Option<i64>,
+        /// Vem som betalade i ett handels- eller kommanditbolag
+        #[serde(default)]
+        delagare_id: Option<i64>,
     },
     RattaVerifikation {
         verifikation_id: i64,
@@ -721,36 +736,31 @@ pub async fn execute_med_filer(
             total_ore,
             moms_ore,
             motkonto,
+            rader,
+            betalt_med,
+            person_id,
+            delagare_id,
         } => {
+            let k = underlag::KvittoBokforing {
+                datum,
+                leverantor,
+                text,
+                kostnadskonto,
+                total_ore,
+                moms_ore,
+                motkonto,
+                rader,
+                betalt_med,
+                person_id,
+                delagare_id,
+            };
             if dry_run {
                 serde_json::to_value(
-                    underlag::provkor_bokfor_underlag(
-                        db,
-                        ctx,
-                        underlag_id,
-                        datum,
-                        &leverantor,
-                        &text,
-                        kostnadskonto,
-                        total_ore,
-                        moms_ore,
-                        motkonto,
-                    )
+                    underlag::provkor_bokfor_kvitto(db, ctx, underlag_id, &k)
                     .await?,
                 )?
             } else {
-                let ver = underlag::bokfor_underlag(
-                    db,
-                    ctx,
-                    underlag_id,
-                    datum,
-                    &leverantor,
-                    &text,
-                    kostnadskonto,
-                    total_ore,
-                    moms_ore,
-                    motkonto,
-                )
+                let ver = underlag::bokfor_kvitto(db, ctx, underlag_id, &k)
                 .await?;
                 moduler
                     .publicera(

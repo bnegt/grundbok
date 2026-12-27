@@ -520,40 +520,8 @@ pub async fn kreditera(
     .await?;
 
     if foretag.bokforingsmetod() == Metod::Faktura || kvar_1510 > 0 {
-        let summor = fakturasummor(&kredit_rader);
-        let mut vrader = vec![NyRad {
-            konto: kontoplan::KUNDFORDRAN,
-            ore: summor.total, // negativt -> kredit 1510
-        }];
-        for (sats, netto, moms) in summor.satser {
-            let (fk, mk) = kontoplan::forsaljningskonton(sats).unwrap_or((3004, 2611));
-            vrader.push(NyRad {
-                konto: fk,
-                ore: -netto, // positivt -> debet intäkt
-            });
-            if !moms.is_zero() {
-                vrader.push(NyRad {
-                    konto: mk,
-                    ore: -moms, // positivt -> debet utgående moms
-                });
-            }
-        }
-        let ver = tjanst::bokfor_tx(
-            &mut tx,
-            &konton,
-            ctx,
-            &NyVerifikation {
-                datum,
-                text: format!("Kreditfaktura {nummer} (avser faktura {orig_nr}) till {}", kund.namn),
-                motpart: kund.namn.clone(),
-                hanvisning: format!("Kreditfaktura {nummer} / Faktura {orig_nr}"),
-                kalla: "utfardad".to_string(),
-                rader: vrader,
-                rattar_id: None,
-                i_last_period: false,
-            },
-        )
-        .await?;
+        let ny_ver = bygg_kredit_verifikation(&utfardad, orig_nr, &kund.namn, &kredit_rader, datum);
+        let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
         // Koppla kreditverifikationen till både kreditfakturan och originalfakturan (så reskontran regleras)
         sqlx::query(
             "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
@@ -575,6 +543,45 @@ pub async fn kreditera(
 
     tx.commit().await?;
     Ok(utfardad)
+}
+
+/// Bygger verifikationen för en utfärdad kreditfaktura mot 1510, intäkts- och momskonton.
+pub(crate) fn bygg_kredit_verifikation(
+    kredit: &Faktura,
+    orig_nr: i64,
+    kund_namn: &str,
+    kredit_rader: &[FakturaRad],
+    datum: NaiveDate,
+) -> NyVerifikation {
+    let nummer = kredit.nummer.unwrap_or(0);
+    let summor = fakturasummor(kredit_rader);
+    let mut vrader = vec![NyRad {
+        konto: kontoplan::KUNDFORDRAN,
+        ore: summor.total, // negativt -> kredit 1510
+    }];
+    for (sats, netto, moms) in summor.satser {
+        let (fk, mk) = kontoplan::forsaljningskonton(sats).unwrap_or((3004, 2611));
+        vrader.push(NyRad {
+            konto: fk,
+            ore: -netto, // positivt -> debet intäkt
+        });
+        if !moms.is_zero() {
+            vrader.push(NyRad {
+                konto: mk,
+                ore: -moms, // positivt -> debet utgående moms
+            });
+        }
+    }
+    NyVerifikation {
+        datum,
+        text: format!("Kreditfaktura {nummer} (avser faktura {orig_nr}) till {kund_namn}"),
+        motpart: kund_namn.to_string(),
+        hanvisning: format!("Kreditfaktura {nummer} / Faktura {orig_nr}"),
+        kalla: "utfardad".to_string(),
+        rader: vrader,
+        rattar_id: None,
+        i_last_period: false,
+    }
 }
 
 /// Genererar UsingQR-payload (för bankgiro/plusgiro) eller Swish-QR (endast 123-nummer) som SVG.

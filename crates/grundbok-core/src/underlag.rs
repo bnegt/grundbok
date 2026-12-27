@@ -202,3 +202,108 @@ pub async fn bokfor_underlag(
     tx.commit().await?;
     Ok(ver)
 }
+
+/// Kopplar ett uppladdat underlag till en befintlig verifikation (låst av BFL-trigger i `koppling`).
+pub async fn koppla_till_verifikation(
+    db: &Db,
+    ctx: &ForetagCtx,
+    verifikation_id: i64,
+    underlag_id: i64,
+) -> Result<i64> {
+    // Verifiera att både verifikationen och underlaget tillhör företaget
+    let ver_ok: Option<(i64,)> = sqlx::query_as(
+        "SELECT v.id FROM verifikation v \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE v.id = ? AND a.foretag_id = ?",
+    )
+    .bind(verifikation_id)
+    .bind(ctx.id())
+    .fetch_optional(db.pool())
+    .await?;
+    if ver_ok.is_none() {
+        return Err(Fel::saknas("Verifikationen finns inte"));
+    }
+
+    let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+        .bind(underlag_id)
+        .bind(ctx.id())
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+
+    let mut tx = db.begin_write().await?;
+    let res = sqlx::query(
+        "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
+    )
+    .bind(verifikation_id)
+    .bind(u.id)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let kid = res.last_insert_rowid();
+
+    if matches!(u.status.as_str(), "ny" | "klar") {
+        sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?")
+            .bind(u.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Koppling",
+        kid,
+        "ny",
+        &format!("Verifikation #{verifikation_id} – {}", u.filnamn),
+        &serde_json::json!({ "verifikation_id": verifikation_id, "underlag_id": u.id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(kid)
+}
+
+/// Listar alla underlag för ett företag (nyast först).
+pub async fn lista(db: &Db, foretag_id: i64) -> Result<Vec<Underlag>> {
+    let rows: Vec<Underlag> =
+        sqlx::query_as("SELECT * FROM underlag WHERE foretag_id = ? ORDER BY id DESC")
+            .bind(foretag_id)
+            .fetch_all(db.pool())
+            .await?;
+    Ok(rows)
+}
+
+/// Listar alla aktivt kopplade underlag för en verifikation.
+pub async fn for_verifikation(
+    db: &Db,
+    foretag_id: i64,
+    verifikation_id: i64,
+) -> Result<Vec<Underlag>> {
+    let rows: Vec<Underlag> = sqlx::query_as(
+        "SELECT u.* FROM underlag u \
+         JOIN koppling k ON k.underlag_id = u.id \
+         WHERE k.verifikation_id = ? AND k.makulerad = 0 AND u.foretag_id = ? \
+         ORDER BY k.id",
+    )
+    .bind(verifikation_id)
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows)
+}
+
+/// Hämtar ett underlags filbytes från `FileStore` och verifierar dess SHA-256 mot databasen.
+pub async fn hamta_fil(
+    db: &Db,
+    store: &FileStore,
+    foretag_id: i64,
+    underlag_id: i64,
+) -> Result<(Underlag, Vec<u8>)> {
+    let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+        .bind(underlag_id)
+        .bind(foretag_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let bytes = store.read_verified(&u.fil, Some(&u.sha256))?;
+    Ok((u, bytes))
+}

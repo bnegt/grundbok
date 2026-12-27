@@ -6,6 +6,7 @@ use grundbok_core::auth::hash_token;
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{Bolagsform, Db, FileStore, Metod};
+use grundbok_server::events::EventBus;
 use grundbok_server::{build_router, AppState};
 use tower::ServiceExt;
 
@@ -36,6 +37,7 @@ async fn test_app() -> (axum::Router, i64, String, tempfile::TempDir) {
         db,
         store,
         moduler: ModulRegistry::new(),
+        events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: true,
     });
@@ -188,4 +190,201 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
         .await
         .unwrap();
     assert_eq!(cmd_res.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "sara", "Sara", "s@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "SSE Test AB".into(),
+            orgnr: "559444-5566".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let token = "gb_sse_token".to_string();
+    let events = EventBus::new();
+    let mut app2_rx = events.subscribe();
+
+    let state = Arc::new(AppState {
+        db,
+        store,
+        moduler: ModulRegistry::new(),
+        events,
+        service_token_hash: hash_token(&token),
+        local_mode: true,
+    });
+    let app = build_router(state);
+
+    // APP1 bokför en verifikation via den gemensamma kommandokanalen
+    let cmd = serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2026-03-10",
+            "text": "Realtidstest",
+            "motpart": "Leverantör AB",
+            "rader": [
+                {"konto": 6110, "ore": 8000},
+                {"konto": 2641, "ore": 2000},
+                {"konto": 1930, "ore": -10000}
+            ]
+        }
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/commands", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-name", "app1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // APP2 tar emot realtidshändelsen direkt
+    let ev = app2_rx.recv().await.unwrap();
+    assert_eq!(ev.foretag_id, f.id);
+    assert_eq!(ev.event, "bokfor_verifikation");
+    assert_eq!(ev.actor, "app1");
+    assert_eq!(ev.data["nr"], "2026-A1");
+
+    // Verifiera att SSE-endpointen svarar 200 text/event-stream
+    let sse_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{}/events", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let ct = sse_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"));
+}
+
+#[tokio::test]
+async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Ladda upp kvitto via multipart POST /receipts
+    let boundary = "----TestBoundary123";
+    let payload = b"%PDF-1.4 kvitto-innehall-for-test";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kvitto1.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(payload);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/receipts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(up.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let uid = up_json["id"].as_i64().unwrap();
+
+    // 2. Bokför verifikation med underlag_ids: [uid] via kommandokanalen
+    let cmd = serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2026-03-10",
+            "text": "Kvitto inköp",
+            "motpart": "Butiken AB",
+            "rader": [
+                {"konto": 6110, "ore": 8000},
+                {"konto": 2641, "ore": 2000},
+                {"konto": 1930, "ore": -10000}
+            ],
+            "underlag_ids": [uid]
+        }
+    });
+    let bok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bok.status(), StatusCode::CREATED);
+    let bok_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(bok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let vid = bok_json["result"]["verifikation"]["id"].as_i64().unwrap();
+
+    // 3. Verifiera att underlaget är kopplat på GET /vouchers/{vid}/attachments
+    let att = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{vid}/attachments"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(att.status(), StatusCode::OK);
+    let att_list: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(att.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(att_list.len(), 1);
+    assert_eq!(att_list[0]["id"].as_i64().unwrap(), uid);
+
+    // 4. Ladda ner filen och verifiera att exakt samma SHA-256-verifierade bytes kommer tillbaka
+    let dl = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/receipts/{uid}/download"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    let dl_bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(dl_bytes.as_ref(), payload);
 }

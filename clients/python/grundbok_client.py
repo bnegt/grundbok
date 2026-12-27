@@ -106,6 +106,7 @@ class GrundbokClient:
         rader: list[dict[str, int]],
         hanvisning: str = "",
         kalla: str = "manuell",
+        underlag_ids: list[int] | None = None,
         dry_run: bool = False,
         actor_id: int | None = None,
         actor_name: str | None = None,
@@ -120,6 +121,7 @@ class GrundbokClient:
                 "hanvisning": hanvisning,
                 "kalla": kalla,
                 "rader": rader,
+                "underlag_ids": underlag_ids or [],
             },
             dry_run=dry_run,
             actor_id=actor_id,
@@ -131,6 +133,46 @@ class GrundbokClient:
         q = f"?ar_id={ar_id}" if ar_id else ""
         return self._request("GET", f"/api/v1/companies/{self.company_id}/reports/income-statement{q}")
 
+    def upload_receipt(self, filename: str, data: bytes, mime: str = "application/pdf") -> dict[str, Any]:
+        """Laddar upp ett kvitto/underlag direkt till Grundbok (sparas atomiskt med SHA-256)."""
+        boundary = "----GrundbokBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/api/v1/companies/{self.company_id}/receipts",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def download_receipt(self, receipt_id: int) -> bytes:
+        """Hämtar ett SHA-256-verifierat underlag från Grundbok."""
+        return self._request("GET", f"/api/v1/companies/{self.company_id}/receipts/{receipt_id}/download")
+
     def sie4(self, ar_id: int | None = None) -> bytes:
         q = f"?ar_id={ar_id}" if ar_id else ""
         return self._request("GET", f"/api/v1/companies/{self.company_id}/reports/sie4{q}")
+
+    def subscribe_events(self):
+        """Generator som lyssnar live på realtidshändelser (SSE) från Grundbok."""
+        url = f"{self.base_url}/api/v1/companies/{self.company_id}/events"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "text/event-stream",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=None) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("data:"):
+                    yield json.loads(line[5:].strip())

@@ -136,11 +136,14 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 |---|---|
 | `GET /api/v1/commands` | Katalog över alla 23 stödda kommandon, behörigheter och `dry_run`-stöd |
 | `POST /api/v1/companies/{id}/commands` | **Gemensam kommandokanal (Single-Lane):** tar `{"command": "...", "payload": {...}}` med `?dry_run=true` och `Idempotency-Key` |
+| `GET /api/v1/companies/{id}/events` | **Realtidsström (SSE):** strömmar varje utfört kommando & uppladdning i realtid till andra anslutna appar/UI:n för samma företag |
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
 | `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
 | `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |
 | `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
-| `POST /api/v1/companies/{id}/receipts` | Ladda upp kvitto/leverantörsfaktura (multipart, SHA-256) |
+| `GET/POST /api/v1/companies/{id}/receipts` | Lista och ladda upp kvitton/underlag (sparas av Grundbok med SHA-256) |
+| `GET /api/v1/companies/{id}/receipts/{rid}/download` | Ladda ner SHA-256-verifierat underlag direkt från Grundbok |
+| `GET /api/v1/companies/{id}/vouchers/{vid}/attachments` | Lista alla kopplade underlag/bilagor för en verifikation |
 | `GET /api/v1/companies/{id}/overview` | Nyckeltalskort och månadsöversikt inkl. moms |
 | `GET /api/v1/companies/{id}/reports/income-statement` | Resultaträkning |
 | `GET /api/v1/companies/{id}/reports/balance-sheet` | Balansräkning |

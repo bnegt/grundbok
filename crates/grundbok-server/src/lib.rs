@@ -1,14 +1,22 @@
-//! Grundbok HTTP-API-tjänst (Axum + OpenAPI 3.1 + säkerhetshärdning).
+//! Grundbok HTTP-API-tjänst (Axum + OpenAPI 3.1 + säkerhetshärdning + realtids-SSE).
 
+pub mod events;
+
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::NaiveDate;
+use events::EventBus;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 use grundbok_core::ab;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
@@ -39,6 +47,7 @@ pub struct AppState {
     pub db: Db,
     pub store: FileStore,
     pub moduler: ModulRegistry,
+    pub events: EventBus,
     /// Lokal start-token (används i `--local` eller som tjänstetoken för betrodda klienter).
     pub service_token_hash: String,
     pub local_mode: bool,
@@ -113,6 +122,8 @@ pub struct BokforReq {
     #[serde(default = "default_kalla")]
     pub kalla: String,
     pub rader: Vec<BokforRadReq>,
+    #[serde(default)]
+    pub underlag_ids: Vec<i64>,
 }
 
 fn default_kalla() -> String {
@@ -495,6 +506,9 @@ async fn dispatch_command(
     let status = if dry_run { StatusCode::OK } else { StatusCode::CREATED };
 
     if !dry_run {
+        state
+            .events
+            .publish(ctx.id(), cmd_name, &ctx.actor.username, resp.result.clone());
         if let Some(ref key) = idem_key {
             let body = serde_json::to_string(&resp).map_err(Fel::Json)?;
             sqlx::query(
@@ -555,6 +569,7 @@ async fn bokfor_ep(
             .into_iter()
             .map(|r| NyRad { konto: r.konto, ore: Ore(r.ore) })
             .collect(),
+        underlag_ids: req.underlag_ids,
     };
     let (status, resp) = dispatch_command(&state, &headers, company_id, cmd, q.dry_run).await?;
     Ok((status, Json(resp.result)))
@@ -588,6 +603,44 @@ async fn ratta_ep(
     Ok((status, Json(resp.result)))
 }
 
+async fn lista_underlag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let lista = underlag::lista(&state.db, ctx.id()).await?;
+    Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
+}
+
+async fn ladda_ner_underlag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, receipt_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let (u, bytes) = underlag::hamta_fil(&state.db, &state.store, ctx.id(), receipt_id).await?;
+    let disp = format!("inline; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
+    Ok((
+        [
+            (header::CONTENT_TYPE, u.mime),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn verifikation_bilagor_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, voucher_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let lista = underlag::for_verifikation(&state.db, ctx.id(), voucher_id).await?;
+    Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
+}
+
 async fn upload_receipt_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -610,10 +663,11 @@ async fn upload_receipt_ep(
             .await
             .map_err(|e| Fel::regel(format!("Kunde inte läsa fil: {e}")))?;
         let u = underlag::spara(&state.db, &state.store, &ctx, &filnamn, &mime, &bytes).await?;
-        return Ok((
-            StatusCode::CREATED,
-            Json(serde_json::to_value(u).map_err(Fel::Json)?),
-        ));
+        let val = serde_json::to_value(&u).map_err(Fel::Json)?;
+        state
+            .events
+            .publish(ctx.id(), "underlag_uppladdat", &ctx.actor.username, val.clone());
+        return Ok((StatusCode::CREATED, Json(val)));
     }
     Err(Fel::regel("Ingen fil skickades med").into())
 }
@@ -959,6 +1013,29 @@ async fn skapa_webhook_ep(
     Ok((status, Json(resp.result)))
 }
 
+/// Realtidsström (Server-Sent Events) för ett företag.
+/// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
+async fn events_sse_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let fid = ctx.id();
+    let rx = state.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(move |msg| match msg {
+        Ok(ev) if ev.foretag_id == fid => {
+            let json = serde_json::to_string(&ev).unwrap_or_default();
+            Some(Ok(Event::default()
+                .id(ev.seq.to_string())
+                .event(ev.event)
+                .data(json)))
+        }
+        _ => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+}
+
 /// Bygger hela Axum-routern med säkerhetsmiddleware och storleksgränser.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -967,6 +1044,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/docs", get(docs_html))
         .route("/api/v1/commands", get(lista_kommandon_ep))
         .route("/api/v1/companies/{company_id}/commands", post(kor_kommando_ep))
+        .route("/api/v1/companies/{company_id}/events", get(events_sse_ep))
         .route("/api/v1/auth/users", post(skapa_anvandare_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
@@ -980,7 +1058,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/vouchers/{voucher_id}/correct",
             post(ratta_ep),
         )
-        .route("/api/v1/companies/{company_id}/receipts", post(upload_receipt_ep))
+        .route(
+            "/api/v1/companies/{company_id}/vouchers/{voucher_id}/attachments",
+            get(verifikation_bilagor_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/receipts",
+            get(lista_underlag_ep).post(upload_receipt_ep),
+        )
+        .route(
+            "/api/v1/companies/{company_id}/receipts/{receipt_id}/download",
+            get(ladda_ner_underlag_ep),
+        )
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))

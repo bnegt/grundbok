@@ -79,7 +79,8 @@ Grundbok är byggt som en **kommandostyrd applikation (CQRS)** där API, fristå
   }
   ```
 - **Självbeskrivande kommandokatalog:** `GET /api/v1/commands` listar samtliga kommandon, vilken behörighet de kräver (`las`, `forslag`, `skriv`, `admin`) och om de stöder provkörning (`?dry_run=true`).
-- **Inga genvägar:** Även de klassiska REST-endpointsen (`/vouchers`, `/correct`, `/proposals`, `/webhooks`, `/modules`) översätter bara sin begäran till motsvarande `Command` och kör genom exakt samma kanal. Därmed får alla anrop automatiskt samma behörighetskontroll, `Idempotency-Key`-skydd, ändringslogg och domänhändelser till aktiva moduler (som `grundbok-mod-lager`) och webhooks.
+- **Inga genvägar:** Även de klassiska REST-endpointsen (`/vouchers`, `/correct`, `/proposals`, `/webhooks`, `/modules`) översätter bara sin begäran till motsvarande `Command` och kör genom exakt samma kanal. Därmed får alla anrop automatiskt samma behörighetskontroll, `Idempotency-Key`-skydd, ändringslogg och domänhändelser till aktiva moduler (som `grundbok-mod-lager`), webhooks och realtidsströmmen.
+- **Realtidskommunikation mellan appar (SSE):** Varje utfört kommando och uppladdat underlag sänds omedelbart ut på `GET /api/v1/companies/{id}/events` (`text/event-stream`, strikt isolerat per företag). Om APP1 bokför en verifikation tar APP2 (t.ex. ett öppet UI, en mobilapp eller en Python/Django-tjänst) emot uppdateringen i realtid.
 
 ## Principer
 

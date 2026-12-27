@@ -9,6 +9,7 @@ use clap::Parser;
 use grundbok_core::auth::hash_token;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{Db, FileStore};
+use grundbok_server::events::EventBus;
 use grundbok_server::{build_router, AppState};
 use rand::RngCore;
 
@@ -61,6 +62,7 @@ async fn main() -> Result<()> {
         db,
         store,
         moduler,
+        events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: cli.local,
     });

@@ -24,6 +24,7 @@ use crate::planenlig;
 use crate::sie;
 use crate::tjanst::{self, NyRad, NyVerifikation};
 use crate::types::{Fel, Ore, Result};
+use crate::underlag;
 use crate::webhooks;
 
 /// Enhetligt kommando för alla skrivande åtgärder i Grundbok.
@@ -42,6 +43,12 @@ pub enum Command {
         #[serde(default = "default_manuell")]
         kalla: String,
         rader: Vec<NyRad>,
+        #[serde(default)]
+        underlag_ids: Vec<i64>,
+    },
+    KopplaUnderlag {
+        verifikation_id: i64,
+        underlag_id: i64,
     },
     RattaVerifikation {
         verifikation_id: i64,
@@ -217,6 +224,7 @@ impl Command {
     pub fn namn(&self) -> &'static str {
         match self {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
+            Self::KopplaUnderlag { .. } => "koppla_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
@@ -258,7 +266,8 @@ impl Command {
     /// Full katalog över alla kommandon i Grundbok (för UI och verktyg).
     pub fn katalog() -> &'static [CommandSpec] {
         &[
-            CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie" },
+            CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
+            CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
@@ -317,7 +326,7 @@ pub async fn execute(
     let cmd_name = cmd.namn().to_string();
 
     let result: Value = match cmd {
-        Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader } => {
+        Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader, underlag_ids } => {
             let indata = NyVerifikation {
                 datum,
                 text,
@@ -332,6 +341,9 @@ pub async fn execute(
                 serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
             } else {
                 let ver = tjanst::bokfor(db, ctx, &indata).await?;
+                for uid in underlag_ids {
+                    underlag::koppla_till_verifikation(db, ctx, ver.verifikation.id, uid).await?;
+                }
                 moduler
                     .publicera(
                         db,
@@ -344,6 +356,10 @@ pub async fn execute(
                     .await;
                 serde_json::to_value(ver)?
             }
+        }
+        Command::KopplaUnderlag { verifikation_id, underlag_id } => {
+            let kid = underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id).await?;
+            json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
         }
         Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
             if dry_run {

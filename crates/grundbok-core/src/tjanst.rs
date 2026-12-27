@@ -535,6 +535,20 @@ pub async fn ratta(
             .execute(&mut *tx)
             .await?;
         }
+    } else {
+        // Ren vändning: kvitton utan annan aktiv koppling blir åter obokförda
+        for underlag_id in aktiva_kopplingar.iter().filter_map(|(_, u)| *u) {
+            sqlx::query(
+                "UPDATE underlag SET status = 'ny' \
+                 WHERE id = ? AND foretag_id = ? AND status = 'bokford' \
+                   AND NOT EXISTS (SELECT 1 FROM koppling WHERE underlag_id = ? AND makulerad = 0)",
+            )
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .bind(underlag_id)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
     tx.commit().await?;

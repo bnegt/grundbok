@@ -930,3 +930,60 @@ async fn ersattande_verifikation_behaller_underlag_vid_rattelse() {
     assert_eq!(nya_underlag.len(), 1);
     assert_eq!(nya_underlag[0].id, u.id);
 }
+
+#[tokio::test]
+async fn kvitto_kan_bokforas_igen_efter_ren_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+
+    let u = underlag::spara(
+        &db,
+        &store,
+        &ctx,
+        "kvitto_igen.pdf",
+        "application/pdf",
+        b"%PDF-1.4 kvitto igen",
+    )
+    .await
+    .unwrap();
+    let v1 = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara",
+        5420,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Rätta utan ersättning -> kvittot ska återgå till status 'ny'
+    tjanst::ratta(&db, &ctx, v1.verifikation.id, Some(datum), None, None)
+        .await
+        .unwrap();
+
+    // Nu ska kvittot kunna bokföras igen
+    let v2 = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara rättad",
+        6540,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+    let aktiva = underlag::for_verifikation(&db, ctx.id(), v2.verifikation.id)
+        .await
+        .unwrap();
+    assert_eq!(aktiva.len(), 1);
+    assert_eq!(aktiva[0].id, u.id);
+}

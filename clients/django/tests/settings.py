@@ -1,0 +1,10 @@
+SECRET_KEY = "bara-for-test"
+ALLOWED_HOSTS = ["testserver"]
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "django.contrib.staticfiles", "grundbok_django"]
+MIDDLEWARE = ["django.middleware.common.CommonMiddleware"]
+ROOT_URLCONF = "tests.urls"
+TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}]
+STATIC_URL = "/static/"
+LANGUAGE_CODE = "sv"
+USE_THOUSAND_SEPARATOR = True
+GRUNDBOK = {"URL": "http://grundbok.invalid", "TOKEN": "hemlig-token", "ACCESS": "tests.test_views.access"}

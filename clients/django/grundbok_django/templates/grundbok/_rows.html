@@ -1,0 +1,9 @@
+{% load grundbok %}<h2>{{ heading }}</h2>
+<table>
+<thead><tr><th scope="col">Konto</th><th scope="col">Namn</th><th scope="col" class="amount">Belopp</th></tr></thead>
+<tbody>{% for r in rows %}
+<tr><td><a href="{% url 'grundbok:general_ledger' %}?year={{ year.id|stringformat:'d' }}&amp;account={{ r.konto|stringformat:'d' }}">{{ r.konto|stringformat:'d' }}</a></td><td>{{ r.namn }}</td><td class="amount">{{ r.ore|kr }}</td></tr>{% endfor %}
+{% if result is not None %}<tr><td></td><td>Årets resultat</td><td class="amount">{{ result|kr }}</td></tr>{% endif %}
+</tbody>
+<tfoot><tr><th scope="row" colspan="2">Summa</th><td class="amount">{{ total|kr }}</td></tr></tfoot>
+</table>

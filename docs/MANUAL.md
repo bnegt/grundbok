@@ -285,7 +285,9 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 ## 5. Använda från Python / Django
 
-Använd den beroendefria klienten i `clients/python/grundbok_client.py`:
+Vill du ha färdiga sidor i ett Django-projekt, använd appen i [`clients/django`](../clients/django/README.md). Den visar resultaträkning, balansräkning och huvudbok.
+
+Annars, eller för att bokföra, använd den beroendefria klienten i `clients/python/grundbok_client.py`:
 
 Med tjänstetoken måste varje skrivande anrop ange en aktiv användare i `X-Actor-Id` (`actor_id` i klienten), annars svarar servern `400`. En API-nyckel hör redan till en användare.
 

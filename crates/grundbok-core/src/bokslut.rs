@@ -426,13 +426,26 @@ async fn samla_obokforda_kontant_poster(
         });
     }
 
-    // 2. Obetalda leverantörsfakturor (`status = 'obetald'`) som inte ännu bokförts på 2440
+    // 2. Obetalda leverantörsfakturor per bokslutsdagen (även sådana som betalats efter årsskiftet)
+    //    som inte ännu bokförts på 2440.
     let lev_underlag: Vec<Underlag> = sqlx::query_as(
         "SELECT * FROM underlag \
-         WHERE foretag_id = ? AND status = 'obetald' AND (datum IS NULL OR datum <= ?) \
+         WHERE foretag_id = ? AND ( \
+             (status = 'obetald' AND (datum IS NULL OR datum <= ?)) \
+             OR (status = 'bokford' AND datum IS NOT NULL AND datum <= ? AND EXISTS ( \
+                 SELECT 1 FROM koppling k \
+                 JOIN verifikation v ON v.id = k.verifikation_id \
+                 JOIN verifikationrad r ON r.verifikation_id = v.id \
+                 WHERE k.underlag_id = underlag.id AND k.makulerad = 0 \
+                   AND v.kalla <> 'bokslut' AND v.datum > ? \
+                   AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0 \
+             )) \
+         ) \
          ORDER BY datum, id",
     )
     .bind(foretag_id)
+    .bind(&ar.slut)
+    .bind(&ar.slut)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
     .await?;
@@ -509,14 +522,80 @@ async fn samla_obokforda_kontant_poster(
             ver: NyVerifikation {
                 datum: ar_slut,
                 text: format!("Leverantörsskuld vid bokslut ({motpart})"),
-                motpart,
-                hanvisning: u.filnamn,
+                motpart: motpart.clone(),
+                hanvisning: u.filnamn.clone(),
                 kalla: "bokslut".to_string(),
                 rader: vrader,
                 rattar_id: None,
                 i_last_period: false,
             },
         });
+
+        // Om leverantörsfakturan redan betalats efter årsskiftet (direkt mot kostnad/moms enligt kontantmetoden):
+        // flytta betalningen från kostnad/moms till 2440 så kostnad och moms bara hamnar i bokslutsåret.
+        let efter_betalningar: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT DISTINCT v.id, v.datum FROM verifikation v \
+             JOIN koppling k ON k.verifikation_id = v.id \
+             JOIN verifikationrad rb ON rb.verifikation_id = v.id \
+             WHERE k.underlag_id = ? AND k.makulerad = 0 \
+               AND v.kalla <> 'bokslut' AND v.datum > ? \
+               AND rb.konto_id BETWEEN 1900 AND 1999 AND rb.ore < 0 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM verifikationrad r2 \
+                   WHERE r2.verifikation_id = v.id AND r2.konto_id = ? \
+               ) \
+             ORDER BY v.datum, v.id",
+        )
+        .bind(u.id)
+        .bind(&ar.slut)
+        .bind(i64::from(kontoplan::LEVSKULD))
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for (bet_vid, bet_datum_str) in efter_betalningar {
+            let bet_rader: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT konto_id, ore FROM verifikationrad \
+                 WHERE verifikation_id = ? \
+                   AND NOT (konto_id BETWEEN 1900 AND 1999) \
+                   AND konto_id NOT IN (?, ?, ?) \
+                 ORDER BY id",
+            )
+            .bind(bet_vid)
+            .bind(i64::from(kontoplan::KURSVINST))
+            .bind(i64::from(kontoplan::KURSFORLUST))
+            .bind(i64::from(kontoplan::LEVSKULD))
+            .fetch_all(&mut *conn)
+            .await?;
+            let summa_omfor: i64 = bet_rader.iter().map(|(_, o)| *o).sum();
+            if summa_omfor <= 0 {
+                continue;
+            }
+            let bet_datum = NaiveDate::parse_from_str(&bet_datum_str, "%Y-%m-%d")
+                .map_err(|_| Fel::regel(format!("Ogiltigt betalningsdatum: {bet_datum_str}")))?;
+            let mut omfor_rader = vec![NyRad {
+                konto: kontoplan::LEVSKULD,
+                ore: Ore(summa_omfor),
+            }];
+            for (k_id, o) in bet_rader {
+                omfor_rader.push(NyRad {
+                    konto: k_id as u16,
+                    ore: Ore(-o),
+                });
+            }
+            poster.push(BokslutsPost::Lev {
+                underlag_id: u.id,
+                ver: NyVerifikation {
+                    datum: bet_datum,
+                    text: format!("Omföring betalning mot bokslutsskuld ({motpart})"),
+                    motpart: motpart.clone(),
+                    hanvisning: u.filnamn.clone(),
+                    kalla: "bokslut".to_string(),
+                    rader: omfor_rader,
+                    rattar_id: None,
+                    i_last_period: false,
+                },
+            });
+        }
     }
 
     Ok(poster)

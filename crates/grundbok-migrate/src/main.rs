@@ -209,7 +209,7 @@ async fn verify_migration(source_db: &Path, target: &Path) -> Result<()> {
         "Verifiering OK: {rader} rader i {} tabeller är lika, {dst_ver} verifikationer, {} kontosaldon matchar på öret, {filer} filer lästa, {} BFL-triggers aktiva.",
         plan.len(),
         dst_saldon.len(),
-        triggers.len()
+        triggers.iter().filter(|(namn, _)| namn.starts_with("grundbok_")).count()
     );
     Ok(())
 }

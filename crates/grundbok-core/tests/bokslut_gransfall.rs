@@ -1,5 +1,8 @@
 //! Gränsfall mellan årsavslut, kontantmetodens bokslutsposter, avskrivning och momsperioder.
 
+mod common;
+
+use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::betalning::{betala_kundfaktura, bokfor_kundforlust};
 use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
@@ -161,9 +164,8 @@ async fn kundforlust_aret_efter_gar_att_bokfora_mot_fordran_fran_bokslutet() {
 #[tokio::test]
 async fn kvartalsmoms_over_brutet_arsskifte_hindrar_inte_arsavslut() {
     let (db, ctx) = miljo(Bolagsform::Ab, Metod::Faktura).await;
-    sqlx::query("UPDATE foretag SET momsperiod = 'kvartal', ar_borjar = 2 WHERE id = ?")
-        .bind(ctx.id())
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE foretag SET momsperiod = 'kvartal', ar_borjar = 2 WHERE id = ?")
+        .bind(ctx.id()))
         .await
         .unwrap();
     let momshinder = |ar_id: i64| {
@@ -336,8 +338,7 @@ async fn delbetalningar_runt_arsskiftet_flyttas_var_for_sig() {
 async fn betalning_i_last_period_rattas_forsta_oppna_dag() {
     let (db, ctx, ar, f) = faktura_fore_bokslut().await;
     betala_kundfaktura(&db, &ctx, f.id, dag(2026, 1, 15), Ore(125_000), Some(1930), None, false).await.unwrap();
-    sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'")
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'"))
         .await
         .unwrap();
     let sparade = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
@@ -481,13 +482,12 @@ async fn levfaktura_betald_i_januari(db: &Db, ctx: &ForetagCtx) -> (Rakenskapsar
 /// Betalningen bokförd för hand, med en bankavgift på samma verifikation.
 async fn betala_med_avgift(db: &Db, ctx: &ForetagCtx, underlag_id: i64, konto: u16) {
     boka(db, ctx, dag(2026, 1, 15), &[(konto, 100_000), (2641, 25_000), (6570, 3_000), (1930, -128_000)]).await;
-    sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
+    andra(db, sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
         .bind(underlag_id)
-        .bind(ctx.actor.user_id)
-        .execute(db.pool())
+        .bind(ctx.actor.user_id))
         .await
         .unwrap();
-    sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?").bind(underlag_id).execute(db.pool()).await.unwrap();
+    andra(db, sqlx::query("UPDATE underlag SET status = 'bokford' WHERE id = ?").bind(underlag_id)).await.unwrap();
 }
 
 #[tokio::test]
@@ -511,10 +511,9 @@ async fn betalning_pa_annat_konto_nekas_i_stallet_for_att_raknas_tva_ganger() {
     let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
     let (ar, id) = levfaktura_betald_i_januari(&db, &ctx).await;
     boka(&db, &ctx, dag(2026, 1, 15), &[(6110, 125_000), (1930, -125_000)]).await;
-    sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
+    andra(&db, sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES ((SELECT MAX(id) FROM verifikation), ?, ?)")
         .bind(id)
-        .bind(ctx.actor.user_id)
-        .execute(db.pool())
+        .bind(ctx.actor.user_id))
         .await
         .unwrap();
     let fore = antal_ver(&db).await;
@@ -558,8 +557,7 @@ async fn leverantorsbetalning_i_last_period_rattas_forsta_oppna_dag() {
     let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
     let (ar, id) = levfaktura_betald_i_januari(&db, &ctx).await;
     betala_med_avgift(&db, &ctx, id, 5460).await;
-    sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'")
-        .execute(db.pool())
+    andra(&db, sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'"))
         .await
         .unwrap();
     let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
@@ -659,7 +657,7 @@ async fn direktbokfort_kvitto_i_januari_behaller_bankbetalningen() {
     underlag::bokfor_underlag(&db, &ctx, u, dag(2026, 1, 2), "Butik", "Köp", 6110, Ore(125_000), Ore(25_000), None)
         .await
         .unwrap();
-    sqlx::query("UPDATE underlag SET datum = '2025-12-30' WHERE id = ?").bind(u).execute(db.pool()).await.unwrap();
+    andra(&db, sqlx::query("UPDATE underlag SET datum = '2025-12-30' WHERE id = ?").bind(u)).await.unwrap();
     bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
     for (konto, i_2025, i_2026) in [(6110, 100_000, 0), (2641, 25_000, 0), (2440, -125_000, 125_000), (1930, 500_000, -125_000)] {
         assert_eq!(saldo_ar(&db, konto, "2025").await, i_2025, "{konto} 2025");

@@ -201,8 +201,6 @@ async fn spara_anvandare(
         }
     })?;
     let id = res.last_insert_rowid();
-    let falt = serde_json::json!({ "anvandarnamn": uname });
-    Db::logga_andring_utan_foretag(&mut tx, foretag_id, actor, "Anvandare", id, "ny", uname, &falt).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -278,8 +276,6 @@ pub async fn skapa_foretag_som(db: &Db, actor: &Actor, user_id: i64, data: NyttF
         .bind(fid)
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "orgnr": foretag.orgnr, "administrator": user_id });
-    Db::logga_andring(&mut tx, &ctx, "Foretag", fid, "ny", &foretag.namn, &falt).await?;
     tx.commit().await?;
     Ok(foretag)
 }
@@ -308,8 +304,6 @@ pub async fn skapa_api_nyckel(
     .await?;
     let id = res.last_insert_rowid();
     // Nyckeln och dess hash får aldrig hamna i loggen
-    let falt = serde_json::json!({ "prefix": prefix, "ratter": ratter });
-    Db::logga_andring(&mut tx, ctx, "ApiNyckel", id, "ny", namn.trim(), &falt).await?;
     tx.commit().await?;
     Ok((id, raw))
 }
@@ -610,11 +604,6 @@ pub async fn satt_ingaende_balans(
     let mut tx = db.begin_handelse(ctx, "satt_ingaende_balans").await?;
     let (ar, rader, omslutning) =
         validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
-    let fore: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT konto_id, ore FROM ingaendebalans WHERE ar_id = ? ORDER BY konto_id")
-            .bind(ar_id)
-            .fetch_all(&mut *tx)
-            .await?;
     sqlx::query("DELETE FROM ingaendebalans WHERE ar_id = ?")
         .bind(ar_id)
         .execute(&mut *tx)
@@ -627,11 +616,6 @@ pub async fn satt_ingaende_balans(
             .execute(&mut *tx)
             .await?;
     }
-    let fore: Vec<_> = fore.iter().map(|(konto, ore)| serde_json::json!({ "konto": konto, "ore": ore })).collect();
-    let handling = if fore.is_empty() { "ny" } else { "andrad" };
-    let falt = serde_json::json!({ "rader": [fore, rader] });
-    let namn = format!("Ingående balans {}", ar.etikett());
-    Db::logga_andring(&mut tx, ctx, "IngaendeBalans", ar.id, handling, &namn, &falt).await?;
     tx.commit().await?;
     Ok(IngaendeBalansResultat {
         ar_id: ar.id,
@@ -721,8 +705,6 @@ async fn spara_delagare(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "plats": plats, "slag": slag, "roll": roll, "insats_ore": insats_ore });
-    Db::logga_andring(&mut tx, ctx, "Delagare", d.id, "ny", &d.namn, &falt).await?;
     tx.commit().await?;
     Ok(d)
 }
@@ -749,18 +731,6 @@ pub struct UppdateraForetag {
     pub verksamhet: Option<String>,
     pub arkivplats: Option<String>,
     pub ovriga_bokforingar: Option<String>,
-}
-
-/// De fält som skiljer sig, som `{"falt": [gammalt, nytt]}`.
-pub(crate) fn andrade_falt<T: Serialize>(fore: &T, efter: &T) -> Result<serde_json::Value> {
-    let (fore, efter) = (serde_json::to_value(fore)?, serde_json::to_value(efter)?);
-    let mut ut = serde_json::Map::new();
-    for (namn, nytt) in efter.as_object().into_iter().flatten() {
-        if fore[namn] != *nytt {
-            ut.insert(namn.clone(), serde_json::json!([fore[namn], nytt]));
-        }
-    }
-    Ok(ut.into())
 }
 
 /// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
@@ -868,8 +838,6 @@ pub async fn uppdatera_foretag(
         .fetch_one(&mut *tx)
         .await?;
 
-    let diff = andrade_falt(&fore, &uppd)?;
-    Db::logga_andring(&mut tx, ctx, "Foretag", ctx.id(), "andrad", &uppd.namn, &diff).await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -939,16 +907,6 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
         .bind(ctx.id())
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Foretag",
-        ctx.id(),
-        "andrad",
-        &uppd.namn,
-        &serde_json::json!({ "metod": [fore.metod, ny_str] }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -995,16 +953,6 @@ pub async fn byt_momsperiod(db: &Db, ctx: &ForetagCtx, ny_period: &str) -> Resul
         .bind(ctx.id())
         .fetch_one(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Foretag",
-        ctx.id(),
-        "andrad",
-        &uppd.namn,
-        &serde_json::json!({ "momsperiod": [fore.momsperiod, ny_period] }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(uppd)
 }
@@ -1055,7 +1003,6 @@ pub async fn spara_kontoval(
             .await?;
     }
     let befintligt = befintligt.and_then(gemensamt_konto);
-    let handling = if befintligt.is_some() || eget.is_some() { "andrad" } else { "ny" };
 
     // Det som inte anges behåller företagets eget val, annars kontoplanens
     let egen = befintligt.as_ref().is_none_or(|k| k.egen);
@@ -1083,16 +1030,6 @@ pub async fn spara_kontoval(
     .execute(&mut *tx)
     .await?;
 
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Konto",
-        i64::from(konto),
-        handling,
-        namn,
-        &serde_json::json!({ "konto": konto, "namn": namn, "kategori": kat, "momskod": mk, "aktiv": akt }),
-    )
-    .await?;
     tx.commit().await?;
 
     Ok(Konto {
@@ -1143,14 +1080,6 @@ pub async fn lagg_till_bankkonto(
         )));
     }
 
-    let befintligt: Option<Bankkonto> =
-        sqlx::query_as("SELECT * FROM bankkonto WHERE foretag_id = ? AND konto_id = ?")
-            .bind(ctx.id())
-            .bind(i64::from(konto))
-            .fetch_optional(&mut *tx)
-            .await?;
-    let handling = if befintligt.is_some() { "andrad" } else { "ny" };
-
     sqlx::query(
         "INSERT INTO bankkonto (foretag_id, konto_id, kontonr) VALUES (?, ?, ?) \
          ON CONFLICT(foretag_id, konto_id) DO UPDATE SET kontonr = excluded.kontonr",
@@ -1167,16 +1096,6 @@ pub async fn lagg_till_bankkonto(
             .bind(i64::from(konto))
             .fetch_one(&mut *tx)
             .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Bankkonto",
-        bk.id,
-        handling,
-        format!("{konto} {kontonr}").trim(),
-        &serde_json::json!({ "konto": konto, "kontonr": kontonr }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(bk)
 }
@@ -1196,16 +1115,6 @@ pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<
         .bind(bk.id)
         .execute(&mut *tx)
         .await?;
-    Db::logga_andring(
-        &mut tx,
-        ctx,
-        "Bankkonto",
-        bk.id,
-        "bort",
-        &format!("{konto}"),
-        &serde_json::json!({ "konto": konto }),
-    )
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1388,8 +1297,6 @@ pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) 
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let diff = andrade_falt(&fore, &uppd)?;
-    Db::logga_andring(&mut tx, ctx, "Mall", uppd.id, "andrad", "Mall", &diff).await?;
     tx.commit().await?;
     Ok(uppd)
 }

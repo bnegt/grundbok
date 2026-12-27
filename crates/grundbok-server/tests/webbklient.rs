@@ -182,12 +182,14 @@ async fn sessionen_har_bara_anvandarens_egna_rattigheter() {
     let ett = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
     let tva = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
     let bo = foretag::skapa_anvandare(&s.db, "bo", "Bo", "", "ett-annat-losenord").await.unwrap();
+    let mut tx = s.db.begin_handelse(&ForetagCtx::new(ett, Actor::new(1, "anna", "test")), "test").await.unwrap();
     sqlx::query("INSERT INTO medlemskap (foretag_id, anvandare_id, admin, ratter) VALUES (?, ?, 0, '[\"las\"]')")
         .bind(ett)
         .bind(bo)
-        .execute(s.db.pool())
+        .execute(&mut *tx)
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     let bo_c = s.logga_in("bo", "ett-annat-losenord").await.cookie();
 
     assert_eq!(s.hamta(&format!("/api/v1/companies/{ett}"), &bo_c).await.status, StatusCode::OK);
@@ -201,7 +203,9 @@ async fn sessionen_har_bara_anvandarens_egna_rattigheter() {
     let som_anna = [("origin", HAR), ("cookie", bo_c.as_str()), ("x-actor-id", "1")];
     assert_eq!(s.anropa(Method::POST, &ver, &som_anna, Some(verifikation())).await.status, StatusCode::UNAUTHORIZED);
 
-    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?").bind(bo).execute(s.db.pool()).await.unwrap();
+    let mut tx = s.db.begin_handelse(&ForetagCtx::new(ett, Actor::new(1, "anna", "test")), "test").await.unwrap();
+    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?").bind(bo).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(s.hamta(&format!("/api/v1/companies/{ett}"), &bo_c).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(s.logga_in("bo", "ett-annat-losenord").await.status, StatusCode::UNAUTHORIZED);
 }

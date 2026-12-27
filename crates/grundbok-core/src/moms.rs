@@ -409,16 +409,6 @@ async fn bokfor_period_tx(
         .fetch_one(&mut **tx)
         .await?;
 
-    Db::logga_andring(
-        tx,
-        ctx,
-        "Momsperiod",
-        mp.id,
-        "ny",
-        &format!("Momsperiod {}–{}", mp.start, mp.slut),
-        &serde_json::json!({ "last_till": slut_s }),
-    )
-    .await?;
 
     Ok(MomsperiodResultat {
         momsperiod: mp,
@@ -585,16 +575,6 @@ async fn aterkalla_period_tx(
         .fetch_one(&mut **tx)
         .await?;
 
-    Db::logga_andring(
-        tx,
-        ctx,
-        "Momsperiod",
-        mp.id,
-        "andrad",
-        &format!("Återkallad momsperiod {}–{}", mp.start, mp.slut),
-        &serde_json::json!({ "ny_last_till": ny_last_till }),
-    )
-    .await?;
 
     Ok(AterkallaMomsperiodResultat {
         momsperiod: uppdaterad,

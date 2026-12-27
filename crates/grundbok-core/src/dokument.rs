@@ -135,9 +135,6 @@ pub async fn skapa_och_numrera(
         .bind(did)
         .fetch_one(&mut *tx)
         .await?;
-    let etikett = if slag == "offert" { "Offert" } else { "Följesedel" };
-    let falt = serde_json::json!({ "kund_id": kund_id, "datum": dok.datum, "rader": rader });
-    Db::logga_andring(&mut tx, ctx, "Dokument", dok.id, "ny", &format!("{etikett} {nummer}"), &falt).await?;
     tx.commit().await?;
     Ok(dok)
 }
@@ -175,9 +172,6 @@ pub async fn till_faktura(db: &Db, ctx: &ForetagCtx, dokument_id: i64, betalning
         .bind(dok.id)
         .execute(&mut *tx)
         .await?;
-    let etikett = if dok.slag == "offert" { "Offert" } else { "Följesedel" };
-    let falt = serde_json::json!({ "faktura_id": [dok.faktura_id, faktura.id] });
-    Db::logga_andring(&mut tx, ctx, "Dokument", dok.id, "andrad", &format!("{etikett} {}", dok.nummer.unwrap_or(0)), &falt).await?;
     tx.commit().await?;
     Ok(faktura)
 }

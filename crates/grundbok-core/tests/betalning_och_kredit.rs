@@ -1,5 +1,8 @@
 //! Betalningar, kreditfakturor, momsperioder och bankimport: sådant som inte får bokföras fel eller två gånger.
 
+mod common;
+
+use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::bank;
 use grundbok_core::betalning::{betala_kundfaktura, betala_leverantorsfaktura};
@@ -174,9 +177,8 @@ async fn kredit_minskar_fordran_vid_kontantmetoden() {
 async fn slutbetalning_med_kursforlust_stanger_fakturan_vid_kontantmetoden() {
     let m = miljo(Metod::Kontant).await;
     let f = utfardad(&m, &[rad(100_000, 25)]).await;
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(f.kund_id)
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(f.kund_id))
         .await
         .unwrap();
     betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(124_000), None, None, true).await.unwrap();
@@ -209,9 +211,8 @@ async fn kursskillnad_nekas_for_svensk_kund_och_over_3_procent() {
     );
 
     // Utländsk kund (DE): > 3 % (1 kr på 1 250 kr) nekas
-    sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
-        .bind(f.kund_id)
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("UPDATE kund SET land = 'DE' WHERE id = ?")
+        .bind(f.kund_id))
         .await
         .unwrap();
     assert!(
@@ -237,9 +238,8 @@ async fn kursskillnad_nekas_for_svensk_kund_och_over_3_procent() {
         "leverantörsfaktura i SEK får inte boka kursskillnad"
     );
     // I EUR men > 3 %: nekas
-    sqlx::query("UPDATE underlag SET valuta = 'EUR' WHERE id = ?")
-        .bind(lev_id)
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("UPDATE underlag SET valuta = 'EUR' WHERE id = ?")
+        .bind(lev_id))
         .await
         .unwrap();
     assert!(
@@ -313,9 +313,8 @@ async fn bokford_leverantorsskuld_ar_oppen_tills_den_betalas() {
 async fn delbetald_leverantorsfaktura_vid_kontantmetoden_visar_resten() {
     let m = miljo(Metod::Kontant).await;
     let id = leverantorsfaktura(&m, "lev.pdf", None).await;
-    sqlx::query("UPDATE underlag SET status = 'obetald', total_ore = 125000, moms_ore = 25000 WHERE id = ?")
-        .bind(id)
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("UPDATE underlag SET status = 'obetald', total_ore = 125000, moms_ore = 25000 WHERE id = ?")
+        .bind(id))
         .await
         .unwrap();
     let bet = |datum, ore| {
@@ -336,8 +335,7 @@ async fn delbetald_leverantorsfaktura_vid_kontantmetoden_visar_resten() {
 async fn momskonto_utan_ruta_stoppar_momsredovisningen() {
     let m = miljo(Metod::Faktura).await;
     manuell(&m, d(2, 1), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
-    sqlx::query("INSERT INTO konto (nummer, namn, momskod) VALUES (2618, 'Eget momskonto', '')")
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("INSERT INTO konto (nummer, namn, momskod) VALUES (2618, 'Eget momskonto', '')"))
         .await
         .unwrap();
     let synligt = foretag::alla_konton(&m.db, m.ctx.id()).await.unwrap().contains_key(&2618);
@@ -404,9 +402,8 @@ async fn overlappande_bankfiler_ger_inga_dubbletter() {
 async fn momsperiod_over_ett_arsskifte_laser_och_oppnar_bada_aren() {
     let m = miljo(Metod::Faktura).await;
     // Brutet år maj–april: kvartalet april–juni berör två räkenskapsår
-    sqlx::query("UPDATE foretag SET ar_borjar = 5 WHERE id = ?")
-        .bind(m.ctx.id())
-        .execute(m.db.pool())
+    andra(&m.db, sqlx::query("UPDATE foretag SET ar_borjar = 5 WHERE id = ?")
+        .bind(m.ctx.id()))
         .await
         .unwrap();
     manuell(&m, d(4, 10), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
@@ -446,9 +443,8 @@ async fn momsperiod_kraver_giltiga_datum_ordning_och_passerat_slutdatum() {
 
     // 4. Helårsmoms: Q1 nekas, hela året lyckas
     let m_ar = miljo(Metod::Faktura).await;
-    sqlx::query("UPDATE foretag SET momsperiod = 'ar' WHERE id = ?")
-        .bind(m_ar.ctx.id())
-        .execute(m_ar.db.pool())
+    andra(&m_ar.db, sqlx::query("UPDATE foretag SET momsperiod = 'ar' WHERE id = ?")
+        .bind(m_ar.ctx.id()))
         .await
         .unwrap();
     assert!(moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(3, 5), d(3, 20)).await.is_err());

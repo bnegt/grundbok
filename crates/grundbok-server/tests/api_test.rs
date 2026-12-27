@@ -942,11 +942,6 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
     let uid_inaktiv = foretag::skapa_anvandare(&db, "inaktiv", "Inaktiv", "i@example.se", "hemligt123")
         .await
         .unwrap();
-    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?")
-        .bind(uid_inaktiv)
-        .execute(db.pool())
-        .await
-        .unwrap();
     let f = foretag::skapa_foretag(
         &db,
         uid_aktiv,
@@ -962,6 +957,10 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
     )
     .await
     .unwrap();
+    let ctx = grundbok_core::ForetagCtx::new(f.id, grundbok_core::Actor::new(uid_aktiv, "anna", "test"));
+    let mut tx = db.begin_handelse(&ctx, "test").await.unwrap();
+    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?").bind(uid_inaktiv).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     let token = "gb_test_service_token_81".to_string();
     let state = Arc::new(AppState {
         db,

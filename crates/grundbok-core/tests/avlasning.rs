@@ -1,5 +1,8 @@
 //! AI-avläsning mot en låtsasserver. Inga anrop lämnar datorn.
 
+mod common;
+
+use common::andra;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -330,14 +333,13 @@ async fn avbruten_avlasning_sparrar_inte_for_alltid() {
     let a = anslutning(Protokoll::Ollama, url);
     let id = m.ladda_upp(&bild(20, 20)).await;
     let lagg_in = |minuter: &'static str| {
-        sqlx::query(
+        andra(&m.db, sqlx::query(
             "INSERT INTO avlasning (foretag_id, underlag_id, filnamn, sha256, motor, modell, satt, skapad_av_id, skapad) \
              SELECT foretag_id, id, filnamn, sha256, 'ollama', 'm', 'en', skapad_av_id, \
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) FROM underlag WHERE id = ?",
         )
         .bind(minuter)
-        .bind(id)
-        .execute(m.db.pool())
+        .bind(id))
     };
     lagg_in("-20 minutes").await.unwrap();
     m.las(id, &a).await.unwrap();

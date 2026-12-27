@@ -271,16 +271,6 @@ pub(crate) async fn bokfor_tx(
         .await?;
 
     let nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
-    Db::logga_andring(
-        tx,
-        ctx,
-        "Verifikation",
-        ver.id,
-        "ny",
-        &format!("{nr} {}", ver.text),
-        &serde_json::json!({}),
-    )
-    .await?;
 
     let omslutning = sparade_rader
         .iter()

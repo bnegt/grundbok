@@ -5,6 +5,7 @@
 //! - Lyssnar på `DomanHandelse::FakturaUtfardad` och drar automatiskt (eller återför vid kreditfaktura) lagersaldo.
 //! - Bokför eventuella lagerförändringar genom `grundbok_core::tjanst::bokfor()`.
 
+use grundbok_core::loggning::{Klass, LoggTabell};
 use grundbok_core::modul::{BoxFuture, DomanHandelse, Modul};
 use grundbok_core::{Db, Fel, ForetagCtx, Result};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,14 @@ impl Modul for LagerModul {
 
     fn migreringar(&self) -> &'static [&'static str] {
         &[LAGER_SCHEMA]
+    }
+
+    fn loggade_tabeller(&self) -> &'static [LoggTabell] {
+        const TABELLER: &[LoggTabell] = &[
+            LoggTabell::ny("mod_lager_artikel", "LagerArtikel", Klass::Regler, "{r}.namn"),
+            LoggTabell::ny("mod_lager_rorelse", "LagerRorelse", Klass::Regler, "{r}.orsak"),
+        ];
+        TABELLER
     }
 
     fn pa_handelse<'a>(
@@ -151,8 +160,6 @@ pub async fn skapa_artikel(
         .bind(res.last_insert_rowid())
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "artikelnr": a.artikelnr, "saldo": a.saldo, "inkopspris_ore": a.inkopspris_ore });
-    Db::logga_andring(&mut tx, ctx, "LagerArtikel", a.id, "ny", &a.namn, &falt).await?;
     tx.commit().await?;
     Ok(a)
 }
@@ -199,8 +206,6 @@ pub async fn andra_saldo(
         .bind(a.id)
         .fetch_one(&mut *tx)
         .await?;
-    let falt = serde_json::json!({ "saldo": [a.saldo, nytt], "orsak": orsak, "referens": referens });
-    Db::logga_andring(&mut tx, ctx, "LagerArtikel", a.id, "andrad", &a.namn, &falt).await?;
     tx.commit().await?;
     Ok(uppd)
 }

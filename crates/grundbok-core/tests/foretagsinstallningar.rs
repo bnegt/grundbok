@@ -136,3 +136,68 @@ async fn andringsloggen_visar_gammalt_och_nytt_varde() {
     let logg = db.lista_andringar(ctx.id(), Some("Foretag"), Some(1), None).await.unwrap();
     assert_eq!(logg[0].falt, r#"{"ort":["","Umeå"]}"#);
 }
+
+/// Så ser det ut efter en flytt från Hemnod: kontots namn ligger i den gemensamma kontoplanen.
+async fn flyttat_eget_konto(db: &Db, ctx: &ForetagCtx, konto: u16, namn: &str) {
+    sqlx::query("INSERT INTO konto (nummer, namn, kategori, momskod, aktiv, egen) VALUES (?, ?, 'Hemlig kategori', '48', 1, 1)")
+        .bind(i64::from(konto))
+        .bind(namn)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO kontoval (foretag_id, konto_id, namn, kategori, momskod, aktiv) VALUES (?, ?, ?, 'Hemlig kategori', '48', 1)")
+        .bind(ctx.id())
+        .bind(i64::from(konto))
+        .bind(namn)
+        .execute(db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn flyttade_egna_konton_syns_bara_i_det_egna_foretaget() {
+    let (db, uid, ctx) = miljo().await;
+    let annat = foretaget(&db, uid, "559111-2234").await;
+    flyttat_eget_konto(&db, &ctx, 1941, "Sparkonto Hemlig").await;
+    flyttat_eget_konto(&db, &ctx, 5999, "Hyra Hemlig").await;
+
+    boka(&db, &ctx, &[(5999, 10_000), (1941, -10_000)]).await.unwrap();
+    assert_eq!(foretag::alla_konton(&db, ctx.id()).await.unwrap()[&1941].namn, "Sparkonto Hemlig");
+
+    let deras = foretag::alla_konton(&db, annat.id()).await.unwrap();
+    assert!(!deras.contains_key(&1941) && !deras.contains_key(&5999));
+    assert!(boka(&db, &annat, &[(5999, 10_000), (1930, -10_000)]).await.is_err());
+    assert!(foretag::lagg_till_bankkonto(&db, &annat, 1941, "").await.is_err());
+
+    // Konton som följer med kontoplanen finns kvar, även de som bara vissa bolagsformer använder
+    for nr in [1930, 2020, 2099, 3973] {
+        assert!(deras.contains_key(&nr), "{nr} saknas");
+    }
+
+    boka(&db, &annat, &[(5460, 10_000), (1930, -10_000)]).await.unwrap();
+    let ar: grundbok_core::foretag::Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ?")
+        .bind(annat.id())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(!grundbok_core::sie::exportera(&db, &annat, &ar).await.unwrap().contains("Hemlig"));
+
+    // Samma nummer kan läggas till utan att det andra företagets uppgifter följer med
+    let k = foretag::spara_kontoval(&db, &annat, 5999, "Städning", None, None, None).await.unwrap();
+    assert_eq!((k.kategori.as_str(), k.momskod.as_str(), k.aktiv), ("", "", true));
+    assert_eq!(foretag::alla_konton(&db, annat.id()).await.unwrap()[&5999].namn, "Städning");
+}
+
+#[tokio::test]
+async fn eget_konto_som_redan_ar_bokfort_visas_med_neutralt_namn() {
+    let (db, uid, ctx) = miljo().await;
+    let annat = foretaget(&db, uid, "559111-2234").await;
+    flyttat_eget_konto(&db, &ctx, 5999, "Hyra Hemlig").await;
+    // Bokfört av det andra företaget medan felet fanns. Raden får inte försvinna ur rapporterna.
+    sqlx::query("UPDATE konto SET egen = 0 WHERE nummer = 5999").execute(db.pool()).await.unwrap();
+    boka(&db, &annat, &[(5999, 10_000), (1930, -10_000)]).await.unwrap();
+    sqlx::query("UPDATE konto SET egen = 1 WHERE nummer = 5999").execute(db.pool()).await.unwrap();
+
+    let deras = foretag::alla_konton(&db, annat.id()).await.unwrap();
+    assert_eq!((deras[&5999].namn.as_str(), deras[&5999].kategori.as_str()), ("Eget konto 5999", ""));
+}

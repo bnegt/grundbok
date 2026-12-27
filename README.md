@@ -45,6 +45,42 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 - **Rapporter, bokslut & deklaration:** Resultat- och balansräkning, huvudbok, månadsöversikt, inventarier & avskrivning (EF 30 % / 20 % / 0,5 PBB samt HB/KB/AB planenlig + överavskrivning 8850/2150), förenklat årsbokslut (K1/NE B1–U4), INK4 (HB/KB), INK2 + bolagsskatt (20,6 %) + periodiseringsfond + vinstdisposition + 2893-ägarskuld (AB) samt SIE 4-export och import.
 - **Modulstöd & flyttbarhet:** Inbyggt modulramverk (`Modul`-trait med egna `mod_<namn>_*`-tabeller + valbar `grundbok-mod-lager`), registrering av externa moduler (`/modules`), HMAC-SHA256-signerade webhooks (`faktura.utfardad`, `ny_faktura`), förslag som provkörs och godkänns av en person, samt komplett företagspaket (`.zip`).
 
+## Kommandoarkitektur (en enda väg in)
+
+Grundbok är byggt som en **kommandostyrd applikation (CQRS)** där API, fristående UI, Python-klienter, moduler och MCP delar exakt samma kommandostruktur och går in genom **en enda kanal**:
+
+```
+  UI (HTML/Desktop) ──┐
+  REST / Python     ──┼──► POST /api/v1/companies/{id}/commands
+  Claude (MCP)      ──┘                 │
+                                        ▼
+                           dispatch_command() (en kanal)
+                    Auth · Idempotency-Key · Provkörning (dry_run)
+                                        │
+                                        ▼
+                         grundbok_core::command::execute()
+                    BFL-regler · Databas · Ändringslogg · Moduler/Webhooks
+```
+
+- **Delat format mellan API och UI:** Varje skrivande åtgärd skickas som `{"command": "<namn>", "payload": { ... }}` – exempelvis:
+  ```json
+  {
+    "command": "bokfor_verifikation",
+    "payload": {
+      "datum": "2026-03-10",
+      "text": "Kontorsmaterial",
+      "motpart": "Kontorsbutiken AB",
+      "rader": [
+        { "konto": 6110, "ore": 8000 },
+        { "konto": 2641, "ore": 2000 },
+        { "konto": 1930, "ore": -10000 }
+      ]
+    }
+  }
+  ```
+- **Självbeskrivande kommandokatalog:** `GET /api/v1/commands` listar samtliga kommandon, vilken behörighet de kräver (`las`, `forslag`, `skriv`, `admin`) och om de stöder provkörning (`?dry_run=true`).
+- **Inga genvägar:** Även de klassiska REST-endpointsen (`/vouchers`, `/correct`, `/proposals`, `/webhooks`, `/modules`) översätter bara sin begäran till motsvarande `Command` och kör genom exakt samma kanal. Därmed får alla anrop automatiskt samma behörighetskontroll, `Idempotency-Key`-skydd, ändringslogg och domänhändelser till aktiva moduler (som `grundbok-mod-lager`) och webhooks.
+
 ## Principer
 
 1. **Alla regler ligger i motorn.** Ett gränssnitt visar och frågar – det räknar aldrig ut moms eller avgör vad som får ändras.

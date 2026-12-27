@@ -380,8 +380,8 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     assert!(slut_ver.rader.iter().any(|r| r.konto_id == 2029));
 
     // Företagspaket (ZIP) innehåller manifest, SIE och kvitto
-    let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
-    assert!(zip_bytes.len() > 100);
+    let paket = paket::exportera_paket(&db, &store, &ctx, false).await.unwrap();
+    assert!(paket.zip.len() > 100);
 }
 
 #[tokio::test]

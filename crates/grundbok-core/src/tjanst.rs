@@ -403,6 +403,14 @@ pub async fn ratta(
             .fetch_all(&mut *tx)
             .await?;
 
+    let gamla_agarskulder: Vec<(Option<i64>, String, String, i64)> = sqlx::query_as(
+        "SELECT person_id, namn, slag, ore FROM agarskuld WHERE verifikation_id = ? AND foretag_id = ? ORDER BY id",
+    )
+    .bind(ver.id)
+    .bind(ctx.id())
+    .fetch_all(&mut *tx)
+    .await?;
+
     let ver_nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
     let motpart = if ver.motpart.is_empty() {
         INTERN.to_string()
@@ -433,6 +441,20 @@ pub async fn ratta(
     )
     .await?;
 
+    for (person_id, namn, _slag, ore) in &gamla_agarskulder {
+        sqlx::query(
+            "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+             VALUES (?, ?, ?, ?, 'rattelse', ?)",
+        )
+        .bind(ctx.id())
+        .bind(vandning.verifikation.id)
+        .bind(person_id)
+        .bind(namn)
+        .bind(-ore)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     let ny = if let Some(rader) = nya_rader {
         let ersatt = bokfor_tx(
             &mut tx,
@@ -452,6 +474,35 @@ pub async fn ratta(
             },
         )
         .await?;
+        if let Some((person_id, namn, slag, _)) = gamla_agarskulder.first() {
+            let ny_2893: i64 = ersatt
+                .rader
+                .iter()
+                .filter(|r| r.konto_id == i64::from(kontoplan::AGARSKULD))
+                .map(|r| r.ore)
+                .sum();
+            if ny_2893 != 0 {
+                let ny_slag = if ny_2893 > 0 {
+                    "aterbetalning"
+                } else if slag == "lan" {
+                    "lan"
+                } else {
+                    "utlagg"
+                };
+                sqlx::query(
+                    "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(ctx.id())
+                .bind(ersatt.verifikation.id)
+                .bind(person_id)
+                .bind(namn)
+                .bind(ny_slag)
+                .bind(ny_2893)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         Some(ersatt)
     } else {
         None

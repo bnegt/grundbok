@@ -251,3 +251,68 @@ async fn misslyckad_agarskuld_rullar_tillbaka_verifikation() {
     assert_eq!(antal_ver, 0, "ingen verifikation får lämnas kvar vid misslyckad agarskuld");
     assert_eq!(antal_agarskuld, 0);
 }
+
+#[tokio::test]
+async fn ratta_agarskuld_vander_och_uppdaterar_saldo_per_person() {
+    let (db, ctx) = setup(Bolagsform::Ab).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 6, 1).unwrap();
+
+    // 1. Utlägg 100 kr för Anna -> rättas utan ersättning -> saldo ska bli 0
+    let (ver1, _) = ab::bokfor_agarskuld(
+        &db,
+        &ctx,
+        datum,
+        Some(ctx.actor.user_id),
+        "Anna",
+        "utlagg",
+        5410,
+        Ore(10_000),
+        "Utlägg 100 kr",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ab::agarskuld_saldon(&db, ctx.id()).await.unwrap(),
+        vec![("Anna".to_string(), Ore(10_000))]
+    );
+
+    tjanst::ratta(&db, &ctx, ver1.verifikation.id, Some(datum), None, None)
+        .await
+        .unwrap();
+    assert!(
+        ab::agarskuld_saldon(&db, ctx.id()).await.unwrap().is_empty(),
+        "rättad ägarskuld utan ersättning måste nollställa saldot per person"
+    );
+
+    // 2. Utlägg 100 kr för Anna -> rättas med ersättande verifikation på 150 kr -> saldo ska bli 150 kr
+    let (ver2, _) = ab::bokfor_agarskuld(
+        &db,
+        &ctx,
+        datum,
+        Some(ctx.actor.user_id),
+        "Anna",
+        "utlagg",
+        5410,
+        Ore(10_000),
+        "Utlägg fel belopp",
+    )
+    .await
+    .unwrap();
+    tjanst::ratta(
+        &db,
+        &ctx,
+        ver2.verifikation.id,
+        Some(datum),
+        Some(vec![
+            NyRad { konto: 2893, ore: Ore(-15_000) },
+            NyRad { konto: 5410, ore: Ore(15_000) },
+        ]),
+        Some("Utlägg rätt belopp".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ab::agarskuld_saldon(&db, ctx.id()).await.unwrap(),
+        vec![("Anna".to_string(), Ore(15_000))]
+    );
+}

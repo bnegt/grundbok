@@ -175,6 +175,19 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 
 Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för att provköra API:et grafiskt.
 
+### Ändra företagets inställningar
+
+Alla kräver `admin` och loggas med gammalt och nytt värde.
+
+| Kommando | Gör |
+|---|---|
+| `uppdatera_foretag` | Namn, adress, betalningsuppgifter med mera. Momsregistreringen kan avslutas först när all moms är redovisad |
+| `byt_bokforingsmetod` | `kontant` eller `faktura`. Går bara innan något bokförts i ett öppet år och när inga obokförda, obetalda fakturor finns |
+| `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |
+| `spara_kontoval` | Lägger till ett eget konto eller ändrar namn, momskod, kategori och om det är aktivt. Gäller bara det egna företaget |
+| `lagg_till_bankkonto`, `ta_bort_bankkonto` | Företagets bankkonton. Listas med `GET …/bank/accounts` |
+| `uppdatera_mall` | Mall för faktura, offert och följesedel. Läses med `GET …/template`. PDF-filerna använder den inte ännu |
+
 ### Läsa av kvitton med AI
 
 1. Välj leverantör och modell en gång (kräver `admin`): `{"command": "valj_ai_leverantor", "payload": {"leverantor": "ollama", "modell": "qwen3-vl:8b"}}`

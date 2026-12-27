@@ -613,6 +613,18 @@ pub struct UppdateraForetag {
     pub ovriga_bokforingar: Option<String>,
 }
 
+/// De fält som skiljer sig, som `{"falt": [gammalt, nytt]}`.
+fn andrade_falt<T: Serialize>(fore: &T, efter: &T) -> Result<serde_json::Value> {
+    let (fore, efter) = (serde_json::to_value(fore)?, serde_json::to_value(efter)?);
+    let mut ut = serde_json::Map::new();
+    for (namn, nytt) in efter.as_object().into_iter().flatten() {
+        if fore[namn] != *nytt {
+            ut.insert(namn.clone(), serde_json::json!([fore[namn], nytt]));
+        }
+    }
+    Ok(ut.into())
+}
+
 /// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
 pub async fn uppdatera_foretag(
     db: &Db,
@@ -636,6 +648,25 @@ pub async fn uppdatera_foretag(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
+
+    if fore.momsregistrerad && andring.momsregistrerad == Some(false) {
+        let (oredovisat,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM (SELECT r.konto_id FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id JOIN rakenskapsar a ON a.id = v.ar_id \
+             WHERE a.foretag_id = ?1 AND a.stangt = 0 AND v.kalla <> 'moms' AND r.konto_id BETWEEN 2610 AND 2649 \
+               AND NOT EXISTS (SELECT 1 FROM momsperiod m WHERE m.foretag_id = ?1 AND m.aterkallad = 0 \
+                               AND m.start <= v.datum AND m.slut >= v.datum) \
+             GROUP BY r.konto_id HAVING SUM(r.ore) <> 0)",
+        )
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+        if oredovisat > 0 {
+            return Err(Fel::regel(
+                "Det finns moms som inte är redovisad. Bokför den sista momsperioden innan momsregistreringen avslutas.",
+            ));
+        }
+    }
 
     let namn = andring.namn.as_deref().map(str::trim).unwrap_or(&fore.namn);
     let orgnr = andring.orgnr.as_deref().map(str::trim).unwrap_or(&fore.orgnr);
@@ -699,7 +730,7 @@ pub async fn uppdatera_foretag(
         .fetch_one(&mut *tx)
         .await?;
 
-    let diff = serde_json::to_value(andring).unwrap_or_default();
+    let diff = andrade_falt(&fore, &uppd)?;
     Db::logga_andring(&mut tx, ctx, "Foretag", ctx.id(), "andrad", &uppd.namn, &diff).await?;
     tx.commit().await?;
     Ok(uppd)
@@ -732,6 +763,27 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
         return Err(Fel::regel(
             "Bokföringsmetod kan inte ändras mitt i ett öppet räkenskapsår som redan har verifikationer. Avsluta året först.",
         ));
+    }
+
+    // En post som bara finns i reskontran bokförs när den betalas. Byts metoden innan dess blir den aldrig bokförd.
+    let (obokforda,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM faktura f \
+                 WHERE f.foretag_id = ?1 AND f.nummer IS NOT NULL AND f.krediterar_id IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.faktura_id = f.id AND k.makulerad = 0) \
+                   AND (SELECT COALESCE(SUM(r.antal_tusendelar * r.apris_ore), 0) FROM fakturarad r \
+                        JOIN faktura x ON x.id = r.faktura_id \
+                        WHERE x.id = f.id OR (x.krediterar_id = f.id AND x.nummer IS NOT NULL)) <> 0) \
+              + (SELECT COUNT(*) FROM underlag u \
+                 WHERE u.foretag_id = ?1 AND u.status = 'obetald' \
+                   AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.underlag_id = u.id AND k.makulerad = 0))",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if obokforda > 0 {
+        return Err(Fel::regel(format!(
+            "{obokforda} obetalda fakturor är inte bokförda. Bokför betalningarna eller ta upp dem vid bokslut innan metoden byts."
+        )));
     }
 
     sqlx::query("UPDATE foretag SET metod = ? WHERE id = ?")
@@ -849,35 +901,33 @@ pub async fn spara_kontoval(
         .fetch_optional(&mut *tx)
         .await?;
 
-    let handling = if befintligt.is_none() {
-        let kat = kategori.map(str::trim).unwrap_or("");
-        let mk = momskod.map(str::trim).unwrap_or("");
-        sqlx::query(
-            "INSERT INTO konto (nummer, namn, momskod, kategori, aktiv, egen) \
-             VALUES (?, ?, ?, ?, 1, 1)",
-        )
-        .bind(i64::from(konto))
-        .bind(namn)
-        .bind(mk)
-        .bind(kat)
-        .execute(&mut *tx)
-        .await?;
-        "ny"
-    } else {
-        "andrad"
-    };
+    let eget: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT kategori, momskod, aktiv FROM kontoval WHERE foretag_id = ? AND konto_id = ?")
+            .bind(ctx.id())
+            .bind(i64::from(konto))
+            .fetch_optional(&mut *tx)
+            .await?;
 
-    let bas = befintligt.unwrap_or(Konto {
-        nummer: i64::from(konto),
-        namn: namn.to_string(),
-        momskod: momskod.map(str::trim).unwrap_or("").to_string(),
-        kategori: kategori.map(str::trim).unwrap_or("").to_string(),
-        aktiv: true,
-        egen: true,
-    });
-    let kat = kategori.map(str::trim).unwrap_or(&bas.kategori);
-    let mk = momskod.map(str::trim).unwrap_or(&bas.momskod);
-    let akt = aktiv.unwrap_or(bas.aktiv);
+    // Kontoplanen delas av alla företag på servern. Där får bara numret synas, och kontot är inaktivt för de andra.
+    if befintligt.is_none() {
+        sqlx::query("INSERT INTO konto (nummer, namn, aktiv, egen) VALUES (?, ?, 0, 1)")
+            .bind(i64::from(konto))
+            .bind(format!("Eget konto {konto}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+    let handling = if befintligt.as_ref().is_some_and(|k| k.aktiv) || eget.is_some() { "andrad" } else { "ny" };
+
+    // Det som inte anges behåller företagets eget val, annars kontoplanens
+    let egen = befintligt.as_ref().is_none_or(|k| k.egen);
+    let (bas_kat, bas_mk, bas_aktiv) = match (eget, befintligt) {
+        (Some(e), _) => e,
+        (None, Some(k)) => (k.kategori, k.momskod, true),
+        (None, None) => (String::new(), String::new(), true),
+    };
+    let kat = kategori.map(str::trim).unwrap_or(&bas_kat);
+    let mk = momskod.map(str::trim).unwrap_or(&bas_mk);
+    let akt = aktiv.unwrap_or(bas_aktiv);
 
     sqlx::query(
         "INSERT INTO kontoval (foretag_id, konto_id, namn, kategori, momskod, aktiv) \
@@ -912,7 +962,7 @@ pub async fn spara_kontoval(
         momskod: mk.to_string(),
         kategori: kat.to_string(),
         aktiv: akt,
-        egen: bas.egen,
+        egen,
     })
 }
 
@@ -1181,7 +1231,7 @@ pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) 
         .bind(fore.id)
         .fetch_one(&mut *tx)
         .await?;
-    let diff = serde_json::to_value(andring).unwrap_or_default();
+    let diff = andrade_falt(&fore, &uppd)?;
     Db::logga_andring(&mut tx, ctx, "Mall", uppd.id, "andrad", "Mall", &diff).await?;
     tx.commit().await?;
     Ok(uppd)

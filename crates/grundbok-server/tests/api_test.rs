@@ -1466,6 +1466,7 @@ async fn andra_foretag_metod_momsperiod_kontoval_bankkonto_och_mall() {
                         .method("POST")
                         .uri(format!("/api/v1/companies/{fid}/commands"))
                         .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(cmd.to_string()))
                         .unwrap(),

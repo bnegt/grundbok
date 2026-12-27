@@ -58,6 +58,22 @@ pub enum Command {
     LasAvUnderlag {
         underlag_id: i64,
     },
+    SparaUnderlagUppgifter {
+        underlag_id: i64,
+        #[serde(flatten)]
+        uppgifter: underlag::UnderlagUppgifter,
+    },
+    MarkeraBilaga {
+        underlag_id: i64,
+        #[serde(default)]
+        beskrivning: Option<String>,
+    },
+    KompletteraKvitto {
+        underlag_id: i64,
+        verifikation_id: i64,
+        #[serde(default)]
+        datum: Option<NaiveDate>,
+    },
     BokforUnderlag {
         underlag_id: i64,
         datum: NaiveDate,
@@ -346,6 +362,9 @@ impl Command {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
             Self::KopplaUnderlag { .. } => "koppla_underlag",
             Self::LasAvUnderlag { .. } => "las_av_underlag",
+            Self::SparaUnderlagUppgifter { .. } => "spara_underlag_uppgifter",
+            Self::MarkeraBilaga { .. } => "markera_bilaga",
+            Self::KompletteraKvitto { .. } => "komplettera_kvitto",
             Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
@@ -406,6 +425,9 @@ impl Command {
             CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
             CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
             CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
+            CommandSpec { command: "spara_underlag_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Spara eller rätta uppgifterna på ett obokfört underlag, och godkänn det som obetald faktura (kontantmetoden)" },
+            CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
+            CommandSpec { command: "komplettera_kvitto", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Koppla ett kvitto till ett köp som bokförts från banken och bokför momsen" },
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
@@ -534,6 +556,34 @@ pub async fn execute_med_filer(
         Command::LasAvUnderlag { underlag_id } => {
             let store = store.ok_or_else(|| Fel::regel("las_av_underlag kräver tillgång till fillagringen"))?;
             serde_json::to_value(avlasning::las_av(db, store, ctx, underlag_id).await?)?
+        }
+        Command::SparaUnderlagUppgifter { underlag_id, uppgifter } => {
+            serde_json::to_value(underlag::spara_uppgifter(db, ctx, underlag_id, &uppgifter).await?)?
+        }
+        Command::MarkeraBilaga { underlag_id, beskrivning } => {
+            serde_json::to_value(underlag::markera_bilaga(db, ctx, underlag_id, beskrivning.as_deref()).await?)?
+        }
+        Command::KompletteraKvitto { underlag_id, verifikation_id, datum } => {
+            if dry_run {
+                serde_json::to_value(
+                    underlag::provkor_komplettera(db, ctx, underlag_id, verifikation_id, datum).await?,
+                )?
+            } else {
+                let k = underlag::komplettera(db, ctx, underlag_id, verifikation_id, datum).await?;
+                if let Some(ver) = &k.ny {
+                    moduler
+                        .publicera(
+                            db,
+                            ctx,
+                            &DomanHandelse::VerifikationSkapad {
+                                verifikation_id: ver.verifikation.id,
+                                nr: ver.nr.clone(),
+                            },
+                        )
+                        .await;
+                }
+                serde_json::to_value(k)?
+            }
         }
         Command::BokforUnderlag {
             underlag_id,

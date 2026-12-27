@@ -1,5 +1,7 @@
 //! Hantering av kvitton, leverantörsfakturor och bilagor (`underlag`).
 
+use std::collections::BTreeMap;
+
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -8,8 +10,9 @@ use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::{validera_bild, FileStore};
 use crate::kontoplan;
-use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
-use crate::types::{Fel, Ore, Result};
+use crate::foretag::{alla_konton, Foretag};
+use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
+use crate::types::{idag, Fel, Metod, Ore, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Underlag {
@@ -335,6 +338,403 @@ pub async fn koppla_till_verifikation(
     .await?;
     tx.commit().await?;
     Ok(kid)
+}
+
+/// Uppgifter att spara på ett underlag. Fält som utelämnas lämnas orörda.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnderlagUppgifter {
+    #[serde(default)]
+    pub leverantor: Option<String>,
+    #[serde(default)]
+    pub datum: Option<NaiveDate>,
+    #[serde(default)]
+    pub forfallodatum: Option<NaiveDate>,
+    #[serde(default)]
+    pub total_ore: Option<Ore>,
+    #[serde(default)]
+    pub moms_ore: Option<Ore>,
+    #[serde(default)]
+    pub konto: Option<u16>,
+    #[serde(default)]
+    pub beskrivning: Option<String>,
+    /// `true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden), `false` tar tillbaka godkännandet.
+    #[serde(default)]
+    pub obetald: Option<bool>,
+}
+
+async fn hamta_obokfort(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
+    let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+        .bind(id)
+        .bind(ctx.id())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    if u.status == "bokford" {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    kontrollera_ej_kopplat(&mut *tx, u.id).await?;
+    Ok(u)
+}
+
+/// En avläsning som pågår får inte skriva över det en person just har bestämt.
+async fn avbryt_avlasning(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, underlag_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE avlasning SET status = 'fel', fel = 'Underlaget ändrades av en person under avläsningen' \
+         WHERE underlag_id = ? AND status = 'vantar'",
+    )
+    .bind(underlag_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Sparar uppgifter på ett obokfört underlag utan att bokföra det. Bilagor blir åter underlag som ska bokföras.
+pub async fn spara_uppgifter(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    nya: &UnderlagUppgifter,
+) -> Result<Underlag> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let gammalt = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let mut u = gammalt.clone();
+    if let Some(v) = &nya.leverantor {
+        u.leverantor = v.trim().to_string();
+    }
+    if let Some(v) = nya.datum {
+        u.datum = Some(v.format("%Y-%m-%d").to_string());
+    }
+    if let Some(v) = nya.forfallodatum {
+        u.forfallodatum = Some(v.format("%Y-%m-%d").to_string());
+    }
+    if let Some(v) = nya.total_ore {
+        u.total_ore = Some(v.raw());
+    }
+    if let Some(v) = nya.moms_ore {
+        u.moms_ore = v.raw();
+    }
+    if let Some(v) = nya.konto {
+        if !konton.get(&v).is_some_and(|k| k.aktiv) {
+            return Err(Fel::regel(format!("Kontot {v} finns inte eller är inaktivt")));
+        }
+        u.konto_id = Some(i64::from(v));
+    }
+    if let Some(v) = &nya.beskrivning {
+        u.beskrivning = v.trim().to_string();
+    }
+
+    if u.total_ore.is_some_and(|t| t <= 0) {
+        return Err(Fel::regel("Beloppet måste vara större än noll"));
+    }
+    if u.moms_ore < 0 || (u.moms_ore > 0 && u.total_ore.is_none_or(|t| u.moms_ore >= t)) {
+        return Err(Fel::regel("Momsen måste vara lägre än totalbeloppet"));
+    }
+    if u.moms_ore > 0 && !foretag.momsregistrerad {
+        return Err(Fel::regel("Företaget är inte momsregistrerat och kan inte dra av moms"));
+    }
+
+    let obetald = nya.obetald.unwrap_or(gammalt.status == "obetald");
+    if obetald {
+        if foretag.bokforingsmetod() == Metod::Faktura {
+            return Err(Fel::regel(
+                "Vid faktureringsmetoden bokförs en obetald faktura direkt: använd bokfor_underlag med motkonto 2440",
+            ));
+        }
+        if u.leverantor.is_empty() || u.datum.is_none() || u.total_ore.is_none() || u.konto_id.is_none() {
+            return Err(Fel::regel(
+                "En obetald leverantörsfaktura måste ha leverantör, datum, belopp och konto",
+            ));
+        }
+    }
+    u.status = if obetald { "obetald" } else { "klar" }.to_string();
+
+    avbryt_avlasning(&mut tx, u.id).await?;
+    // Varningarna gällde de avlästa uppgifterna, som en person nu har gått igenom
+    sqlx::query(
+        "UPDATE underlag SET status = ?, leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, moms_ore = ?, \
+         konto_id = ?, beskrivning = ?, varningar = '[]' WHERE id = ?",
+    )
+    .bind(&u.status)
+    .bind(&u.leverantor)
+    .bind(&u.datum)
+    .bind(&u.forfallodatum)
+    .bind(u.total_ore)
+    .bind(u.moms_ore)
+    .bind(u.konto_id)
+    .bind(&u.beskrivning)
+    .bind(u.id)
+    .execute(&mut *tx)
+    .await?;
+    u.varningar = "[]".to_string();
+    logga_uppgifter(&mut tx, ctx, &gammalt, &u).await?;
+    tx.commit().await?;
+    Ok(u)
+}
+
+/// Markerar ett obokfört underlag som bilaga, till exempel ett avtal. En bilaga ska inte bokföras.
+pub async fn markera_bilaga(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    beskrivning: Option<&str>,
+) -> Result<Underlag> {
+    let mut tx = db.begin_write().await?;
+    let gammalt = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
+    let mut u = gammalt.clone();
+    u.status = "bilaga".to_string();
+    if let Some(b) = beskrivning {
+        u.beskrivning = b.trim().to_string();
+    }
+    avbryt_avlasning(&mut tx, u.id).await?;
+    sqlx::query("UPDATE underlag SET status = ?, beskrivning = ? WHERE id = ?")
+        .bind(&u.status)
+        .bind(&u.beskrivning)
+        .bind(u.id)
+        .execute(&mut *tx)
+        .await?;
+    logga_uppgifter(&mut tx, ctx, &gammalt, &u).await?;
+    tx.commit().await?;
+    Ok(u)
+}
+
+/// Skriver de ändrade fälten med gammalt och nytt värde till ändringsloggen.
+async fn logga_uppgifter(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &ForetagCtx,
+    fore: &Underlag,
+    efter: &Underlag,
+) -> Result<()> {
+    let (fore, efter_json) = (serde_json::to_value(fore)?, serde_json::to_value(efter)?);
+    let mut falt = serde_json::Map::new();
+    for namn in [
+        "status", "leverantor", "datum", "forfallodatum", "total_ore", "moms_ore", "konto_id", "beskrivning",
+    ] {
+        if fore[namn] != efter_json[namn] {
+            falt.insert(namn.to_string(), serde_json::json!([fore[namn], efter_json[namn]]));
+        }
+    }
+    if falt.is_empty() {
+        return Ok(());
+    }
+    Db::logga_andring(tx, ctx, "Underlag", efter.id, "andrad", &efter.filnamn, &falt.into()).await
+}
+
+/// Resultatet när ett kvitto kompletterar ett köp som redan bokförts från banken.
+#[derive(Debug, Serialize)]
+pub struct Komplettering {
+    pub underlag_id: i64,
+    pub verifikation_id: i64,
+    /// Verifikationen som flyttar momsen (och kostnaden, om kvittot har ett annat konto). `None` om allt redan stämde.
+    pub ny: Option<VerifikationMedRader>,
+}
+
+/// Kvittot kom efter att köpet bokförts från banken: kopplar ihop dem och bokför momsen.
+pub async fn komplettera(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    verifikation_id: i64,
+    datum: Option<NaiveDate>,
+) -> Result<Komplettering> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let ut = komplettera_tx(&mut tx, &konton, ctx, underlag_id, verifikation_id, datum).await?;
+    tx.commit().await?;
+    Ok(ut)
+}
+
+/// Provkör `komplettera` utan att spara något. `None` om ingen ny verifikation behövs.
+pub async fn provkor_komplettera(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    verifikation_id: i64,
+    datum: Option<NaiveDate>,
+) -> Result<Option<ProvkorResultat>> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let ut = komplettera_tx(&mut tx, &konton, ctx, underlag_id, verifikation_id, datum).await?;
+    tx.rollback().await?;
+    ut.ny
+        .map(|v| {
+            let datum = NaiveDate::parse_from_str(&v.verifikation.datum, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+            Ok(ProvkorResultat::fran(datum, v, &konton))
+        })
+        .transpose()
+}
+
+async fn komplettera_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    konton: &BTreeMap<u16, crate::foretag::Konto>,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    verifikation_id: i64,
+    datum: Option<NaiveDate>,
+) -> Result<Komplettering> {
+    let u: Underlag = sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+        .bind(underlag_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let ver: Verifikation = sqlx::query_as(
+        "SELECT v.* FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE v.id = ? AND a.foretag_id = ?",
+    )
+    .bind(verifikation_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
+
+    // Kvittot får redan vara kopplat till just den här verifikationen (koppla_underlag), men inte till någon annan
+    let kopplingar: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT k.verifikation_id, k.underlag_id FROM koppling k LEFT JOIN underlag x ON x.id = k.underlag_id \
+         WHERE k.makulerad = 0 AND (k.underlag_id = ?1 OR k.verifikation_id = ?2) \
+           AND (x.id IS NULL OR x.id = ?1 OR x.status <> 'bilaga')",
+    )
+    .bind(u.id)
+    .bind(ver.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let paret = (ver.id, Some(u.id));
+    if kopplingar.iter().any(|k| k.1 == Some(u.id) && *k != paret) {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    if kopplingar.iter().any(|k| *k != paret) {
+        return Err(Fel::konflikt("Verifikationen har redan ett annat underlag"));
+    }
+    if u.status == "bilaga" {
+        return Err(Fel::regel("Underlaget är markerat som bilaga. Spara uppgifterna först."));
+    }
+    if !u.omvand.is_empty() {
+        return Err(Fel::regel("Ett köp med omvänd moms kan inte kompletteras här. Rätta verifikationen i stället."));
+    }
+    let (rattad,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation WHERE rattar_id = ?")
+        .bind(ver.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if rattad > 0 || ver.rattar_id.is_some() {
+        return Err(Fel::regel("Verifikationen är rättad eller en rättelse"));
+    }
+
+    let rader: Vec<VerifikationRad> = sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ?")
+        .bind(ver.id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let ar_bank = |k: i64| (1900..=1999).contains(&k);
+    let bank: i64 = rader.iter().filter(|r| ar_bank(r.konto_id)).map(|r| r.ore).sum();
+    let total = u.total_ore.ok_or_else(|| Fel::regel("Spara kvittots belopp först"))?;
+    if total <= 0 || bank != -total {
+        return Err(Fel::regel(format!(
+            "Beloppen skiljer sig: kvittot är på {} kr men {} kr gick från banken",
+            Ore(total).decimal_str(),
+            Ore(-bank).decimal_str()
+        )));
+    }
+    // Bara rena köp. Skulder, fordringar och redovisad moms hör till andra poster som inte får flyttas härifrån.
+    let mut bokfort: BTreeMap<u16, i64> = BTreeMap::new();
+    for r in rader.iter().filter(|r| !ar_bank(r.konto_id)) {
+        if matches!(r.konto_id, 1510 | 2440 | 2610..=2639 | 2650 | 2893) {
+            return Err(Fel::regel(format!("Verifikationen är inte ett köp (konto {})", r.konto_id)));
+        }
+        *bokfort.entry(r.konto_id as u16).or_insert(0) += r.ore;
+    }
+
+    let ar_moms = |k: u16| (2640..=2649).contains(&k);
+    let kostnadskonto = match u.konto_id {
+        Some(k) => k as u16,
+        None => {
+            let mut kostnader = bokfort.keys().copied().filter(|&k| !ar_moms(k));
+            match (kostnader.next(), kostnader.next()) {
+                (Some(k), None) => k,
+                _ => return Err(Fel::regel("Köpet är delat på flera konton. Spara kvittots konto först.")),
+            }
+        }
+    };
+    let mut skillnad: BTreeMap<u16, i64> = bokfort.into_iter().map(|(k, o)| (k, -o)).collect();
+    *skillnad.entry(kostnadskonto).or_insert(0) += total - u.moms_ore;
+    *skillnad.entry(kontoplan::INGAENDE_MOMS).or_insert(0) += u.moms_ore;
+    skillnad.retain(|_, o| *o != 0);
+
+    if kopplingar.is_empty() {
+        koppla_tx(tx, ctx, ver.id, u.id).await?;
+    }
+    let ny = if skillnad.is_empty() {
+        None
+    } else {
+        let ver_datum = NaiveDate::parse_from_str(&ver.datum, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+        let datum = match datum {
+            Some(d) if d < ver_datum => {
+                return Err(Fel::regel("Kompletteringen kan inte ha tidigare datum än köpet"));
+            }
+            Some(d) => d,
+            None => {
+                let ar: crate::foretag::Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+                    .bind(ver.ar_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                if ar.stangt || ar.last_till.as_deref().is_some_and(|l| ver.datum.as_str() <= l) {
+                    idag()
+                } else {
+                    ver_datum
+                }
+            }
+        };
+        let motpart = [&u.leverantor, &ver.motpart, &u.filnamn]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_default();
+        let ny = tjanst::bokfor_tx(
+            tx,
+            konton,
+            ctx,
+            &NyVerifikation {
+                datum,
+                text: format!("Kvitto till {}{}: {motpart}", ver.serie, ver.nummer),
+                motpart: motpart.clone(),
+                hanvisning: u.filnamn.clone(),
+                kalla: "kvitto".to_string(),
+                rader: skillnad.into_iter().map(|(konto, o)| NyRad { konto, ore: Ore(o) }).collect(),
+                rattar_id: None,
+                i_last_period: false,
+            },
+        )
+        .await?;
+        koppla_tx(tx, ctx, ny.verifikation.id, u.id).await?;
+        Some(ny)
+    };
+    avbryt_avlasning(tx, u.id).await?;
+    sqlx::query("UPDATE underlag SET status = 'bokford', konto_id = ?, datum = COALESCE(datum, ?) WHERE id = ?")
+        .bind(i64::from(kostnadskonto))
+        .bind(&ver.datum)
+        .bind(u.id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Komplettering { underlag_id: u.id, verifikation_id: ver.id, ny })
+}
+
+async fn koppla_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &ForetagCtx,
+    verifikation_id: i64,
+    underlag_id: i64,
+) -> Result<()> {
+    sqlx::query("INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)")
+        .bind(verifikation_id)
+        .bind(underlag_id)
+        .bind(ctx.actor.user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Listar alla underlag för ett företag (nyast först).

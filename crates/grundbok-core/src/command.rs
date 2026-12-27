@@ -93,7 +93,9 @@ pub enum Command {
         konto: u16,
         datum: NaiveDate,
         bank_ore: Ore,
-        bokfort_ore: Ore,
+        /// Valfritt. Motorn räknar själv ut saldot och nekar om det här inte stämmer.
+        #[serde(default)]
+        bokfort_ore: Option<Ore>,
         #[serde(default)]
         forklaring: String,
     },

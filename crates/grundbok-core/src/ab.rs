@@ -1,12 +1,14 @@
 //! Aktiebolagets regler: bolagsskatt (20,6 %), periodiseringsfond, vinstdisposition/utdelning och ägarskuld (2893).
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::{hamta_foretag, Rakenskapsar};
+use crate::foretag::{ar_for_tx, hamta_foretag, Rakenskapsar};
 use crate::ink2;
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
@@ -165,17 +167,65 @@ pub async fn aterfor_periodiseringsfond(
     .await
 }
 
+/// Fritt eget kapital som redan har tagits i anspråk under året, till exempel genom extra utdelning.
+///
+/// Räknas per verifikation: flyttar inom fritt eget kapital blir noll, och nya tillskott ökar inte
+/// utrymmet, eftersom det utgår från den senaste balansräkningen (17 kap. 3 § ABL).
+async fn uttaget_fritt_kapital(db: &Db, ar_id: i64) -> Result<Ore> {
+    let per_verifikation: Vec<(i64,)> = sqlx::query_as(
+        "SELECT SUM(r.ore) FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND r.konto_id BETWEEN 2090 AND 2099 AND v.kalla <> 'arsavslut' \
+           AND v.rattar_id IS NULL AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
+         GROUP BY v.id HAVING SUM(r.ore) > 0",
+    )
+    .bind(ar_id)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(per_verifikation.into_iter().map(|(o,)| Ore(o)).sum())
+}
+
 /// Bokför årsstämmans vinstdisposition: för över föregående års resultat (2098) till balanserad vinst (2091) och ev. beslutad utdelning (2898).
+///
+/// Föregående års resultat och fritt eget kapital läses ur bokföringen. En utdelning över fritt eget
+/// kapital nekas (17 kap. 3 § ABL). Skickar klienten med `vantat_resultat` måste det stämma.
 pub async fn bokfor_vinstdisposition(
     db: &Db,
     ctx: &ForetagCtx,
     stamma_datum: NaiveDate,
-    foregaende_resultat: Ore,
+    vantat_resultat: Option<Ore>,
     utdelning: Ore,
 ) -> Result<VerifikationMedRader> {
     krav_ab(db, ctx.id()).await?;
     if utdelning.raw() < 0 {
         return Err(Fel::regel("Utdelningen kan inte vara negativ"));
+    }
+    // Året skapas först när något bokförs i det, så transaktionen rullas tillbaka här.
+    let ar = {
+        let mut tx = db.begin_write().await?;
+        let ar = ar_for_tx(&mut tx, ctx.id(), stamma_datum).await?;
+        tx.rollback().await?;
+        ar
+    };
+    let ib = tjanst::ingaende(db, &ar).await?;
+    let ror = tjanst::rorelser(db, ar.id, None, None, true).await?;
+    // Kredit är minus i bokföringen, så vinst och fritt kapital får omvänt tecken.
+    let pa_2098 = |m: &BTreeMap<u16, Ore>| m.get(&kontoplan::FOREGAENDE_RESULTAT).copied().unwrap_or(Ore::ZERO);
+    let foregaende_resultat = -(pa_2098(&ib) + pa_2098(&ror));
+    if vantat_resultat.is_some_and(|v| v != foregaende_resultat) {
+        return Err(Fel::konflikt(format!(
+            "Föregående års resultat är {} kr enligt bokföringen (konto {})",
+            foregaende_resultat.kr(),
+            kontoplan::FOREGAENDE_RESULTAT
+        )));
+    }
+    let fritt_ingaende: Ore = ib.range(2090..=2099).map(|(_, &o)| -o).sum();
+    let fritt = fritt_ingaende - uttaget_fritt_kapital(db, ar.id).await?;
+    if utdelning.raw() > fritt.raw().max(0) {
+        return Err(Fel::regel(format!(
+            "Utdelningen {} kr är större än fritt eget kapital, {} kr (17 kap. 3 § aktiebolagslagen)",
+            utdelning.kr(),
+            fritt.kr()
+        )));
     }
     // foregaende_resultat > 0 = vinst (ligger som kredit / minus på 2098).
     // För att tömma 2098 bokförs debet foregaende_resultat på 2098, kredit utdelning på 2898, och resten på 2091.

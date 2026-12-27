@@ -78,18 +78,18 @@ async fn ab_bolagsskatt_pfond_utdelning_agarskuld_och_ink2() {
         .await
         .unwrap();
 
-    // Vinstdisposition med utdelning 10 000 kr
+    // Vinstdisposition med utdelning 10 000 kr av resultatet 90 000 - 20 000 - 16 480 = 53 520 kr
     let disp = ab::bokfor_vinstdisposition(
         &db,
         &ctx,
         NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
-        Ore(5_000_000),
+        None,
         Ore(1_000_000),
     )
     .await
     .unwrap();
     assert!(disp.rader.iter().any(|r| r.konto_id == 2898 && r.ore == -1_000_000));
-    assert!(disp.rader.iter().any(|r| r.konto_id == 2091 && r.ore == -4_000_000));
+    assert!(disp.rader.iter().any(|r| r.konto_id == 2091 && r.ore == -4_352_000));
 
     // Ägarskuld 2893: utlägg 1 500 kr och delåterbetalning 500 kr -> saldo 1 000 kr
     ab::bokfor_agarskuld(

@@ -111,8 +111,6 @@ Inget skickas in automatiskt till Skatteverket eller Bolagsverket. Grundbok är 
 
 Lägg aldrig in riktig bokföring, kvitton, databaser, lösenord eller nycklar i repot. Tester använder påhittade företag.
 
-## Licens och ansvar
+## Licens
 
-Grundbok har [MIT-licens](LICENSE). Du får använda, ändra och sprida programmet fritt.
-
-Grundbok är ett hjälpmedel och lämnas utan garantier. Du ansvarar själv för att bokföring och deklarationer blir rätt.
+Grundbok har [MIT-licens](LICENSE). Du får använda, ändra och sprida programmet fritt. Det lämnas utan garantier.

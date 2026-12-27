@@ -348,3 +348,77 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn samtidiga_bokfor_bankrad_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bank_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let store = FileStore::new(dir.path().join("filer")).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Banktest AB".to_string(),
+            orgnr: "559123-4568".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut bankrader_text = String::new();
+    for i in 1..=10 {
+        bankrader_text.push_str(&format!("2025-04-{i:02}\tBankavgift {i}\t-50,00\t1000,00\n"));
+    }
+    let rader = bank::tolka_klistrad(&bankrader_text).unwrap();
+    let (imp_id, nya, _) = bank::spara_bankimport(
+        &db,
+        &store,
+        &ctx,
+        "bank.txt",
+        1930,
+        bankrader_text.as_bytes(),
+        &rader,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nya, 10);
+
+    let ids: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ? ORDER BY id")
+            .bind(imp_id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(ids.len(), 10);
+
+    for (rad_id,) in ids {
+        let (r1, r2) = tokio::join!(
+            bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank"),
+            bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank"),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "bankrad {rad_id} måste bokföras exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+}

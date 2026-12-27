@@ -1066,3 +1066,388 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(ok_body["verifikation"]["skapad_av_id"], uid_aktiv);
 }
+
+#[tokio::test]
+async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Bokför två verifikationer på olika datum
+    let v1_body = serde_json::json!({
+        "datum": "2025-02-10",
+        "text": "Kontorsmaterial",
+        "motpart": "Pappershandel AB",
+        "rader": [
+            { "konto": 6110, "ore": 10000 },
+            { "konto": 1930, "ore": -10000 }
+        ]
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v1_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let r1_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let v1_id = r1_json["verifikation"]["id"].as_i64().unwrap();
+
+    let v2_body = serde_json::json!({
+        "datum": "2025-04-15",
+        "text": "Konsultintäkt",
+        "motpart": "Kund AB",
+        "rader": [
+            { "konto": 1930, "ore": 50000 },
+            { "konto": 3001, "ore": -50000 }
+        ]
+    });
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v2_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+
+    // 2. Rätta v1 så att vi får rattar / rattas_av
+    let ratta_req = serde_json::json!({ "datum": "2025-02-11" });
+    let r_corr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{v1_id}/correct"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ratta_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_corr.status(), StatusCode::CREATED);
+    let corr_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_corr.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let vandning_id = corr_json["vandning"]["verifikation"]["id"].as_i64().unwrap();
+
+    // 3. GET /vouchers/{id} för originalet visar rader och rattas_av
+    let det1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{v1_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det1.status(), StatusCode::OK);
+    let det1_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(det1.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(det1_json["rader"].as_array().unwrap().len(), 2);
+    assert_eq!(det1_json["omslutning"], 10000);
+    assert_eq!(det1_json["rattas_av"][0]["id"], vandning_id);
+    assert!(det1_json["rattar"].is_null());
+
+    // 4. GET /vouchers/{id} för vändningen visar rattar -> v1_id
+    let det_v = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{vandning_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_v.status(), StatusCode::OK);
+    let det_v_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(det_v.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(det_v_json["rattar"]["id"], v1_id);
+
+    // 5. GET /reports/general-ledger?konto=1930 visar bara konto 1930 med alla 3 poster
+    let hb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/general-ledger?konto=1930"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb.status(), StatusCode::OK);
+    let hb_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(hb.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(hb_json.len(), 1);
+    assert_eq!(hb_json[0]["konto"], 1930);
+    assert_eq!(hb_json[0]["poster"].as_array().unwrap().len(), 3);
+    assert_eq!(hb_json[0]["utgaende"], 50000);
+
+    // 6. Sökning, datumfilter och sidindelning i GET /vouchers
+    let sok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?q=Konsult"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sok.status(), StatusCode::OK);
+    let sok_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(sok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sok_json.len(), 1);
+    assert_eq!(sok_json[0]["text"], "Konsultintäkt");
+
+    let datum = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?fran=2025-04-01&tom=2025-04-30"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(datum.status(), StatusCode::OK);
+    let datum_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(datum.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(datum_json.len(), 1);
+
+    let sida = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers?limit=1&offset=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sida.status(), StatusCode::OK);
+    let sida_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(sida.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sida_json.len(), 1);
+}
+
+#[tokio::test]
+async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_dok() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    let get_json = |path: String| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/companies/{fid}{path}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Kund
+    let (st, k_res) = post_cmd(serde_json::json!({
+        "command": "skapa_kund",
+        "payload": { "namn": "Testkund AB", "orgnr": "556000-0001", "adress": "Storgatan 1", "postnr": "11122", "ort": "Stockholm" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let kund_id = k_res["result"]["id"].as_i64().unwrap();
+
+    let (st, kunder) = get_json("/customers".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kunder.as_array().unwrap().len(), 1);
+    let (st, kund) = get_json(format!("/customers/{kund_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kund["namn"], "Testkund AB");
+
+    // 2. Fakturautkast
+    let (st, f_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Konsulttid", "antal_tusendelar": 2000, "enhet": "tim", "apris_ore": 100000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let faktura_id = f_res["result"]["id"].as_i64().unwrap();
+
+    let (st, fakturor) = get_json("/invoices?status=utkast".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fakturor.as_array().unwrap().len(), 1);
+    let (st, faktura_det) = get_json(format!("/invoices/{faktura_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(faktura_det["rader"].as_array().unwrap().len(), 1);
+    assert_eq!(faktura_det["summor"]["total"], 250000);
+
+    // 3. Offert och följesedel + PDF
+    let (st, o_res) = post_cmd(serde_json::json!({
+        "command": "skapa_dokument",
+        "payload": {
+            "slag": "offert",
+            "kund_id": kund_id,
+            "datum": "2025-03-01",
+            "giltig_dagar": 30,
+            "rader": [{ "beskrivning": "Projekt A", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 50000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let offert_id = o_res["result"]["id"].as_i64().unwrap();
+
+    let (st, d_list) = get_json("/documents?slag=offert".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d_list.as_array().unwrap().len(), 1);
+    let (st, d_det) = get_json(format!("/documents/{offert_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d_det["rader"].as_array().unwrap().len(), 1);
+
+    let pdf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/documents/{offert_id}/pdf"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), StatusCode::OK);
+    let pdf_bytes = axum::body::to_bytes(pdf_resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+
+    // 4. Förslag
+    let forslag_req = serde_json::json!({
+        "motivering": "Kontorsmaterial",
+        "verifikation": {
+            "datum": "2025-03-05",
+            "text": "Papper",
+            "motpart": "Handel AB",
+            "rader": [
+                { "konto": 6110, "ore": 10000 },
+                { "konto": 1930, "ore": -10000 }
+            ]
+        }
+    });
+    let fp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/proposals"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(forslag_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fp.status(), StatusCode::CREATED);
+    let fp_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(fp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let forslag_id = fp_json["id"].as_i64().unwrap();
+
+    let (st, p_list) = get_json("/proposals?status=vantar".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_list.as_array().unwrap().len(), 1);
+    let (st, p_one) = get_json(format!("/proposals/{forslag_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_one["status"], "vantar");
+
+    // 5. Inventarie
+    let (st, i_res) = post_cmd(serde_json::json!({
+        "command": "skapa_inventarie",
+        "payload": { "namn": "Arbetsdator", "konto": 1220, "anskaffad": "2025-02-01", "anskaffning_ore": 2500000, "anvandningstid": 5 }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_id = i_res["result"]["id"].as_i64().unwrap();
+    let (st, i_list) = get_json("/assets".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(i_list.as_array().unwrap().len(), 1);
+    let (st, i_one) = get_json(format!("/assets/{inv_id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(i_one["namn"], "Arbetsdator");
+
+    // 6. Systemdokumentation (tom lista + 404 på saknat id)
+    let (st, sd_list) = get_json("/system-docs".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sd_list.is_array());
+    let (st, _) = get_json("/system-docs/9999".into()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 7. Delägare, avstämningar och ändringslogg
+    let (st, del_list) = get_json("/partners".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(del_list.is_array());
+
+    let (st, avst_list) = get_json("/bank/reconciliations".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(avst_list.is_array());
+
+    let (st, logg) = get_json("/audit-log?limit=10".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(logg.is_array());
+}

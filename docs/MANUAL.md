@@ -140,6 +140,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
 | `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
 | `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |
+| `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer |
+| `GET /api/v1/companies/{id}/vouchers/{vid}` | En verifikation med rader, underlag och rättelser |
 | `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
 | `GET/POST /api/v1/companies/{id}/receipts` | Lista och ladda upp kvitton/underlag (sparas av Grundbok med SHA-256) |
 | `GET /api/v1/companies/{id}/receipts/{rid}/download` | Ladda ner SHA-256-verifierat underlag direkt från Grundbok |
@@ -147,6 +149,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/overview` | Nyckeltalskort och månadsöversikt inkl. moms |
 | `GET /api/v1/companies/{id}/reports/income-statement` | Resultaträkning |
 | `GET /api/v1/companies/{id}/reports/balance-sheet` | Balansräkning |
+| `GET /api/v1/companies/{id}/reports/general-ledger?konto=...` | Huvudbok för alla konton eller ett |
 | `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
@@ -163,6 +166,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |
+| `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
+| `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
 | `POST /api/v1/companies/{id}/webhooks` | Registrera signerad webhook (kräver `admin`) |

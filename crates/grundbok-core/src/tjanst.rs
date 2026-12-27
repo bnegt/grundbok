@@ -856,3 +856,220 @@ pub(crate) async fn momsrutor_fran(
 pub fn moms_pa(netto: Ore, sats: u8) -> Ore {
     Ore(avrunda_kvot(i128::from(netto.raw()) * i128::from(sats), 100))
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifikationRef {
+    pub id: i64,
+    pub nr: String,
+    pub datum: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifikationRadMedNamn {
+    pub id: i64,
+    pub konto_id: i64,
+    pub kontonamn: String,
+    pub ore: Ore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifikationDetalj {
+    pub verifikation: Verifikation,
+    pub ar_etikett: String,
+    pub nr: String,
+    pub omslutning: Ore,
+    pub rader: Vec<VerifikationRadMedNamn>,
+    pub underlag: Vec<crate::underlag::Underlag>,
+    pub rattar: Option<VerifikationRef>,
+    pub rattas_av: Vec<VerifikationRef>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifikationFilter {
+    pub sok: Option<String>,
+    pub fran: Option<NaiveDate>,
+    pub tom: Option<NaiveDate>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Hämtar en enskild verifikation med dess kontorader, kopplade underlag samt vad den rättar eller rättas av.
+pub async fn hamta_verifikation(
+    db: &Db,
+    foretag_id: i64,
+    verifikation_id: i64,
+) -> Result<VerifikationDetalj> {
+    let ver: Verifikation = sqlx::query_as(
+        "SELECT v.* FROM verifikation v \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE v.id = ? AND a.foretag_id = ?",
+    )
+    .bind(verifikation_id)
+    .bind(foretag_id)
+    .fetch_optional(db.pool())
+    .await?
+    .ok_or_else(|| Fel::saknas(format!("Verifikation {verifikation_id} hittades inte")))?;
+
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(ver.ar_id)
+        .fetch_one(db.pool())
+        .await?;
+    let ar_etikett = ar.etikett();
+    let nr = format!("{ar_etikett}-{}{}", ver.serie, ver.nummer);
+
+    let konton = alla_konton(db, foretag_id).await?;
+    let ra_rader: Vec<VerifikationRad> = sqlx::query_as(
+        "SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id",
+    )
+    .bind(ver.id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let omslutning = Ore(ra_rader.iter().filter(|r| r.ore > 0).map(|r| r.ore).sum());
+    let rader = ra_rader
+        .into_iter()
+        .map(|r| {
+            let kontonamn = konton
+                .get(&(r.konto_id as u16))
+                .map(|k| k.namn.clone())
+                .unwrap_or_default();
+            VerifikationRadMedNamn {
+                id: r.id,
+                konto_id: r.konto_id,
+                kontonamn,
+                ore: Ore(r.ore),
+            }
+        })
+        .collect();
+
+    let underlag = crate::underlag::for_verifikation(db, foretag_id, ver.id).await?;
+
+    let rattar = if let Some(rid) = ver.rattar_id {
+        let row: Option<(i64, String, i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT v.id, v.serie, v.nummer, v.datum, v.text, a.start, a.slut \
+             FROM verifikation v \
+             JOIN rakenskapsar a ON a.id = v.ar_id \
+             WHERE v.id = ? AND a.foretag_id = ?",
+        )
+        .bind(rid)
+        .bind(foretag_id)
+        .fetch_optional(db.pool())
+        .await?;
+        row.map(|(id, serie, nummer, datum, text, start, slut)| {
+            let etikett = ar_etikett_fran_str(&start, &slut);
+            VerifikationRef {
+                id,
+                nr: format!("{etikett}-{serie}{nummer}"),
+                datum,
+                text,
+            }
+        })
+    } else {
+        None
+    };
+
+    let rattas_av_rows: Vec<(i64, String, i64, String, String, String, String)> = sqlx::query_as(
+        "SELECT v.id, v.serie, v.nummer, v.datum, v.text, a.start, a.slut \
+         FROM verifikation v \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE v.rattar_id = ? AND a.foretag_id = ? \
+         ORDER BY v.id",
+    )
+    .bind(ver.id)
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let rattas_av = rattas_av_rows
+        .into_iter()
+        .map(|(id, serie, nummer, datum, text, start, slut)| {
+            let etikett = ar_etikett_fran_str(&start, &slut);
+            VerifikationRef {
+                id,
+                nr: format!("{etikett}-{serie}{nummer}"),
+                datum,
+                text,
+            }
+        })
+        .collect();
+
+    Ok(VerifikationDetalj {
+        verifikation: ver,
+        ar_etikett,
+        nr,
+        omslutning,
+        rader,
+        underlag,
+        rattar,
+        rattas_av,
+    })
+}
+
+fn ar_etikett_fran_str(start: &str, slut: &str) -> String {
+    let s = start.get(..4).unwrap_or(start);
+    let e = slut.get(..4).unwrap_or(slut);
+    if s == e {
+        s.to_string()
+    } else {
+        format!("{s}/{e}")
+    }
+}
+
+/// Listar verifikationer för ett räkenskapsår med valfri sökning, datumintervall och sidindelning.
+pub async fn lista_verifikationer(
+    db: &Db,
+    ar_id: i64,
+    filter: &VerifikationFilter,
+) -> Result<Vec<Verifikation>> {
+    let mut qb: sqlx::QueryBuilder<Sqlite> =
+        sqlx::QueryBuilder::new("SELECT * FROM verifikation WHERE ar_id = ");
+    qb.push_bind(ar_id);
+
+    if let Some(fran) = filter.fran {
+        qb.push(" AND datum >= ");
+        qb.push_bind(fran.format("%Y-%m-%d").to_string());
+    }
+    if let Some(tom) = filter.tom {
+        qb.push(" AND datum <= ");
+        qb.push_bind(tom.format("%Y-%m-%d").to_string());
+    }
+    if let Some(ref raw_sok) = filter.sok {
+        let sok = raw_sok.trim();
+        if !sok.is_empty() {
+            // SQLite gör bara om A–Z till små bokstäver, så å, ä, ö och é måste bytas för sig
+            let monster = format!("%{}%", sok.to_lowercase());
+            for (i, falt) in ["text", "motpart", "hanvisning", "serie || nummer"].into_iter().enumerate() {
+                qb.push(if i == 0 { " AND (" } else { " OR " });
+                qb.push(format!(
+                    "REPLACE(REPLACE(REPLACE(REPLACE(LOWER({falt}), 'Å', 'å'), 'Ä', 'ä'), 'Ö', 'ö'), 'É', 'é') LIKE "
+                ));
+                qb.push_bind(monster.clone());
+            }
+            qb.push(")");
+        }
+    }
+
+    qb.push(" ORDER BY serie, nummer DESC");
+
+    match (filter.limit, filter.offset) {
+        (Some(lim), Some(off)) => {
+            qb.push(" LIMIT ");
+            qb.push_bind(lim.max(0));
+            qb.push(" OFFSET ");
+            qb.push_bind(off.max(0));
+        }
+        (Some(lim), None) => {
+            qb.push(" LIMIT ");
+            qb.push_bind(lim.max(0));
+        }
+        (None, Some(off)) => {
+            qb.push(" LIMIT -1 OFFSET ");
+            qb.push_bind(off.max(0));
+        }
+        (None, None) => {}
+    }
+
+    let vers: Vec<Verifikation> = qb.build_query_as().fetch_all(db.pool()).await?;
+    Ok(vers)
+}

@@ -2,7 +2,7 @@
 //!
 //! Öppnar alltid källdatabasen skrivskyddat (`read_only(true)`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -85,8 +85,57 @@ async fn open_source_ro(path: &Path) -> Result<sqlx::SqlitePool> {
     Ok(pool)
 }
 
+/// Misslyckas med en lista över alla underlag vars fil inte finns i mediakatalogen.
+async fn kontrollera_kallfiler(src: &sqlx::SqlitePool, source_media: &Path) -> Result<()> {
+    let underlag: Vec<(i64, String)> = sqlx::query_as("SELECT id, fil FROM bokforing_underlag ORDER BY id")
+        .fetch_all(src)
+        .await?;
+    let saknas: Vec<String> = underlag
+        .iter()
+        .filter(|(_, fil)| !source_media.join(fil).is_file())
+        .map(|(id, fil)| format!("  underlag {id}: {fil}"))
+        .collect();
+    if !saknas.is_empty() {
+        bail!(
+            "{} underlag saknar sin fil i {}:\n{}",
+            saknas.len(),
+            source_media.display(),
+            saknas.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Kontrollerar att källans alla underlag finns i målet och att varje fil i målet har rätt SHA-256.
+async fn kontrollera_malfiler(src: &sqlx::SqlitePool, dst: &Db, store: &FileStore) -> Result<usize> {
+    let kallans: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id, fil, sha256 FROM bokforing_underlag ORDER BY id")
+            .fetch_all(src)
+            .await?;
+    let malets: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, fil, sha256 FROM underlag ORDER BY id")
+        .fetch_all(dst.pool())
+        .await?;
+    let finns: HashSet<_> = malets.iter().collect();
+    let mut fel: Vec<String> = kallans
+        .iter()
+        .filter(|u| !finns.contains(u))
+        .map(|(id, fil, _)| format!("  underlag {id}: {fil} har inte flyttats eller avviker från källan"))
+        .collect();
+    for (id, fil, sha256) in &malets {
+        if let Err(e) = store.read_verified(fil, Some(sha256)) {
+            fel.push(format!("  underlag {id}: {e}"));
+        }
+    }
+    if !fel.is_empty() {
+        bail!("{} fel på underlagens filer:\n{}", fel.len(), fel.join("\n"));
+    }
+    Ok(malets.len())
+}
+
 async fn run_migration(source_db: &Path, source_media: &Path, target: &Path) -> Result<()> {
     let src = open_source_ro(source_db).await?;
+    // Före allt annat, så att målet inte ens skapas om något kvitto saknas
+    kontrollera_kallfiler(&src, source_media).await?;
     std::fs::create_dir_all(target)?;
     let dst = Db::connect_sqlite(target.join("grundbok.sqlite3")).await?;
     let store = FileStore::new(target.join("filer"))?;
@@ -282,15 +331,14 @@ async fn run_migration(source_db: &Path, source_media: &Path, target: &Path) -> 
         let fil: String = row.get("fil");
         let sha: String = row.get("sha256");
         let src_file = source_media.join(&fil);
-        if src_file.is_file() {
-            let bytes = std::fs::read(&src_file)?;
-            let actual_sha = FileStore::sha256_hex(&bytes);
-            if actual_sha != sha {
-                bail!("SHA-256-avvikelse på underlag {}: förväntade {sha}, fick {actual_sha}", src_file.display());
-            }
-            store.write_atomic(&fil, &bytes)?;
-            kopierade_filer += 1;
+        let bytes = std::fs::read(&src_file)
+            .with_context(|| format!("Kunde inte läsa underlaget {}", src_file.display()))?;
+        let actual_sha = FileStore::sha256_hex(&bytes);
+        if actual_sha != sha {
+            bail!("SHA-256-avvikelse på underlag {}: förväntade {sha}, fick {actual_sha}", src_file.display());
         }
+        store.write_atomic(&fil, &bytes)?;
+        kopierade_filer += 1;
         sqlx::query(
             "INSERT OR IGNORE INTO underlag (id, foretag_id, fil, filnamn, mime, sha256, skapad, skapad_av_id, status, leverantor, datum, total_ore, moms_ore, konto_id) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -372,13 +420,17 @@ async fn verify_migration(source_db: &Path, target: &Path) -> Result<()> {
         bail!("Saldoavvikelse mellan källdatabas och Grundbok!");
     }
 
+    // Läs varje underlagsfil i målet och jämför SHA-256
+    let store = FileStore::new(target.join("filer"))?;
+    let filer = kontrollera_malfiler(&src, &dst, &store).await?;
+
     // Verifiera att BFL-triggers är aktiva
     let triggers = schemats_triggers().await?;
     let mut conn = dst.pool().acquire().await?;
     kontrollera_triggers(&mut conn, &triggers).await?;
 
     println!(
-        "Verifiering OK: {dst_ver} verifikationer, {} kontosaldon matchar på öret, {} BFL-triggers aktiva.",
+        "Verifiering OK: {dst_ver} verifikationer, {} kontosaldon matchar på öret, {filer} underlagsfiler har rätt SHA-256, {} BFL-triggers aktiva.",
         dst_saldon.len(),
         triggers.len()
     );
@@ -522,5 +574,65 @@ mod tests {
             .await
             .unwrap();
         assert!(verify_migration(&db, &target).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_avbryts_och_raknar_upp_alla_filer_som_saknas() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, &FileStore::sha256_hex(KVITTO)).await;
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&db))
+            .await
+            .unwrap();
+        for id in [2, 3] {
+            sqlx::query(
+                "INSERT INTO bokforing_underlag SELECT ?, foretag_id, 'borta' || ? || '.pdf', filnamn, mime, 'x' || ?, \
+                 skapad, skapad_av_id, status, leverantor, datum, total_ore, moms_ore, konto_id FROM bokforing_underlag WHERE id = 1",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let fel = run_migration(&db, &media, &target).await.unwrap_err().to_string();
+        assert!(fel.contains("borta2.pdf") && fel.contains("borta3.pdf"), "{fel}");
+        assert!(!fel.contains("kvitto.pdf"), "{fel}");
+        assert!(!target.exists(), "målet ska inte röras när filer saknas");
+    }
+
+    #[tokio::test]
+    async fn verify_nekar_om_en_fil_i_malet_saknas_eller_andrats() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, &FileStore::sha256_hex(KVITTO)).await;
+        run_migration(&db, &media, &target).await.unwrap();
+        verify_migration(&db, &target).await.unwrap();
+        let fil = target.join("filer/kvitto.pdf");
+
+        std::fs::write(&fil, b"annat").unwrap();
+        let fel = verify_migration(&db, &target).await.unwrap_err().to_string();
+        assert!(fel.contains("Kontrollsumman") && fel.contains("kvitto.pdf"), "{fel}");
+
+        std::fs::remove_file(&fil).unwrap();
+        let fel = verify_migration(&db, &target).await.unwrap_err().to_string();
+        assert!(fel.contains("saknas") && fel.contains("kvitto.pdf"), "{fel}");
+    }
+
+    #[tokio::test]
+    async fn verify_nekar_om_ett_underlag_inte_flyttats() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, &FileStore::sha256_hex(KVITTO)).await;
+        run_migration(&db, &media, &target).await.unwrap();
+        let mal = oppna_mal(&target).await;
+        sqlx::query("DELETE FROM underlag").execute(mal.pool()).await.unwrap();
+
+        let fel = verify_migration(&db, &target).await.unwrap_err().to_string();
+        assert!(fel.contains("kvitto.pdf"), "{fel}");
     }
 }

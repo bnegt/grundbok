@@ -619,6 +619,22 @@ async fn flytta_senare_betalningar(
     .fetch_all(&mut **tx)
     .await?;
 
+    // Kom kvittot efter bankraden har `komplettera()` flyttat momsen, och ibland kostnaden, från bankradens konto.
+    // En sådan verifikation har bara kostnad, tillgång och ingående moms. Ett kvitto som bokförts direkt har också
+    // ett motkonto, till exempel banken, och är själv betalningen.
+    let kompletteringar: Vec<(i64, i64)> = sqlx::query_as(&format!(
+        "SELECT v.id, r.konto_id FROM verifikation v JOIN verifikationrad r ON r.verifikation_id = v.id \
+         WHERE v.kalla = 'kvitto' AND v.datum > ? AND EXISTS (SELECT 1 FROM koppling k \
+             WHERE k.verifikation_id = v.id AND k.{kolumn} = ? AND k.makulerad = 0) \
+           AND NOT EXISTS (SELECT 1 FROM verifikationrad m WHERE m.verifikation_id = v.id \
+             AND (m.konto_id BETWEEN 1500 AND 2639 OR m.konto_id BETWEEN 2650 AND 3999))"
+    ))
+    .bind(ar_slut)
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    resultatkonton.extend(kompletteringar.iter().map(|(_, konto)| *konto));
+
     let mut ut = Vec::new();
     for v in senare {
         let rader: Vec<VerifikationRad> =
@@ -638,6 +654,14 @@ async fn flytta_senare_betalningar(
                     "{}{} den {} är bokförd på ett annat konto än fakturan. Rätta den först, annars räknas beloppet två gånger.",
                     v.serie, v.nummer, v.datum
                 )));
+            }
+            if kompletteringar.iter().any(|(ver, _)| *ver == v.id) {
+                // Hela kostnaden och momsen är upptagna på bokslutsdagen, så kompletteringen ska bort
+                let datum = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
+                    .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+                let datum = forsta_oppna_dag(tx, ctx.id(), datum).await?;
+                let (vandning, _) = tjanst::ratta_tx(tx, konton, ctx, v.id, Some(datum), None, None).await?;
+                ut.push(vandning);
             }
             continue;
         }

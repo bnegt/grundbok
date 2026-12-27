@@ -7,6 +7,7 @@ use sqlx::FromRow;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::foretag::{hamta_foretag, Rakenskapsar};
+use crate::ink2;
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
 use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
@@ -76,7 +77,11 @@ pub async fn bokfor_bolagsskatt(
     .await
 }
 
-/// Bokför avsättning till periodiseringsfond (8811 debet mot 2110 kredit). Högst 25 % av skattemässigt resultat före avsättning.
+/// Högsta avsättning till periodiseringsfond i procent av årets överskott (30 kap. 5 § IL).
+pub const PFOND_MAX_PROCENT: i64 = 25;
+
+/// Bokför avsättning till periodiseringsfond (8811 debet mot 2110 kredit). Nekas om årets samlade
+/// avsättning blir högre än 25 % av skattemässigt resultat före avsättning, avrundat nedåt till hela kronor.
 pub async fn bokfor_periodiseringsfond(
     db: &Db,
     ctx: &ForetagCtx,
@@ -86,6 +91,28 @@ pub async fn bokfor_periodiseringsfond(
     krav_ab(db, ctx.id()).await?;
     if belopp.raw() <= 0 {
         return Err(Fel::regel("Avsättningen måste vara större än noll"));
+    }
+    // En tidigare avsättning samma år har redan sänkt resultatet och läggs därför tillbaka.
+    let redan_avsatt = tjanst::rorelser(db, ar.id, None, None, true)
+        .await?
+        .get(&kontoplan::PFOND_AVSATTNING)
+        .copied()
+        .unwrap_or(Ore::ZERO);
+    let resultat = Ore(ink2::berakna(db, ar).await?.skattemassigt_resultat_kr * 100);
+    let underlag = (resultat + redan_avsatt).raw().max(0);
+    let hogst = Ore(underlag * PFOND_MAX_PROCENT / 100 / 100 * 100);
+    if redan_avsatt + belopp > hogst {
+        let redan = if redan_avsatt.is_zero() {
+            String::new()
+        } else {
+            format!(" {} kr är redan avsatt.", redan_avsatt.kr())
+        };
+        return Err(Fel::regel(format!(
+            "Avsättningen är för stor. Högst {PFOND_MAX_PROCENT} % av det skattemässiga resultatet får sättas av, \
+             totalt {} kr för {}.{redan}",
+            hogst.kr(),
+            ar.etikett()
+        )));
     }
     tjanst::bokfor(
         db,

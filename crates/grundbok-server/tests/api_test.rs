@@ -40,6 +40,7 @@ async fn test_app() -> (axum::Router, i64, String, tempfile::TempDir) {
         events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: true,
+        sessioner: Default::default(),
     });
     (build_router(state), f.id, token, dir)
 }
@@ -231,6 +232,7 @@ async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
         events,
         service_token_hash: hash_token(&token),
         local_mode: true,
+        sessioner: Default::default(),
     });
     let app = build_router(state);
 
@@ -483,6 +485,7 @@ async fn samtidiga_anrop_med_samma_idempotency_key_bokfor_bara_en_gang() {
         events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: true,
+        sessioner: Default::default(),
     });
     let app = build_router(state);
 
@@ -967,6 +970,7 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: true,
+        sessioner: Default::default(),
     });
     let app = build_router(state);
 

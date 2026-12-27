@@ -26,6 +26,7 @@ async fn tom_server() -> (Router, Db, tempfile::TempDir) {
         events: EventBus::new(),
         service_token_hash: hash_token(TOKEN),
         local_mode: true,
+        sessioner: Default::default(),
     }));
     (app, db, dir)
 }
@@ -76,13 +77,15 @@ fn adresser() -> Vec<(Method, String)> {
 #[tokio::test]
 async fn alla_adresser_utom_de_oppna_kraver_token() {
     let (app, _db, _dir) = tom_server().await;
-    let oppna = ["/health", "/docs", "/openapi.json", "/api/v1/commands"];
+    let oppna = ["/", "/webb/1", "/health", "/docs", "/openapi.json", "/api/v1/commands"];
+    // Själva inloggningen provas i `webbklient.rs`
+    let inloggningen = ["/api/v1/auth/session", "/api/v1/auth/setup"];
     let ver = json!({"datum": "2025-01-01", "text": "t", "motpart": "m", "rader": []});
     let alla = adresser();
     assert!(alla.len() > 60, "routern lästes inte rätt: {} adresser", alla.len());
     let mut fel = Vec::new();
     for (metod, adress) in alla {
-        if metod == Method::GET && oppna.contains(&adress.as_str()) {
+        if (metod == Method::GET && oppna.contains(&adress.as_str())) || inloggningen.contains(&adress.as_str()) {
             continue;
         }
         // Giltigt innehåll, så att svaret kommer från inloggningskontrollen och inte från tolkningen

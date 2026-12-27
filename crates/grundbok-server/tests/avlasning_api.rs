@@ -72,6 +72,7 @@ async fn las_av_underlag_via_api() {
         events: EventBus::new(),
         service_token_hash: hash_token("token"),
         local_mode: true,
+        sessioner: Default::default(),
     }));
     let kor = |kommando: Value, dry_run: bool| {
         app.clone().oneshot(

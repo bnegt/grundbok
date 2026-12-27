@@ -1,0 +1,244 @@
+//! Webbklientens inloggning: första start, session, rättigheter och skydd mot andra webbplatser.
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use grundbok_core::auth::hash_token;
+use grundbok_core::modul::ModulRegistry;
+use grundbok_core::{foretag, underlag, Actor, Db, FileStore, ForetagCtx};
+use grundbok_server::events::EventBus;
+use grundbok_server::{build_router, AppState};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const TOKEN: &str = "tjanst-token-for-test";
+const HAR: &str = "http://127.0.0.1:8100";
+const SESSION: &str = "/api/v1/auth/session";
+const SETUP: &str = "/api/v1/auth/setup";
+
+struct Server {
+    app: Router,
+    db: Db,
+    store: FileStore,
+    _dir: tempfile::TempDir,
+}
+
+struct Svar {
+    status: StatusCode,
+    huvuden: HeaderMap,
+    kropp: Value,
+}
+
+impl Svar {
+    /// Cookien som webbläsaren skickar tillbaka.
+    fn cookie(&self) -> String {
+        self.huvuden[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+    }
+}
+
+impl Server {
+    async fn ny(local_mode: bool) -> Self {
+        let db = Db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path()).unwrap();
+        let app = build_router(Arc::new(AppState {
+            db: db.clone(),
+            store: store.clone(),
+            moduler: ModulRegistry::new(),
+            events: EventBus::new(),
+            service_token_hash: hash_token(TOKEN),
+            local_mode,
+            sessioner: Default::default(),
+        }));
+        Self { app, db, store, _dir: dir }
+    }
+
+    async fn anropa(&self, metod: Method, adress: &str, huvuden: &[(&str, &str)], kropp: Option<Value>) -> Svar {
+        let mut req = Request::builder().method(metod).uri(adress).header(header::HOST, "127.0.0.1:8100");
+        for (namn, varde) in huvuden {
+            req = req.header(*namn, *varde);
+        }
+        let kropp = kropp.map_or(Body::empty(), |k| Body::from(k.to_string()));
+        let req = req.header(header::CONTENT_TYPE, "application/json").body(kropp).unwrap();
+        let svar = self.app.clone().oneshot(req).await.unwrap();
+        let (status, huvuden) = (svar.status(), svar.headers().clone());
+        let bytes = to_bytes(svar.into_body(), 1 << 20).await.unwrap();
+        Svar { status, huvuden, kropp: serde_json::from_slice(&bytes).unwrap_or(Value::Null) }
+    }
+
+    async fn hamta(&self, adress: &str, cookie: &str) -> Svar {
+        self.anropa(Method::GET, adress, &[("cookie", cookie)], None).await
+    }
+
+    async fn skicka(&self, adress: &str, cookie: &str, kropp: Value) -> Svar {
+        self.anropa(Method::POST, adress, &[("origin", HAR), ("cookie", cookie)], Some(kropp)).await
+    }
+
+    async fn logga_in(&self, namn: &str, losenord: &str) -> Svar {
+        self.skicka(SESSION, "", json!({ "anvandarnamn": namn, "losenord": losenord })).await
+    }
+}
+
+fn anna() -> Value {
+    json!({ "anvandarnamn": "anna", "namn": "Anna", "losenord": "ett-langt-losenord" })
+}
+
+fn foretaget(user_id: i64) -> Value {
+    json!({ "user_id": user_id, "namn": "Påhittat AB", "orgnr": "559111-2233", "form": "ab", "metod": "faktura",
+            "momsregistrerad": true, "momsperiod": "ar" })
+}
+
+fn verifikation() -> Value {
+    json!({ "datum": "2025-03-01", "text": "Papper", "motpart": "Butiken",
+            "rader": [{ "konto": 6110, "ore": 100 }, { "konto": 1930, "ore": -100 }] })
+}
+
+#[tokio::test]
+async fn forsta_start_till_utloggning() {
+    let s = Server::ny(true).await;
+    let start = s.hamta(SESSION, "").await.kropp;
+    assert_eq!((&start["inloggad"], &start["forsta_start"]), (&json!(false), &json!(true)));
+
+    let ny = s.skicka(SETUP, "", anna()).await;
+    assert_eq!(ny.status, StatusCode::OK);
+    let huvud = ny.huvuden[header::SET_COOKIE].to_str().unwrap();
+    assert!(huvud.contains("HttpOnly") && huvud.contains("SameSite=Strict"), "{huvud}");
+    let c = ny.cookie();
+    assert_eq!(s.skicka(SETUP, "", anna()).await.status, StatusCode::CONFLICT, "bara den första användaren");
+
+    let f = s.skicka("/api/v1/companies", &c, foretaget(1)).await;
+    assert_eq!(f.status, StatusCode::CREATED);
+    let adress = format!("/api/v1/companies/{}", f.kropp["id"]);
+    assert_eq!(s.skicka(&format!("{adress}/vouchers"), &c, verifikation()).await.status, StatusCode::CREATED);
+    assert_eq!(s.hamta(&format!("{adress}/overview"), &c).await.status, StatusCode::OK);
+    let logg = s.db.lista_andringar(f.kropp["id"].as_i64().unwrap(), Some("Verifikation"), None, None).await.unwrap();
+    assert_eq!((logg[0].anvandare_id, logg[0].via.as_str()), (Some(1), "webb"));
+
+    let nu = s.hamta(SESSION, &c).await.kropp;
+    assert_eq!((&nu["anvandare"]["namn"], &nu["foretag"][0]["namn"]), (&json!("Anna"), &json!("Påhittat AB")));
+
+    let ut = s.anropa(Method::DELETE, SESSION, &[("origin", HAR), ("cookie", &c)], None).await;
+    assert_eq!(ut.status, StatusCode::NO_CONTENT);
+    assert_eq!(s.hamta(&adress, &c).await.status, StatusCode::UNAUTHORIZED, "cookien ska sluta gälla på servern");
+    assert_eq!(s.hamta(SESSION, &c).await.kropp["forsta_start"], json!(false));
+}
+
+#[tokio::test]
+async fn fel_losenord_nekas_och_bromsas() {
+    let s = Server::ny(true).await;
+    s.skicka(SETUP, "", anna()).await;
+    let fel = s.logga_in("anna", "fel-losenord").await;
+    let okand = s.logga_in("finns-inte", "fel-losenord").await;
+    assert_eq!((fel.status, okand.status), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(fel.kropp, okand.kropp, "svaret får inte avslöja vilka användare som finns");
+    assert!(!fel.huvuden.contains_key(header::SET_COOKIE));
+
+    // Ett rätt lösenord nollställer räkningen
+    assert_eq!(s.logga_in("anna", "ett-langt-losenord").await.status, StatusCode::OK);
+    for _ in 0..5 {
+        assert_eq!(s.logga_in("anna", "fel-losenord").await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(s.logga_in("anna", "ett-langt-losenord").await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn andra_webbplatser_nekas() {
+    let s = Server::ny(true).await;
+    let frammande = ["https://example.com", "http://127.0.0.1:3000", "http://localhost:8100", "null"];
+    for o in frammande {
+        let svar = s.anropa(Method::POST, SETUP, &[("origin", o)], Some(anna())).await;
+        assert_eq!(svar.status, StatusCode::FORBIDDEN, "första start från {o}");
+    }
+    assert_eq!(s.anropa(Method::POST, SETUP, &[], Some(anna())).await.status, StatusCode::FORBIDDEN, "utan Origin");
+
+    let c = s.skicka(SETUP, "", anna()).await.cookie();
+    let inloggning = json!({ "anvandarnamn": "anna", "losenord": "ett-langt-losenord" });
+    for o in frammande {
+        let huvuden = [("origin", o), ("cookie", c.as_str())];
+        for (metod, adress, kropp) in [
+            (Method::POST, "/api/v1/companies", Some(foretaget(1))),
+            (Method::POST, SESSION, Some(inloggning.clone())),
+            (Method::DELETE, SESSION, None),
+        ] {
+            let svar = s.anropa(metod.clone(), adress, &huvuden, kropp).await;
+            assert_eq!(svar.status, StatusCode::FORBIDDEN, "{metod} {adress} från {o}");
+        }
+    }
+    let utan = s.anropa(Method::POST, "/api/v1/companies", &[("cookie", &c)], Some(foretaget(1))).await;
+    assert_eq!(utan.status, StatusCode::FORBIDDEN, "utan Origin");
+    for plats in ["cross-site", "same-site"] {
+        let svar = s.anropa(Method::GET, SESSION, &[("cookie", &c), ("sec-fetch-site", plats)], None).await;
+        assert_eq!(svar.status, StatusCode::FORBIDDEN, "{plats}");
+    }
+    assert_eq!(s.hamta(SESSION, &c).await.kropp["inloggad"], json!(true));
+}
+
+#[tokio::test]
+async fn sessionen_har_bara_anvandarens_egna_rattigheter() {
+    let s = Server::ny(true).await;
+    let anna_c = s.skicka(SETUP, "", anna()).await.cookie();
+    let ett = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let tva = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let bo = foretag::skapa_anvandare(&s.db, "bo", "Bo", "", "ett-annat-losenord").await.unwrap();
+    sqlx::query("INSERT INTO medlemskap (foretag_id, anvandare_id, admin, ratter) VALUES (?, ?, 0, '[\"las\"]')")
+        .bind(ett)
+        .bind(bo)
+        .execute(s.db.pool())
+        .await
+        .unwrap();
+    let bo_c = s.logga_in("bo", "ett-annat-losenord").await.cookie();
+
+    assert_eq!(s.hamta(&format!("/api/v1/companies/{ett}"), &bo_c).await.status, StatusCode::OK);
+    let ver = format!("/api/v1/companies/{ett}/vouchers");
+    assert_eq!(s.skicka(&ver, &bo_c, verifikation()).await.status, StatusCode::UNAUTHORIZED, "saknar skriv");
+    assert_eq!(s.hamta(&format!("/api/v1/companies/{tva}"), &bo_c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.skicka("/api/v1/companies", &bo_c, foretaget(bo)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.skicka("/api/v1/companies", &anna_c, foretaget(bo)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.skicka("/api/v1/auth/users", &anna_c, json!({ "anvandarnamn": "x", "namn": "", "epost": "", "losenord": "ett-langt-losenord" })).await.status, StatusCode::UNAUTHORIZED);
+    // X-Actor-Id gäller bara med tjänstetoken
+    let som_anna = [("origin", HAR), ("cookie", bo_c.as_str()), ("x-actor-id", "1")];
+    assert_eq!(s.anropa(Method::POST, &ver, &som_anna, Some(verifikation())).await.status, StatusCode::UNAUTHORIZED);
+
+    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?").bind(bo).execute(s.db.pool()).await.unwrap();
+    assert_eq!(s.hamta(&format!("/api/v1/companies/{ett}"), &bo_c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.logga_in("bo", "ett-annat-losenord").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pa_en_server_kravs_tjanstetoken_for_den_forsta_anvandaren() {
+    let s = Server::ny(false).await;
+    assert_eq!(s.hamta(SESSION, "").await.kropp["forsta_start"], json!(false));
+    assert_eq!(s.skicka(SETUP, "", anna()).await.status, StatusCode::UNAUTHORIZED);
+    foretag::skapa_anvandare(&s.db, "anna", "Anna", "", "ett-langt-losenord").await.unwrap();
+    let svar = s.logga_in("anna", "ett-langt-losenord").await;
+    assert!(svar.huvuden[header::SET_COOKIE].to_str().unwrap().contains("Secure"));
+}
+
+#[tokio::test]
+async fn sidan_har_strikt_csp_och_uppladdad_html_visas_inte() {
+    let s = Server::ny(true).await;
+    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/style.css"] {
+        let svar = s.hamta(adress, "").await;
+        assert_eq!(svar.status, StatusCode::OK, "{adress}");
+        let csp = svar.huvuden[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && !csp.contains("unsafe"), "{csp}");
+    }
+    assert_eq!(s.hamta("/webb/finns-inte.js", "").await.status, StatusCode::NOT_FOUND);
+
+    let c = s.skicka(SETUP, "", anna()).await.cookie();
+    let id = s.skicka("/api/v1/companies", &c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let ctx = ForetagCtx::new(id, Actor::new(1, "anna", "test"));
+    for (namn, typ, satt) in [("a.html", "text/html", "attachment"), ("a.svg", "image/svg+xml", "attachment"), ("a.pdf", "application/pdf", "inline")] {
+        // En trasig bild sparas inte, men typen kontrolleras ändå vid nedladdning
+        let Ok(u) = underlag::spara(&s.db, &s.store, &ctx, namn, typ, format!("%PDF-1.4 {namn}").as_bytes()).await else {
+            assert_eq!(namn, "a.svg");
+            continue;
+        };
+        let svar = s.hamta(&format!("/api/v1/companies/{id}/receipts/{}/download", u.id), &c).await;
+        assert_eq!(svar.status, StatusCode::OK, "{namn}");
+        assert!(svar.huvuden[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with(satt), "{namn}");
+        assert_eq!(svar.huvuden[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+}

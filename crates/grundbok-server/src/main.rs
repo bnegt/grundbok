@@ -86,16 +86,19 @@ async fn main() -> Result<()> {
         events: EventBus::new(),
         service_token_hash: hash_token(&token),
         local_mode: cli.local,
+        sessioner: Default::default(),
     });
 
     let app = build_router(state);
     tracing::info!("Grundbok-server lyssnar på http://{}", cli.bind);
+    println!("Öppna http://{} i webbläsaren", cli.bind);
     tracing::info!("OpenAPI-dokumentation: http://{}/docs", cli.bind);
     if std::env::var("GRUNDBOK_TOKEN").is_err() {
         println!("Lokal start-token (Authorization: Bearer): {token}");
     }
     if cli.demo {
         println!("Demo med påhittade uppgifter: företag 1, användare 1 (X-Actor-Id: 1)");
+        println!("Logga in i webbläsaren med {} och {}", demo::ANVANDARNAMN, demo::LOSENORD);
     }
     axum::serve(listener, app).await?;
     Ok(())

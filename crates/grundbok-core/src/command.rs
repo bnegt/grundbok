@@ -82,12 +82,35 @@ pub enum Command {
         ort: String,
         #[serde(default)]
         orgnr: String,
+        #[serde(default)]
+        postnr: String,
+        #[serde(default)]
+        epost: String,
+        #[serde(default)]
+        land: String,
+        #[serde(default)]
+        momsregnr: String,
+        #[serde(default)]
+        referens: String,
+    },
+    UppdateraKund {
+        kund_id: i64,
+        #[serde(flatten)]
+        andring: faktura::UppdateraKund,
     },
     SkapaFakturaUtkast {
         kund_id: i64,
         #[serde(default = "default_villkor")]
         betalningsvillkor: i64,
         rader: Vec<NyFakturaRad>,
+    },
+    UppdateraFakturaUtkast {
+        faktura_id: i64,
+        #[serde(flatten)]
+        andring: faktura::UppdateraFakturaUtkast,
+    },
+    TaBortFakturaUtkast {
+        faktura_id: i64,
     },
     UtfardaFaktura {
         faktura_id: i64,
@@ -349,7 +372,10 @@ impl Command {
             Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
+            Self::UppdateraKund { .. } => "uppdatera_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
+            Self::UppdateraFakturaUtkast { .. } => "uppdatera_faktura_utkast",
+            Self::TaBortFakturaUtkast { .. } => "ta_bort_faktura_utkast",
             Self::UtfardaFaktura { .. } => "utfarda_faktura",
             Self::KrediteraFaktura { .. } => "kreditera_faktura",
             Self::BetalaKundfaktura { .. } => "betala_kundfaktura",
@@ -409,7 +435,10 @@ impl Command {
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
+            CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra uppgifter på en befintlig kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
+            CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
+            CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
             CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
             CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
             CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
@@ -595,11 +624,55 @@ pub async fn execute_med_filer(
             let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
             json!({ "vandning": vandning, "ny": ny })
         }
-        Command::SkapaKund { namn, adress, ort, orgnr } => {
-            serde_json::to_value(faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?)?
+        Command::SkapaKund {
+            namn,
+            adress,
+            ort,
+            orgnr,
+            postnr,
+            epost,
+            land,
+            momsregnr,
+            referens,
+        } => {
+            let k = faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?;
+            let k = if !postnr.is_empty()
+                || !epost.is_empty()
+                || !land.is_empty()
+                || !momsregnr.is_empty()
+                || !referens.is_empty()
+            {
+                faktura::uppdatera_kund(
+                    db,
+                    ctx,
+                    k.id,
+                    &faktura::UppdateraKund {
+                        postnr: (!postnr.is_empty()).then_some(postnr),
+                        epost: (!epost.is_empty()).then_some(epost),
+                        land: (!land.is_empty()).then_some(land),
+                        momsregnr: (!momsregnr.is_empty()).then_some(momsregnr),
+                        referens: (!referens.is_empty()).then_some(referens),
+                        ..Default::default()
+                    },
+                )
+                .await?
+            } else {
+                k
+            };
+            serde_json::to_value(k)?
+        }
+        Command::UppdateraKund { kund_id, andring } => {
+            serde_json::to_value(faktura::uppdatera_kund(db, ctx, kund_id, &andring).await?)?
         }
         Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader } => {
             serde_json::to_value(faktura::skapa_utkast(db, ctx, kund_id, betalningsvillkor, &rader).await?)?
+        }
+        Command::UppdateraFakturaUtkast { faktura_id, andring } => {
+            serde_json::to_value(faktura::uppdatera_utkast(db, ctx, faktura_id, &andring).await?)?
+        }
+        Command::TaBortFakturaUtkast { faktura_id } => {
+            faktura::ta_bort_utkast(db, ctx, faktura_id).await?;
+            json!({ "borttagen": faktura_id })
         }
         Command::UtfardaFaktura { faktura_id, datum } => {
             let f = faktura::utfarda(db, ctx, faktura_id, datum).await?;

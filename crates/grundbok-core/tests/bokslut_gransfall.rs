@@ -550,3 +550,23 @@ async fn delvis_betald_och_sedan_krediterad_faktura_gar_jamnt_ut() {
     assert_eq!(saldo(&db, 3001).await, -intakt / 2, "krediteringen minskar 2026");
     assert_eq!(saldo(&db, 2611).await, -(total.raw() - intakt) / 2);
 }
+
+#[tokio::test]
+async fn leverantorsbetalning_i_last_period_rattas_forsta_oppna_dag() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let (ar, id) = levfaktura_betald_i_januari(&db, &ctx).await;
+    betala_med_avgift(&db, &ctx, id, 5460).await;
+    sqlx::query("UPDATE rakenskapsar SET last_till = '2026-01-31' WHERE start = '2026-01-01'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(prov.len(), 3);
+    let sparade = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar.id).await.unwrap();
+    let datum: Vec<_> = sparade.iter().map(|v| v.verifikation.datum.as_str()).collect();
+    assert_eq!(datum, ["2025-12-31", "2026-02-01", "2026-02-01"]);
+    assert_eq!(saldo(&db, 2440).await, 0);
+    assert_eq!(saldo_ar(&db, 5460, "2025").await, 100_000);
+    assert_eq!(saldo_ar(&db, 5460, "2026").await, 0);
+    assert_eq!(saldo_ar(&db, 2641, "2026").await, 0);
+}

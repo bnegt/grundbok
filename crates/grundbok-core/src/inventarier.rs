@@ -2,7 +2,7 @@
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -169,25 +169,33 @@ fn summa_12xx(saldon: &std::collections::BTreeMap<u16, Ore>) -> Ore {
 
 /// Årets redan bokförda avskrivning i ören (positivt = kostnad, negativt = intäkt).
 pub async fn bokford_avskrivning(db: &Db, ar_id: i64) -> Result<Ore> {
+    let mut conn = db.pool().acquire().await?;
+    bokford_avskrivning_fran(&mut conn, ar_id).await
+}
+
+async fn bokford_avskrivning_fran(conn: &mut SqliteConnection, ar_id: i64) -> Result<Ore> {
     let row: (Option<i64>,) = sqlx::query_as(
         "SELECT SUM(r.ore) FROM verifikationrad r \
          JOIN verifikation v ON v.id = r.verifikation_id \
          WHERE v.ar_id = ? AND v.kalla = 'avskrivning' AND r.konto_id BETWEEN 1200 AND 1299",
     )
     .bind(ar_id)
-    .fetch_one(db.pool())
+    .fetch_one(&mut *conn)
     .await?;
     Ok(Ore(-row.0.unwrap_or(0)))
 }
 
-/// Beräknar avskrivningsalternativ (30 % huvudregel, 20 % alternativregel, full avskrivning under 0,5 PBB) för enskild firma.
-pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<AvskrivningsUnderlag> {
-    let forsta = tjanst::foregaende_ar(db, ar).await?.is_none();
+async fn berakna_fran(
+    conn: &mut SqliteConnection,
+    ar: &Rakenskapsar,
+    ib: Ore,
+    forsta: bool,
+    manader_in: i32,
+) -> Result<AvskrivningsUnderlag> {
     let manader = if forsta { manader_in.clamp(1, 18) } else { 12 };
     let ar_start = ar.start_date()?;
     let ar_slut = ar.slut_date()?;
 
-    let ib = summa_12xx(&tjanst::ingaende(db, ar).await?);
     let ror_utan_avskr: std::collections::BTreeMap<u16, Ore> = {
         let rows: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT r.konto_id, SUM(r.ore) FROM verifikationrad r \
@@ -195,7 +203,7 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<Avsk
              WHERE v.ar_id = ? AND v.kalla <> 'avskrivning' GROUP BY r.konto_id",
         )
         .bind(ar.id)
-        .fetch_all(db.pool())
+        .fetch_all(&mut *conn)
         .await?;
         rows.into_iter().map(|(k, s)| (k as u16, Ore(s))).collect()
     };
@@ -206,7 +214,7 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<Avsk
     )
     .bind(ar.foretag_id)
     .bind(&ar.slut)
-    .fetch_all(db.pool())
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut kvar = Vec::new();
@@ -304,7 +312,7 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<Avsk
         .collect();
     metoder.sort_by_key(|a| std::cmp::Reverse(a.belopp));
 
-    let bokford = bokford_avskrivning(db, ar.id).await?;
+    let bokford = bokford_avskrivning_fran(conn, ar.id).await?;
     Ok(AvskrivningsUnderlag {
         ib,
         kopt: Ore(kopt),
@@ -323,25 +331,68 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<Avsk
     })
 }
 
-/// Bokför årets avskrivning för enskild firma (7832 mot 1229, eller 1229 mot 3970 vid intäkt).
+/// Beräknar avskrivningsalternativ (30 % huvudregel, 20 % alternativregel, full avskrivning under 0,5 PBB) för enskild firma.
+pub async fn berakna(db: &Db, ar: &Rakenskapsar, manader_in: i32) -> Result<AvskrivningsUnderlag> {
+    let forsta = tjanst::foregaende_ar(db, ar).await?.is_none();
+    let ib = summa_12xx(&tjanst::ingaende(db, ar).await?);
+    let mut conn = db.pool().acquire().await?;
+    berakna_fran(&mut conn, ar, ib, forsta, manader_in).await
+}
+
+/// Bokför årets avskrivning för enskild firma utifrån vald metod (`"huvud"`, `"alternativ"` eller `"full"`).
+/// Beloppet beräknas av motorn under skrivlås; nekas om avskrivning redan bokförts eller om förteckningen inte stämmer med 12xx.
 pub async fn bokfor_avskrivning(
     db: &Db,
     ctx: &ForetagCtx,
     ar: &Rakenskapsar,
-    belopp: Ore,
+    metod: &str,
+    manader: i32,
 ) -> Result<VerifikationMedRader> {
-    if belopp.is_zero() {
-        return Err(Fel::regel("Avskrivningsbeloppet är noll"));
+    if !matches!(metod, "huvud" | "alternativ" | "full") {
+        return Err(Fel::regel(
+            "Ogiltig avskrivningsmetod. Välj 'huvud', 'alternativ' eller 'full'.",
+        ));
     }
+    let forsta = tjanst::foregaende_ar(db, ar).await?.is_none();
+    let ib = summa_12xx(&tjanst::ingaende(db, ar).await?);
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+
+    let mut tx = db.begin_write().await?;
+    let underlag = berakna_fran(&mut tx, ar, ib, forsta, manader).await?;
+
+    if !underlag.bokford.is_zero() {
+        return Err(Fel::konflikt("Årets inventarieavskrivning är redan bokförd."));
+    }
+    if !underlag.skillnad.is_zero() {
+        return Err(Fel::regel(format!(
+            "Inventarieförteckningen stämmer inte med bokförda 12xx-konton (skiljer {} kr).",
+            underlag.skillnad.abs().kr()
+        )));
+    }
+    let vald = underlag
+        .metoder
+        .iter()
+        .find(|m| m.kod == metod)
+        .ok_or_else(|| {
+            Fel::regel(format!(
+                "Avskrivningsmetoden '{metod}' är inte tillgänglig för det här underlaget."
+            ))
+        })?;
+    let belopp = vald.belopp;
+    if belopp.is_zero() {
+        return Err(Fel::regel("Det finns inget avskrivningsbelopp att bokföra."));
+    }
+
     let motkonto = if belopp.raw() > 0 { KOSTNAD } else { OMFORING };
-    tjanst::bokfor(
-        db,
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum: ar.slut_date()?,
             text: format!("Avskrivning inventarier {}", ar.etikett()),
             motpart: INTERN.to_string(),
-            hanvisning: format!("Inventarieavskrivning {}", ar.etikett()),
+            hanvisning: format!("Inventarieavskrivning {} ({metod})", ar.etikett()),
             kalla: "avskrivning".to_string(),
             rader: vec![
                 NyRad { konto: motkonto, ore: belopp },
@@ -351,5 +402,8 @@ pub async fn bokfor_avskrivning(
             i_last_period: true,
         },
     )
-    .await
+    .await?;
+
+    tx.commit().await?;
+    Ok(ver)
 }

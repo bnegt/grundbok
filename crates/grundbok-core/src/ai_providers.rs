@@ -449,7 +449,7 @@ pub async fn valj_leverantor(
     if !giltig {
         return Err(Fel::regel(format!("Okänd AI-leverantör: {leverantor}")));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "valj_ai_leverantor").await?;
     const HAMTA: &str = "SELECT * FROM foretag WHERE id = ?";
     let fore: crate::foretag::Foretag = sqlx::query_as(HAMTA).bind(ctx.id()).fetch_one(&mut *tx).await?;
     let is_cloud = matches!(lev.as_str(), "claude" | "claude_batch" | "codex" | "agy");

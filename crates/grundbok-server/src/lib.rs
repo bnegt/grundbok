@@ -534,17 +534,16 @@ async fn skapa_anvandare_ep(
             return Err(Fel::obehorig("Fler användare skapas med tjänstetoken eller en API-nyckel").into());
         }
     };
-    let id = foretag::skapa_anvandare(&state.db, &req.anvandarnamn, &req.namn, &req.epost, &req.losenord).await?;
-    // Ändringsloggen hör till ett företag. Med tjänstetoken finns inget, så då hamnar uppgiften i serverloggen.
-    if let Some(fid) = foretag_id {
-        let mut tx = state.db.begin_write().await?;
-        let ctx = ForetagCtx::new(fid, actor);
-        let falt = serde_json::json!({ "anvandarnamn": req.anvandarnamn.trim() });
-        Db::logga_andring(&mut tx, &ctx, "Anvandare", id, "ny", req.anvandarnamn.trim(), &falt).await?;
-        tx.commit().await.map_err(Fel::Databas)?;
-    } else {
-        tracing::info!(anvandare = id, skapad_av = actor.user_id, "Användare skapad med tjänstetoken");
-    }
+    let id = foretag::skapa_anvandare_som(
+        &state.db,
+        &actor,
+        foretag_id,
+        &req.anvandarnamn,
+        &req.namn,
+        &req.epost,
+        &req.losenord,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(IdSvar { id })))
 }
 

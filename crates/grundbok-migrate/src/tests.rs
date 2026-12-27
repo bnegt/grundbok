@@ -7,7 +7,19 @@ use super::*;
 /// Tabeller som bara finns i Grundbok och inte har någon förlaga i källan.
 const BARA_GRUNDBOK: &[&str] = &["anvandare", "api_nyckel", "idempotency_post", "webhook", "extern_modul"];
 /// Kolumner som bara finns i Grundbok och får sitt standardvärde.
-const NYA_KOLUMNER: &[(&str, &str)] = &[("delagare", "roll"), ("delagare", "insats_ore")];
+const NYA_KOLUMNER: &[(&str, &str)] = &[
+    ("delagare", "roll"),
+    ("delagare", "insats_ore"),
+    ("foretag", "logg_manader"),
+    ("handelse", "via"),
+    ("handelse", "kommando"),
+    ("handelse", "status"),
+    ("handelse", "orsak"),
+    ("handelse", "kalla"),
+    ("handelse", "angrar_id"),
+    ("handelse", "orsakad_av_id"),
+    ("andring", "handelse_id"),
+];
 
 /// Förväntat värde i målet, som text, för varje (tabell, kolumn).
 type Facit = BTreeMap<(String, String), String>;

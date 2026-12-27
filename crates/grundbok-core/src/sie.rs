@@ -320,7 +320,7 @@ pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<
     }
 
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "importera_sie4").await?;
     for ver in &verifikationer {
         tjanst::bokfor_tx(&mut tx, &konton, ctx, ver).await?;
     }

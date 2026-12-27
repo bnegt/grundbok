@@ -45,7 +45,7 @@ pub async fn foresla_ny_verifikation(
     let data_json = serde_json::to_string(indata)?;
     let res_json = serde_json::to_string(&prov)?;
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "foresla_verifikation").await?;
     let r = sqlx::query(
         "INSERT INTO forslag (foretag_id, slag, data, motivering, resultat, status, skapad_av_id, via) \
          VALUES (?, 'ny', ?, ?, ?, 'vantar', ?, ?)",
@@ -76,7 +76,7 @@ pub async fn godkann(
     svar: &str,
 ) -> Result<VerifikationMedRader> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "godkann_forslag").await?;
 
     let f: Forslag = sqlx::query_as("SELECT * FROM forslag WHERE id = ? AND foretag_id = ?")
         .bind(forslag_id)
@@ -113,7 +113,7 @@ pub async fn godkann(
 
 /// Avslår ett väntande förslag.
 pub async fn avsla(db: &Db, ctx: &ForetagCtx, forslag_id: i64, svar: &str) -> Result<()> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "avsla_forslag").await?;
     let res = sqlx::query(
         "UPDATE forslag SET status = 'avslaget', avgjord = ?, avgjord_av_id = ?, svar = ? \
          WHERE id = ? AND foretag_id = ? AND status = 'vantar'",

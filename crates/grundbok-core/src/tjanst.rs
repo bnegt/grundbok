@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::foretag::{alla_konton, ar_for_tx, hamta_foretag, Konto, Rakenskapsar};
 use crate::kontoplan;
 use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
@@ -179,7 +179,7 @@ pub async fn provkor(
     indata: &NyVerifikation,
 ) -> Result<ProvkorResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_verifikation").await?;
     let ver = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
     tx.rollback().await?;
     Ok(ProvkorResultat::fran(indata.datum, ver, &konton))
@@ -189,7 +189,7 @@ pub async fn provkor(
 ///
 /// Används av `bokfor()` samt av sammansatta operationer som `ratta()` för att garantera allt-eller-inget.
 pub(crate) async fn bokfor_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
@@ -302,9 +302,22 @@ pub async fn bokfor(
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
 ) -> Result<VerifikationMedRader> {
+    bokfor_med_underlag(db, ctx, indata, &[]).await
+}
+
+/// Som [`bokfor`], och kopplar underlagen i samma transaktion. Saknas något av dem bokförs inget.
+pub async fn bokfor_med_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    indata: &NyVerifikation,
+    underlag_ids: &[i64],
+) -> Result<VerifikationMedRader> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_verifikation").await?;
     let res = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
+    for id in underlag_ids {
+        crate::underlag::koppla_underlag_tx(&mut tx, ctx, res.verifikation.id, *id).await?;
+    }
     tx.commit().await?;
     Ok(res)
 }
@@ -333,7 +346,7 @@ fn kan_rattas_statiskt(ver: &Verifikation) -> Option<String> {
 }
 
 async fn kan_rattas_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ver: &Verifikation,
 ) -> Result<Option<String>> {
     if let Some(hinder) = kan_rattas_statiskt(ver) {
@@ -377,7 +390,7 @@ pub async fn ratta(
     ny_text: Option<String>,
 ) -> Result<(VerifikationMedRader, Option<VerifikationMedRader>)> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ratta_verifikation").await?;
 
     let ut = ratta_tx(&mut tx, &konton, ctx, ver_id, datum, nya_rader, ny_text).await?;
     tx.commit().await?;
@@ -394,7 +407,7 @@ pub async fn provkor_ratta(
     ny_text: Option<String>,
 ) -> Result<(ProvkorResultat, Option<ProvkorResultat>)> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ratta_verifikation").await?;
     let (vandning, ny) = ratta_tx(&mut tx, &konton, ctx, ver_id, datum, nya_rader, ny_text).await?;
     tx.rollback().await?;
     let visa = |v: VerifikationMedRader| {
@@ -407,7 +420,7 @@ pub async fn provkor_ratta(
 
 /// Som `ratta()`, men inom en pågående transaktion.
 pub(crate) async fn ratta_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     ver_id: i64,
@@ -771,7 +784,7 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
 
 /// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
 pub(crate) async fn resultat_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ar_id: i64,
 ) -> Result<Ore> {
     let (summa,): (i64,) = sqlx::query_as(
@@ -1059,7 +1072,7 @@ pub async fn lista_verifikationer(
     ar_id: i64,
     filter: &VerifikationFilter,
 ) -> Result<Vec<Verifikation>> {
-    let mut qb: sqlx::QueryBuilder<Sqlite> =
+    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
         sqlx::QueryBuilder::new("SELECT * FROM verifikation WHERE ar_id = ");
     qb.push_bind(ar_id);
 

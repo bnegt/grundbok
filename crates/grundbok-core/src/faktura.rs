@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::foretag::{alla_konton, Foretag};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation};
@@ -130,7 +130,7 @@ pub async fn skapa_kund(
     if namn.trim().is_empty() {
         return Err(Fel::regel("Ange kundens namn"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_kund").await?;
     let res = sqlx::query(
         "INSERT INTO kund (foretag_id, namn, adress, ort, orgnr) VALUES (?, ?, ?, ?, ?)",
     )
@@ -159,14 +159,14 @@ pub async fn skapa_utkast(
     betalningsvillkor: i64,
     rader: &[NyFakturaRad],
 ) -> Result<Faktura> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "skapa_faktura_utkast").await?;
     let f = skapa_utkast_tx(&mut tx, ctx, kund_id, betalningsvillkor, rader).await?;
     tx.commit().await?;
     Ok(f)
 }
 
 pub(crate) async fn skapa_utkast_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SkrivTx<'_>,
     ctx: &ForetagCtx,
     kund_id: i64,
     betalningsvillkor: i64,
@@ -250,7 +250,7 @@ pub async fn uppdatera_kund(
         }
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "uppdatera_kund").await?;
     let fore: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
         .bind(kund_id)
         .bind(ctx.id())
@@ -330,7 +330,7 @@ pub async fn uppdatera_utkast(
         }
     }
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "uppdatera_faktura_utkast").await?;
     let fore: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
         .bind(faktura_id)
         .bind(ctx.id())
@@ -432,7 +432,7 @@ pub async fn uppdatera_utkast(
 
 /// Tar bort ett fakturautkast. Utfärdade fakturor är låsta och nekas.
 pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Result<()> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "ta_bort_faktura_utkast").await?;
     let fore: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
         .bind(faktura_id)
         .bind(ctx.id())
@@ -504,7 +504,7 @@ pub async fn utfarda(
     datum: NaiveDate,
 ) -> Result<Faktura> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "utfarda_faktura").await?;
 
     let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
@@ -645,7 +645,7 @@ pub async fn kreditera(
     meddelande: &str,
 ) -> Result<Faktura> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "kreditera_faktura").await?;
 
     let foretag: crate::foretag::Foretag =
         sqlx::query_as("SELECT * FROM foretag WHERE id = ?")

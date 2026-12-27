@@ -60,23 +60,34 @@ impl Miljo {
         self.tal("SELECT COUNT(*) FROM andring").await
     }
 
-    /// Kör kommandot och kräver en ny rad i loggen. En provkörning får inte lämna någon.
+    /// Kör kommandot och kräver en ny rad i loggen och exakt en händelse. En provkörning får inte lämna någon.
     async fn kor(&mut self, ctx: &ForetagCtx, kommando: &'static str, uppgifter: Value) -> Value {
         let cmd = || -> Command {
             serde_json::from_value(json!({ "command": kommando, "payload": uppgifter }))
                 .unwrap_or_else(|e| panic!("{kommando}: {e}"))
         };
         let fore = self.loggrader().await;
+        let handelser = self.tal("SELECT COUNT(*) FROM handelse").await;
         if Command::katalog().iter().any(|k| k.command == kommando && k.stoder_dry_run) {
             execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), true)
                 .await
                 .unwrap_or_else(|e| panic!("provkörning av {kommando}: {e}"));
             assert_eq!(self.loggrader().await, fore, "provkörning av {kommando} loggade");
+            assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser, "provkörning av {kommando} gav en händelse");
         }
         let svar = execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), false)
             .await
             .unwrap_or_else(|e| panic!("{kommando}: {e}"));
         assert!(self.loggrader().await > fore, "{kommando} gav ingen rad i ändringsloggen");
+        assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser + 1, "{kommando} ska ge en händelse");
+        let (id, namn, foretag): (i64, String, i64) =
+            sqlx::query_as("SELECT id, kommando, foretag_id FROM handelse ORDER BY id DESC LIMIT 1")
+                .fetch_one(self.db.pool())
+                .await
+                .unwrap();
+        assert_eq!((namn.as_str(), foretag), (kommando, ctx.id()));
+        let andringar = self.tal(&format!("SELECT COUNT(*) FROM andring WHERE handelse_id = {id}")).await;
+        assert_eq!(fore + andringar, self.loggrader().await, "alla ändringar i {kommando} ska höra till händelsen");
         self.provade.insert(kommando);
         svar.result
     }

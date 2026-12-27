@@ -298,7 +298,7 @@ pub async fn uppratta(
     );
     let sparad = store.write_atomic(&rel_path, &pdf_bytes)?;
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "uppratta_arsbokslut").await?;
     neka_om_undertecknat(&mut tx, ctx.id(), ar.id).await?;
 
     let res = sqlx::query(
@@ -354,7 +354,7 @@ pub async fn koppla_undertecknat(
     arsbokslut_id: i64,
     underlag_id: i64,
 ) -> Result<SparatArsbokslut> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "underteckna_arsbokslut").await?;
     let bef: SparatArsbokslut =
         sqlx::query_as("SELECT * FROM arsbokslut WHERE id = ? AND foretag_id = ?")
             .bind(arsbokslut_id)

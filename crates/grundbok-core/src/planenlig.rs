@@ -203,7 +203,7 @@ pub async fn bokfor_ar(
     }
 
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_avskrivning_planenlig").await?;
     if crate::inventarier::avskrivning_ar_bokford(&mut tx, ar.id).await? {
         return Err(Fel::konflikt("Årets avskrivning är redan bokförd."));
     }

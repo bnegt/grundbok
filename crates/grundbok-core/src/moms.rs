@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::foretag::{alla_konton, ar_for_tx, hamta_foretag, Foretag, Konto, Rakenskapsar};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
@@ -282,7 +282,7 @@ pub async fn provkor_bokfor(
     slut: NaiveDate,
 ) -> Result<MomsperiodProvkor> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_momsperiod").await?;
     let r = bokfor_period_tx(&mut tx, &konton, ctx, start, slut).await?;
     tx.rollback().await?;
     Ok(MomsperiodProvkor {
@@ -301,7 +301,7 @@ pub async fn bokfor_period(
     slut: NaiveDate,
 ) -> Result<MomsperiodResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_momsperiod").await?;
     let r = bokfor_period_tx(&mut tx, &konton, ctx, start, slut).await?;
     tx.commit().await?;
     Ok(r)
@@ -309,7 +309,7 @@ pub async fn bokfor_period(
 
 /// Allt läses under skrivlåset, så att inget hinner bokföras i perioden mellan uträkning och låsning.
 async fn bokfor_period_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     start: NaiveDate,
@@ -428,7 +428,7 @@ async fn bokfor_period_tx(
 }
 
 async fn bygg_aterkallning_ver(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     mp: &Momsperiod,
     datum: Option<NaiveDate>,
 ) -> Result<Option<NyVerifikation>> {
@@ -479,7 +479,7 @@ pub async fn provkor_aterkalla(
     datum: Option<NaiveDate>,
 ) -> Result<AterkallaMomsperiodProvkor> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "aterkalla_momsperiod").await?;
     let r = aterkalla_period_tx(&mut tx, &konton, ctx, momsperiod_id, datum).await?;
     tx.rollback().await?;
     let verifikation = match r.verifikation {
@@ -505,14 +505,14 @@ pub async fn aterkalla_period(
     datum: Option<NaiveDate>,
 ) -> Result<AterkallaMomsperiodResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "aterkalla_momsperiod").await?;
     let r = aterkalla_period_tx(&mut tx, &konton, ctx, momsperiod_id, datum).await?;
     tx.commit().await?;
     Ok(r)
 }
 
 async fn aterkalla_period_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     momsperiod_id: i64,

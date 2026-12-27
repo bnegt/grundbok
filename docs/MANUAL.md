@@ -245,6 +245,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 - **Loggas:** alla skrivande kommandon, till exempel verifikationer, kunder, fakturor, offerter, bankimporter, bankregler, avstämningar, ingående balans, bokslut, inventarier, förslag och inställningar. Dessutom nya API-nycklar, webhooks, moduler, lagerartiklar och lagersaldon.
 - **`handling`** är `ny`, `andrad` eller `bort`. Vid en ändring visar `falt` värdet före och efter, `[före, efter]`. När en bankregel tas bort sparas hela regeln.
+- **`handelse_id`** visar vilka ändringar som hör till samma kommando. Rader från tiden före händelseloggen saknar det.
 - **Hemligheter loggas aldrig.** För en API-nyckel sparas namn, prefix och rättigheter. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
 - **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
 
@@ -383,6 +384,9 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
 2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår och alla kvittofiler).
+
+### Nya versioner av Grundbok
+En ny version uppgraderar databasens schema själv när den startar. Går något fel ändras ingenting. Säkerhetskopiera ändå `--data-dir` först, eftersom en äldre version inte ska användas på en uppgraderad databas.
 
 ---
 

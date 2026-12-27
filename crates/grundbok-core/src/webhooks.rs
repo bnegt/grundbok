@@ -75,7 +75,7 @@ pub async fn skapa(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(Fel::regel("Webhook-URL måste börja med http:// eller https://"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "registrera_webhook").await?;
     let res = sqlx::query(
         "INSERT INTO webhook (foretag_id, url, handelser, hemlighet, aktiv) VALUES (?, ?, ?, ?, 1)",
     )

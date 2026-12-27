@@ -39,6 +39,6 @@ pub mod underlag;
 pub mod webhooks;
 
 pub use ctx::{Actor, ForetagCtx};
-pub use db::Db;
+pub use db::{Db, SkrivTx};
 pub use filstore::FileStore;
 pub use types::{Bolagsform, Fel, ForetagId, KontoNr, Metod, Ore, Result};

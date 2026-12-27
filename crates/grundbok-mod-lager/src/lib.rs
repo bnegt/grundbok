@@ -134,7 +134,7 @@ pub async fn skapa_artikel(
     if artikelnr.trim().is_empty() || namn.trim().is_empty() {
         return Err(Fel::regel("Ange artikelnummer och namn"));
     }
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "lager_skapa_artikel").await?;
     let res = sqlx::query(
         "INSERT INTO mod_lager_artikel (foretag_id, artikelnr, namn, enhet, saldo, inkopspris_ore) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -166,7 +166,7 @@ pub async fn andra_saldo(
     orsak: &str,
     referens: &str,
 ) -> Result<Artikel> {
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "lager_andra_saldo").await?;
     let a: Artikel = sqlx::query_as(
         "SELECT * FROM mod_lager_artikel WHERE id = ? AND foretag_id = ?",
     )

@@ -1,17 +1,24 @@
 //! Databaslager för Grundbok (SQLite inbäddad med WAL & foreign_keys, samt förberett för PostgreSQL).
 
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::ctx::ForetagCtx;
+use crate::ctx::{Actor, ForetagCtx, Kommando};
 use crate::kontoplan::KONTON;
-use crate::types::Result;
+use crate::types::{Fel, Result};
 
-const INITIAL_SQLITE_MIGRATION: &str = include_str!("../migrations/sqlite/0001_initial.sql");
+/// Schemats versioner i ordning. `PRAGMA user_version` anger hur många som har körts.
+/// En migrering som har släppts ändras aldrig. Lägg till en ny sist i stället.
+const MIGRERINGAR: &[&str] = &[
+    include_str!("../migrations/sqlite/0001_initial.sql"),
+    include_str!("../migrations/sqlite/0002_handelselogg.sql"),
+];
 
 /// Huvudpool för Grundbok-motorn.
 #[derive(Debug, Clone)]
@@ -62,20 +69,44 @@ impl Db {
         &self.pool
     }
 
-    /// Kör initialt schema och fyller på BAS-kontoplanen (idempotent).
+    /// Skapar eller uppgraderar schemat och fyller på BAS-kontoplanen (idempotent).
     async fn init_schema(&self) -> Result<()> {
-        let exists: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verifikation'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if exists.is_none() {
-            sqlx::raw_sql(INITIAL_SQLITE_MIGRATION)
-                .execute(&self.pool)
-                .await?;
+        let (version,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(&self.pool).await?;
+        if version != MIGRERINGAR.len() as i64 {
+            self.uppgradera_schema().await?;
         }
         self.seed_kontoplan().await?;
+        Ok(())
+    }
+
+    /// Kör de migreringar som saknas. Går något fel är databasen orörd.
+    async fn uppgradera_schema(&self) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        // Läses om under skrivlåset, ifall en annan process hann före
+        let (mut version,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(&mut *tx).await?;
+        if version == 0 {
+            // Databaser från tiden före versionsnumret har redan det första schemat
+            let (finns,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verifikation')",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            version = i64::from(finns);
+        }
+        let korda = usize::try_from(version).ok().filter(|v| *v <= MIGRERINGAR.len()).ok_or_else(|| {
+            Fel::regel(format!(
+                "Databasen har schemaversion {version}, men det här programmet känner bara till {}. Uppgradera Grundbok.",
+                MIGRERINGAR.len()
+            ))
+        })?;
+        for sql in &MIGRERINGAR[korda..] {
+            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        }
+        sqlx::raw_sql(&format!("PRAGMA user_version = {}", MIGRERINGAR.len())).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if korda > 0 && korda < MIGRERINGAR.len() {
+            tracing::info!("Databasens schema uppgraderat från version {korda} till {}", MIGRERINGAR.len());
+        }
         Ok(())
     }
 
@@ -100,29 +131,37 @@ impl Db {
 
     /// Startar en skrivtransaktion med SQLites omedelbara skrivlås (`BEGIN IMMEDIATE`)
     /// så att nummerserier aldrig kan krocka.
+    ///
+    /// Bara för tabeller som inte hör till bokföringen, som `idempotency_post`.
+    /// Allt annat skrivs med [`Db::begin_handelse`].
     pub async fn begin_write(&self) -> Result<Transaction<'_, Sqlite>> {
         let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Ok(tx)
     }
 
-    /// Skriver en rad i händelseloggen inom pågående transaktion.
-    pub async fn logga_handelse(
-        tx: &mut Transaction<'_, Sqlite>,
-        ctx: &ForetagCtx,
-        text: &str,
-    ) -> Result<()> {
-        sqlx::query("INSERT INTO handelse (foretag_id, anvandare_id, text) VALUES (?, ?, ?)")
-            .bind(ctx.id())
-            .bind(ctx.actor.user_id)
-            .bind(text)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
+    /// Startar en skrivtransaktion som hör till en rad i händelseloggen.
+    ///
+    /// Körs den inom ett kommando gäller kommandots namn och händelse, annars blir det en egen
+    /// händelse med `namn`. Rullas transaktionen tillbaka blir det ingen händelse.
+    pub async fn begin_handelse(&self, ctx: &ForetagCtx, namn: &str) -> Result<SkrivTx<'_>> {
+        SkrivTx::starta(self.begin_write().await?, ctx, namn).await
+    }
+
+    /// Som [`Db::begin_handelse`], för det som inte behöver höra till ett företag.
+    pub(crate) async fn begin_handelse_utan_foretag(
+        &self,
+        foretag_id: Option<i64>,
+        actor: &Actor,
+        namn: &str,
+    ) -> Result<SkrivTx<'_>> {
+        let mut tx = self.begin_write().await?;
+        let handelse_id = skapa_handelse(&mut tx, foretag_id, actor, namn, None).await?;
+        Ok(SkrivTx { tx, handelse_id, kommando: None })
     }
 
     /// Skriver en rad i ändringsloggen inom pågående transaktion.
     pub async fn logga_andring(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut SkrivTx<'_>,
         ctx: &ForetagCtx,
         slag: &str,
         objekt: i64,
@@ -130,13 +169,29 @@ impl Db {
         namn: &str,
         falt: &serde_json::Value,
     ) -> Result<()> {
+        Self::logga_andring_utan_foretag(tx, Some(ctx.id()), &ctx.actor, slag, objekt, handling, namn, falt).await
+    }
+
+    /// Som [`Db::logga_andring`], för det som inte behöver höra till ett företag.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn logga_andring_utan_foretag(
+        tx: &mut SkrivTx<'_>,
+        foretag_id: Option<i64>,
+        actor: &Actor,
+        slag: &str,
+        objekt: i64,
+        handling: &str,
+        namn: &str,
+        falt: &serde_json::Value,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO andring (foretag_id, anvandare_id, via, slag, objekt, handling, namn, falt) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO andring (handelse_id, foretag_id, anvandare_id, via, slag, objekt, handling, namn, falt) \
+             VALUES (?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?)",
         )
-        .bind(ctx.id())
-        .bind(ctx.actor.user_id)
-        .bind(&ctx.actor.via)
+        .bind(tx.handelse_id)
+        .bind(foretag_id)
+        .bind(actor.user_id)
+        .bind(&actor.via)
         .bind(slag)
         .bind(objekt)
         .bind(handling)
@@ -191,15 +246,89 @@ impl Db {
             .bind(foretag_id)
             .fetch_optional(self.pool())
             .await?
-            .ok_or_else(|| crate::types::Fel::saknas(format!("Ändringspost {id} hittades inte")))
+            .ok_or_else(|| Fel::saknas(format!("Ändringspost {id} hittades inte")))
     }
+}
+
+/// En skrivtransaktion som hör till en rad i `handelse`. Skapas med [`Db::begin_handelse`].
+///
+/// Funktioner som skriver tar en `&mut SkrivTx`, så att ingen ändring kan göras utan händelse.
+pub struct SkrivTx<'a> {
+    tx: Transaction<'a, Sqlite>,
+    handelse_id: i64,
+    kommando: Option<Arc<Kommando>>,
+}
+
+impl<'a> SkrivTx<'a> {
+    pub(crate) async fn starta(mut tx: Transaction<'a, Sqlite>, ctx: &ForetagCtx, namn: &str) -> Result<Self> {
+        let kommando = ctx.kommando.clone();
+        let handelse_id = match ctx.handelse_id() {
+            Some(id) => id,
+            None => {
+                let namn = kommando.as_ref().map_or(namn, |k| &k.namn);
+                let orsakad_av = kommando.as_ref().and_then(|k| k.orsakad_av);
+                skapa_handelse(&mut tx, Some(ctx.id()), &ctx.actor, namn, orsakad_av).await?
+            }
+        };
+        Ok(Self { tx, handelse_id, kommando })
+    }
+
+    pub async fn commit(self) -> Result<()> {
+        self.tx.commit().await?;
+        if let Some(k) = self.kommando {
+            // Redan satt om kommandot har fler transaktioner. Då är det samma id.
+            let _ = k.handelse_id.set(self.handelse_id);
+        }
+        Ok(())
+    }
+
+    pub async fn rollback(self) -> Result<()> {
+        Ok(self.tx.rollback().await?)
+    }
+}
+
+impl Deref for SkrivTx<'_> {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &SqliteConnection {
+        &self.tx
+    }
+}
+
+impl DerefMut for SkrivTx<'_> {
+    fn deref_mut(&mut self) -> &mut SqliteConnection {
+        &mut self.tx
+    }
+}
+
+async fn skapa_handelse(
+    conn: &mut SqliteConnection,
+    foretag_id: Option<i64>,
+    actor: &Actor,
+    kommando: &str,
+    orsakad_av: Option<i64>,
+) -> Result<i64> {
+    // Användare 0 är systemet självt, innan någon användare finns
+    let res = sqlx::query(
+        "INSERT INTO handelse (foretag_id, anvandare_id, via, kommando, orsakad_av_id) VALUES (?, NULLIF(?, 0), ?, ?, ?)",
+    )
+    .bind(foretag_id)
+    .bind(actor.user_id)
+    .bind(&actor.via)
+    .bind(kommando)
+    .bind(orsakad_av)
+    .execute(conn)
+    .await?;
+    Ok(res.last_insert_rowid())
 }
 
 /// En post i företagets ändringslogg (`andring`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct Andring {
     pub id: i64,
-    pub foretag_id: i64,
+    /// Händelsen ändringen hör till. Tomt för rader från tiden före händelseloggen.
+    pub handelse_id: Option<i64>,
+    pub foretag_id: Option<i64>,
     pub tid: String,
     pub anvandare_id: Option<i64>,
     pub via: String,

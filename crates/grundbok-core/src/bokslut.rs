@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
-use crate::db::Db;
+use crate::db::{Db, SkrivTx};
 use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
 use crate::filstore::FileStore;
 use crate::foretag::{alla_konton, hamta_foretag, Delagare, Foretag, Konto, Rakenskapsar};
@@ -557,7 +557,7 @@ async fn samla_obokforda_kontant_poster(
 }
 
 /// `datum`, eller den första dagen efter det som inte ligger i ett stängt år eller en låst period.
-pub(crate) async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_id: i64, datum: NaiveDate) -> Result<NaiveDate> {
+pub(crate) async fn forsta_oppna_dag(tx: &mut SkrivTx<'_>, foretag_id: i64, datum: NaiveDate) -> Result<NaiveDate> {
     let mut dag = datum;
     loop {
         let ar: Option<Rakenskapsar> = sqlx::query_as(
@@ -587,7 +587,7 @@ pub(crate) async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_i
 /// Fordran eller skulden har tagits upp på bokslutsdagen. Betalningar som redan bokförts efter den rättas så att
 /// de går mot 1510 eller 2440, annars räknas intäkten eller kostnaden och momsen både i det gamla och det nya året.
 async fn flytta_senare_betalningar(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     objekt: Reskontrapost,
@@ -688,7 +688,7 @@ async fn flytta_senare_betalningar(
 /// Kreditfakturor utfärdade efter bokslutsdagen har inte bokförts, eftersom det inte fanns någon fordran att minska.
 /// Nu finns den, så de bokförs mot 1510. Körs efter `flytta_senare_betalningar()`.
 async fn bokfor_senare_krediter(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     faktura_id: i64,
@@ -740,7 +740,7 @@ pub async fn provkor_bokslutsfordringar(
     ar_id: i64,
 ) -> Result<Vec<ProvkorResultat>> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_bokslutsfordringar").await?;
     let sparade = bokslutsfordringar_tx(&mut tx, &konton, ctx, ar_id).await?;
     tx.rollback().await?;
     sparade
@@ -763,14 +763,14 @@ pub async fn bokfor_bokslutsfordringar(
     ar_id: i64,
 ) -> Result<Vec<VerifikationMedRader>> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_bokslutsfordringar").await?;
     let sparade = bokslutsfordringar_tx(&mut tx, &konton, ctx, ar_id).await?;
     tx.commit().await?;
     Ok(sparade)
 }
 
 async fn bokslutsfordringar_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     ar_id: i64,
@@ -842,7 +842,7 @@ pub async fn arsavslut(
     let reskontra_avst = reskontra::avstamning(db, ctx.id(), ar_for_reskontra.slut_date()?).await?;
     let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar_for_reskontra).await?);
 
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "arsavslut").await?;
 
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
@@ -958,7 +958,7 @@ pub async fn spara_dokumentation(
     text: &str,
 ) -> Result<Dokumentation> {
     let sha = FileStore::sha256_hex(text.as_bytes());
-    let mut tx = db.begin_write().await?;
+    let mut tx = db.begin_handelse(ctx, "spara_systemdokumentation").await?;
     let senaste: Option<Dokumentation> = sqlx::query_as(
         "SELECT * FROM dokumentation WHERE foretag_id = ? ORDER BY version DESC LIMIT 1",
     )

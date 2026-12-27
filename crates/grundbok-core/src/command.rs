@@ -22,6 +22,7 @@ use crate::dokument;
 use crate::faktura::{self, FakturaRad, NyFakturaRad};
 use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
+use crate::handelselogg::{self, Forsok};
 use crate::forslag;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
@@ -609,6 +610,9 @@ impl Command {
 pub struct CommandResponse {
     pub command: String,
     pub dry_run: bool,
+    /// Kommandots rad i händelseloggen, till exempel för att ångra. Tomt om inget ändrades.
+    #[serde(default)]
+    pub handelse_id: Option<i64>,
     pub result: Value,
 }
 
@@ -653,7 +657,32 @@ pub async fn execute_med_filer(
     }
     // Allt kommandot sparar hör till samma rad i händelseloggen
     let ctx = &ctx.for_kommando(cmd_name.as_str());
+    match kor(db, store, moduler, ctx, cmd, dry_run).await {
+        Ok(result) => Ok(CommandResponse { command: cmd_name, dry_run, handelse_id: ctx.handelse_id(), result }),
+        Err(fel) => {
+            if !dry_run {
+                let forsok = Forsok {
+                    foretag_id: Some(ctx.id()),
+                    actor: Some(&ctx.actor),
+                    kommando: &cmd_name,
+                    orsakad_av: ctx.handelse_id(),
+                    ..Forsok::default()
+                };
+                handelselogg::misslyckades(db, forsok, &fel).await;
+            }
+            Err(fel)
+        }
+    }
+}
 
+async fn kor(
+    db: &Db,
+    store: Option<&FileStore>,
+    moduler: &ModulRegistry,
+    ctx: &ForetagCtx,
+    cmd: Command,
+    dry_run: bool,
+) -> Result<Value> {
     let result: Value = match cmd {
         Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader, underlag_ids } => {
             let indata = NyVerifikation {
@@ -1175,9 +1204,5 @@ pub async fn execute_med_filer(
         }
     };
 
-    Ok(CommandResponse {
-        command: cmd_name,
-        dry_run,
-        result,
-    })
+    Ok(result)
 }

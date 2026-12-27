@@ -20,6 +20,7 @@ pub mod faktura;
 pub mod filstore;
 pub mod foretag;
 pub mod forslag;
+pub mod handelselogg;
 pub mod ink2;
 pub mod ink4;
 pub mod inventarier;

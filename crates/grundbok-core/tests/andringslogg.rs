@@ -74,22 +74,22 @@ impl Miljo {
                 .unwrap_or_else(|e| panic!("{kommando}: {e}"))
         };
         let fore = self.loggrader().await;
-        let handelser = self.tal("SELECT COUNT(*) FROM handelse").await;
+        let handelser = self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await;
         if Command::katalog().iter().any(|k| k.command == kommando && k.stoder_dry_run) {
             execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), true)
                 .await
                 .unwrap_or_else(|e| panic!("provkörning av {kommando}: {e}"));
             assert_eq!(self.loggrader().await, fore, "provkörning av {kommando} loggade");
-            assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser, "provkörning av {kommando} gav en händelse");
+            assert_eq!(self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await, handelser, "provkörning av {kommando} gav en händelse");
         }
         let innan = self.innehall().await;
         let svar = execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), false)
             .await
             .unwrap_or_else(|e| panic!("{kommando}: {e}"));
         assert!(self.loggrader().await > fore, "{kommando} gav ingen rad i ändringsloggen");
-        assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser + 1, "{kommando} ska ge en händelse");
+        assert_eq!(self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await, handelser + 1, "{kommando} ska ge en händelse");
         let (id, namn, foretag): (i64, String, i64) =
-            sqlx::query_as("SELECT id, kommando, foretag_id FROM handelse ORDER BY id DESC LIMIT 1")
+            sqlx::query_as("SELECT id, kommando, foretag_id FROM handelse WHERE status = 'ok' ORDER BY id DESC LIMIT 1")
                 .fetch_one(self.db.pool())
                 .await
                 .unwrap();
@@ -126,7 +126,7 @@ impl Miljo {
         assert_eq!(prov["mojligt"], json!(true), "{kommando}: {prov}");
         self.angra(ctx, id, false).await.unwrap_or_else(|e| panic!("ångra {kommando}: {e}"));
         jamfor(&innan, &self.innehall().await, &format!("ångra {kommando}"));
-        let angrat = self.tal("SELECT MAX(id) FROM handelse").await;
+        let angrat = self.tal("SELECT MAX(id) FROM handelse WHERE status = 'ok'").await;
         assert_eq!(self.tal(&format!("SELECT angrar_id FROM handelse WHERE id = {angrat}")).await, id);
         assert!(self.angra(ctx, id, false).await.is_err(), "{kommando} ångrades två gånger");
 

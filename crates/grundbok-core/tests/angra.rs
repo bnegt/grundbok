@@ -43,23 +43,23 @@ impl Miljo {
     /// Kör kommandot och ger svaret och händelsens id.
     async fn kor(&self, kommando: &str, uppgifter: Value) -> (Value, i64) {
         let svar = self.forsok(kommando, uppgifter, false).await.unwrap_or_else(|e| panic!("{kommando}: {e}"));
-        (svar, self.tal("SELECT MAX(id) FROM handelse").await)
+        (svar, self.tal("SELECT MAX(id) FROM handelse WHERE status = 'ok'").await)
     }
 
     async fn angra(&self, handelse: i64) -> Result<i64, String> {
         self.forsok("angra_handelse", json!({ "handelse_id": handelse }), false).await?;
-        Ok(self.tal("SELECT MAX(id) FROM handelse").await)
+        Ok(self.tal("SELECT MAX(id) FROM handelse WHERE status = 'ok'").await)
     }
 
     /// Nekas både vid provkörning och på riktigt, med samma orsak.
     async fn nekas(&self, handelse: i64, orsak: &str) -> Value {
-        let handelser = self.tal("SELECT COUNT(*) FROM handelse").await;
+        let handelser = self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await;
         let prov = self.forsok("angra_handelse", json!({ "handelse_id": handelse }), true).await.unwrap();
         assert_eq!(prov["mojligt"], json!(false), "{prov}");
         assert!(prov["orsak"].as_str().unwrap().contains(orsak), "{prov}");
         let fel = self.angra(handelse).await.unwrap_err();
         assert!(fel.contains(orsak), "{fel}");
-        assert_eq!(self.tal("SELECT COUNT(*) FROM handelse").await, handelser);
+        assert_eq!(self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await, handelser);
         prov
     }
 
@@ -90,9 +90,9 @@ async fn bara_kommandots_falt_aterstalls_och_senare_andringar_skyddas() {
     let (kund, skapad) = m.kund().await;
     let (_, ett) = m.kor("uppdatera_kund", json!({ "kund_id": kund, "ort": "Ett" })).await;
     let (_, tva) = m.kor("uppdatera_kund", json!({ "kund_id": kund, "ort": "Två" })).await;
-    m.kor("uppdatera_kund", json!({ "kund_id": kund, "namn": "Nytt namn" })).await;
+    let (_, tre) = m.kor("uppdatera_kund", json!({ "kund_id": kund, "namn": "Nytt namn" })).await;
 
-    m.nekas(ett, &format!("ändrats senare, av händelse {}", tva + 1)).await;
+    m.nekas(ett, &format!("ändrats senare, av händelse {tre}")).await;
     m.nekas(skapad, "ändrats senare").await;
     // Namnet ändrades också senare, men det rör inte orten
     let angrat = m.angra(tva).await.unwrap();
@@ -123,11 +123,11 @@ async fn post_som_anvands_kan_inte_tas_bort() {
     let (kund, skapad) = m.kund().await;
     let (_, utkast) = m.kor("skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rader() })).await;
     m.nekas(skapad, "hör ihop med något annat").await;
-    m.angra(utkast).await.unwrap();
+    let borttaget = m.angra(utkast).await.unwrap();
     m.angra(skapad).await.unwrap();
     assert_eq!(m.tal("SELECT COUNT(*) FROM kund").await, 0);
     // Utkastet kan inte komma tillbaka utan sin kund
-    m.nekas(utkast + 1, "hör ihop med något annat").await;
+    m.nekas(borttaget, "hör ihop med något annat").await;
 }
 
 #[tokio::test]
@@ -207,7 +207,7 @@ async fn bankimport_kan_angras_och_goras_om() {
     };
     let rader = [rad(1, "Kaffe", -5_000), rad(2, "Kund", 50_000)];
     bank::spara_bankimport(&m.db, &store, &m.ctx, "prov.csv", 1930, b"prov", &rader, false).await.unwrap();
-    let h = m.tal("SELECT MAX(id) FROM handelse").await;
+    let h = m.tal("SELECT MAX(id) FROM handelse WHERE status = 'ok'").await;
     let summa = "SELECT COALESCE(SUM(id * ore), 0) FROM banktransaktion";
     let fore = m.tal(summa).await;
     assert_ne!(fore, 0);

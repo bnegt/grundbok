@@ -308,6 +308,7 @@ pub async fn angra(db: &Db, ctx: &ForetagCtx, handelse_id: i64, dry_run: bool) -
     }
 
     // Händelsen som skapas nu pekar på den som ångras. Två kan inte peka på samma.
+    let kommandot = ctx;
     let ctx = &ctx.for_angra(handelse_id);
     if bedomning.satt == "kommando" {
         if !dry_run {
@@ -336,6 +337,10 @@ pub async fn angra(db: &Db, ctx: &ForetagCtx, handelse_id: i64, dry_run: bool) -
     }
     if dry_run {
         return Ok(serde_json::to_value(bedomning)?);
+    }
+    // Den som körde kommandot ska få veta vilken händelse det blev
+    if let (Some(k), Some(id)) = (&kommandot.kommando, ctx.handelse_id()) {
+        let _ = k.handelse_id.set(id);
     }
     Ok(json!({ "angrad_handelse_id": handelse_id, "satt": bedomning.satt }))
 }

@@ -58,7 +58,7 @@ async fn angra_kraver_samma_behorighet_som_kommandot() {
         sessioner: Default::default(),
     }));
     let senaste = async || {
-        let (id,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM handelse").fetch_one(db.pool()).await.unwrap();
+        let (id,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM handelse WHERE status = 'ok'").fetch_one(db.pool()).await.unwrap();
         id
     };
     let angra = |id: i64| json!({ "command": "angra_handelse", "payload": { "handelse_id": id } });

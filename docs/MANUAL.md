@@ -253,6 +253,22 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
 - Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
 
+### Händelseloggen
+Allt som händer blir en händelse: vem, när, vilket kommando och hur det gick.
+
+| Anrop | Ger |
+|---|---|
+| `GET /api/v1/companies/{id}/event-log` | Företagets händelser, senaste först. Filter: `fran` och `till` (dagar i UTC), `anvandare_id`, `kommando`, `status`, `slag` och `objekt`, `limit` (högst 1000, förval 100) och `offset` |
+| `GET /api/v1/companies/{id}/event-log/{händelse}` | En händelse med det den ändrade (högst 1000 ändringar), och i `angra` om den kan ångras |
+| `GET /api/v1/event-log` | Händelser utan företag, till exempel anrop med okänd nyckel. Kräver tjänstetoken |
+
+- **En posts historik:** `?slag=Kund&objekt=7` visar allt som hänt kund 7.
+- **`status`** är `ok`, `nekad` eller `fel` (tekniskt fel). `orsak` säger varför.
+- **Svaret från ett kommando** innehåller `handelse_id`.
+- **Nekade anrop** sparas med adress och sökväg, men aldrig med nyckeln, lösenordet eller frågedelen av adressen. Högst 20 per minut och 500 per dygn sparas för varje företag, och lika många för okända tillsammans. När taket nås står det i loggen.
+- **Rensning:** gamla värden utanför bokföringen (`klass` `fritt`) töms efter 12 månader. Vem, vad och när står kvar. Ändra tiden med `{"command": "uppdatera_foretag", "payload": {"logg_manader": 24}}`, där 0 är för alltid. Bokföringens historik (`bokfort` och `regler`) rensas aldrig. Anrop från okända tas bort efter 12 månader. Rensningen körs vid start och en gång per dygn.
+- Det som har rensats kan inte ångras.
+
 ### Ändringsloggen
 `GET /api/v1/companies/{id}/audit-log` visar vem som ändrade vad, när och på vilket sätt (`via`). Raden sparas i samma transaktion som ändringen och går inte att ändra eller ta bort.
 
@@ -264,7 +280,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - **Hemligheter loggas aldrig.** Lösenord, API-nycklar och webhookhemligheter visas som `{"dolt": true}`. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
 - **Långa texter**, som systemdokumentationen och AI-svar, loggas med sin längd. Texten finns kvar i posten. Nya verifikationer och bankrader loggas utan innehåll av samma skäl.
 - **Löpnummer**, som nästa fakturanummer, loggas inte.
-- **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
+- **Loggas inte:** provkörningar och läsningar. Det som nekas eller misslyckas står i händelseloggen.
 
 ### Ångra
 `angra_handelse` ångrar allt ett kommando ändrade. `handelse_id` står i ändringsloggen.
@@ -290,7 +306,7 @@ Skicka den till `POST …/commands?dry_run=true` först. Då får du veta om det
 
 ### Händelser (SSE)
 
-`GET /api/v1/companies/{id}/events` skickar händelser med ett `id` som alltid ökar. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat. Svarar servern med händelsen `resync` finns allt inte kvar (till exempel efter en omstart), och då ska klienten läsa om sina uppgifter.
+`GET /api/v1/companies/{id}/events` skickar varje lyckad händelse. `id` är händelsens nummer i händelseloggen. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat, även efter en omstart av servern. För det du missat är `data` tomt (`null`); hämta detaljerna med `GET …/event-log/{id}`. Svarar servern med händelsen `resync` är numret okänt eller fler än 512 händelser har missats, och då ska klienten läsa om sina uppgifter.
 
 ### Ändra företagets inställningar
 

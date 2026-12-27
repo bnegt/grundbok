@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -82,6 +83,19 @@ async fn main() -> Result<()> {
     moduler.registrera(Arc::new(grundbok_mod_lager::LagerModul));
     moduler.init_alla(&db).await?;
 
+    let logg = db.clone();
+    tokio::spawn(async move {
+        let mut dygn = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        loop {
+            dygn.tick().await;
+            match grundbok_core::handelselogg::rensa(&logg).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("{n} gamla rader rensades ur händelseloggen"),
+                Err(e) => tracing::warn!("Händelseloggen kunde inte rensas: {e}"),
+            }
+        }
+    });
+
     let state = Arc::new(AppState {
         db,
         store,
@@ -103,6 +117,7 @@ async fn main() -> Result<()> {
         println!("Demo med påhittade uppgifter: företag 1, användare 1 (X-Actor-Id: 1)");
         println!("Logga in i webbläsaren med {} och {}", demo::ANVANDARNAMN, demo::LOSENORD);
     }
-    axum::serve(listener, app).await?;
+    // Adressen behövs för att logga nekade anrop
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }

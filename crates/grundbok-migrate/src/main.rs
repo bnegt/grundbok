@@ -2,13 +2,14 @@
 //!
 //! Öppnar alltid källdatabasen skrivskyddat (`read_only(true)`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use grundbok_core::{Db, FileStore};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 #[derive(Parser)]
 #[command(name = "grundbok-migrate", about = "Migrera bokföring från en äldre Django/SQLite-databas till Grundbok")]
@@ -37,31 +38,40 @@ enum Cmd {
     },
 }
 
-const TRIGGERS: &[&str] = &[
-    "grundbok_ver_ej_andra",
-    "grundbok_ver_ej_radera",
-    "grundbok_rad_ej_andra",
-    "grundbok_rad_ej_radera",
-    "grundbok_rad_ej_i_efterhand",
-    "grundbok_faktura_ej_andra",
-    "grundbok_faktura_ej_radera",
-    "grundbok_fakturarad_ej_ny",
-    "grundbok_fakturarad_ej_andra",
-    "grundbok_fakturarad_ej_radera",
-    "grundbok_handelse_ej_andra",
-    "grundbok_handelse_ej_radera",
-    "grundbok_andring_ej_andra",
-    "grundbok_andring_ej_radera",
-    "grundbok_koppling_ej_andra",
-    "grundbok_koppling_ej_radera",
-    "grundbok_underlag_ej_ny_fil",
-    "grundbok_avstamning_ej_andra",
-    "grundbok_avstamning_ej_radera",
-    "grundbok_arsbokslut_ej_andra",
-    "grundbok_arsbokslut_ej_radera",
-    "grundbok_dokumentation_ej_andra",
-    "grundbok_dokumentation_ej_radera",
-];
+/// Namn och SQL för alla BFL-triggers enligt Grundboks schema.
+///
+/// Läses från en ny tom databas, aldrig från målet: ett mål som skadats av en avbruten
+/// körning saknar dem och kan inte användas som facit.
+async fn schemats_triggers() -> Result<Vec<(String, String)>> {
+    let mall = Db::connect_memory().await?;
+    let triggers: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .fetch_all(mall.pool())
+            .await?;
+    if triggers.is_empty() {
+        bail!("Grundboks schema innehåller inga BFL-triggers");
+    }
+    Ok(triggers)
+}
+
+/// Misslyckas om någon av schemats BFL-triggers saknas eller har annat innehåll i databasen.
+async fn kontrollera_triggers(conn: &mut SqliteConnection, facit: &[(String, String)]) -> Result<()> {
+    let aktiva: HashMap<String, String> =
+        sqlx::query_as("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .collect();
+    let fel: Vec<&str> = facit
+        .iter()
+        .filter(|(namn, sql)| aktiva.get(namn) != Some(sql))
+        .map(|(namn, _)| namn.as_str())
+        .collect();
+    if !fel.is_empty() {
+        bail!("BFL-triggers saknas eller avviker från schemat: {}", fel.join(", "));
+    }
+    Ok(())
+}
 
 async fn open_source_ro(path: &Path) -> Result<sqlx::SqlitePool> {
     let opts = SqliteConnectOptions::new()
@@ -81,20 +91,16 @@ async fn run_migration(source_db: &Path, source_media: &Path, target: &Path) -> 
     let dst = Db::connect_sqlite(target.join("grundbok.sqlite3")).await?;
     let store = FileStore::new(target.join("filer"))?;
 
-    // Spara triggers-definitioner så vi kan återställa dem exakt efter bulk-importen
-    let trigger_sqls: Vec<(String,)> = sqlx::query_as(
-        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
-    )
-    .fetch_all(dst.pool())
-    .await?;
+    let triggers = schemats_triggers().await?;
 
-    for name in TRIGGERS {
-        sqlx::query(&format!("DROP TRIGGER IF EXISTS {name}"))
-            .execute(dst.pool())
+    // Skyddet tas bort, importen görs och skyddet återställs i samma transaktion. Avbryts
+    // körningen rullas allt tillbaka, så att målet aldrig blir kvar utan BFL-triggers.
+    let mut tx = dst.begin_write().await?;
+    for (namn, _) in &triggers {
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS {namn}"))
+            .execute(&mut *tx)
             .await?;
     }
-
-    let mut tx = dst.begin_write().await?;
 
     // 1. Användare
     let users = sqlx::query("SELECT id, username, first_name, last_name, email, is_active FROM auth_user ORDER BY id")
@@ -307,12 +313,12 @@ async fn run_migration(source_db: &Path, source_media: &Path, target: &Path) -> 
         .await?;
     }
 
-    tx.commit().await?;
-
-    // Återställ alla BFL-triggers
-    for (sql,) in trigger_sqls {
-        sqlx::query(&sql).execute(dst.pool()).await?;
+    // Återställ alla BFL-triggers från schemat innan något sparas
+    for (_, sql) in &triggers {
+        sqlx::query(sql).execute(&mut *tx).await?;
     }
+    kontrollera_triggers(&mut tx, &triggers).await?;
+    tx.commit().await?;
 
     println!(
         "Migrering klar: {} användare, {} företag, {} räkenskapsår, {} verifikationer ({} rader), {} underlag ({} filer verifierade).",
@@ -367,18 +373,14 @@ async fn verify_migration(source_db: &Path, target: &Path) -> Result<()> {
     }
 
     // Verifiera att BFL-triggers är aktiva
-    let (trigger_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'grundbok_%'",
-    )
-    .fetch_one(dst.pool())
-    .await?;
-    if trigger_count < 20 {
-        bail!("För få BFL-triggers aktiva: {trigger_count}");
-    }
+    let triggers = schemats_triggers().await?;
+    let mut conn = dst.pool().acquire().await?;
+    kontrollera_triggers(&mut conn, &triggers).await?;
 
     println!(
-        "Verifiering OK: {dst_ver} verifikationer, {} kontosaldon matchar på öret, {trigger_count} BFL-triggers aktiva.",
-        dst_saldon.len()
+        "Verifiering OK: {dst_ver} verifikationer, {} kontosaldon matchar på öret, {} BFL-triggers aktiva.",
+        dst_saldon.len(),
+        triggers.len()
     );
     Ok(())
 }
@@ -390,5 +392,135 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Run { source_db, source_media, target } => run_migration(&source_db, &source_media, &target).await,
         Cmd::Verify { source_db, target } => verify_migration(&source_db, &target).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const KVITTO: &[u8] = b"kvitto";
+
+    /// Källdatabas med ett företag, en verifikation och ett underlag, plus mediakatalog.
+    async fn kalla(dir: &TempDir, sha256: &str) -> (PathBuf, PathBuf) {
+        let db = dir.path().join("db.sqlite3");
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("kvitto.pdf"), KVITTO).unwrap();
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&db).create_if_missing(true))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE auth_user (id INTEGER, username TEXT, first_name TEXT, last_name TEXT, email TEXT, is_active INTEGER);
+             INSERT INTO auth_user VALUES (1, 'anna', 'Anna', 'Andersson', 'anna@example.se', 1);
+             CREATE TABLE bokforing_foretag (id INTEGER, form TEXT, metod TEXT, ar_borjar INTEGER, namn TEXT, orgnr TEXT,
+                 momsregnr TEXT, adress TEXT, postnr TEXT, ort TEXT, epost TEXT, telefon TEXT, bankgiro TEXT, plusgiro TEXT,
+                 swish TEXT, iban TEXT, f_skatt INTEGER, momsregistrerad INTEGER, momsperiod TEXT, betalningsvillkor INTEGER,
+                 nasta_fakturanr INTEGER, verksamhet TEXT, arkivplats TEXT, ovriga_bokforingar TEXT);
+             INSERT INTO bokforing_foretag VALUES (1, 'enskild', 'kontant', 1, 'Exempel', '', '', '', '', '', '', '', '', '',
+                 '', '', 1, 1, 'ar', 30, 1, '', '', '');
+             CREATE TABLE bokforing_konto (nummer INTEGER, namn TEXT, momskod TEXT, kategori TEXT, aktiv INTEGER, egen INTEGER);
+             CREATE TABLE bokforing_rakenskapsar (id INTEGER, foretag_id INTEGER, start TEXT, slut TEXT, nasta_vernr INTEGER,
+                 last_till TEXT, stangt INTEGER, utan_avskrivning INTEGER, arkiv_hamtat TEXT, metod TEXT, uppgifter TEXT);
+             INSERT INTO bokforing_rakenskapsar VALUES (1, 1, '2026-01-01', '2026-12-31', 2, NULL, 0, 0, NULL, 'kontant', '{}');
+             CREATE TABLE bokforing_ingaendebalans (id INTEGER, ar_id INTEGER, konto_id INTEGER, ore INTEGER);
+             CREATE TABLE bokforing_verifikation (id INTEGER, ar_id INTEGER, serie TEXT, nummer INTEGER, datum TEXT, text TEXT,
+                 motpart TEXT, hanvisning TEXT, kalla TEXT, rattar_id INTEGER, skapad TEXT, skapad_av_id INTEGER);
+             INSERT INTO bokforing_verifikation VALUES (1, 1, 'A', 1, '2026-03-10', 'Material', 'Butiken', '', 'manuell', NULL,
+                 '2026-03-10T12:00:00Z', 1);
+             CREATE TABLE bokforing_verifikationrad (id INTEGER, verifikation_id INTEGER, konto_id INTEGER, ore INTEGER);
+             INSERT INTO bokforing_verifikationrad VALUES (1, 1, 6110, 10000), (2, 1, 1930, -10000);
+             CREATE TABLE bokforing_underlag (id INTEGER, foretag_id INTEGER, fil TEXT, filnamn TEXT, mime TEXT, sha256 TEXT,
+                 skapad TEXT, skapad_av_id INTEGER, status TEXT, leverantor TEXT, datum TEXT, total_ore INTEGER,
+                 moms_ore INTEGER, konto_id INTEGER);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO bokforing_underlag VALUES (1, 1, 'kvitto.pdf', 'kvitto.pdf', 'application/pdf', ?, \
+             '2026-03-10T12:00:00Z', 1, 'ny', 'Butiken', NULL, NULL, 0, NULL)",
+        )
+        .bind(sha256)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (db, media)
+    }
+
+    async fn oppna_mal(target: &Path) -> Db {
+        Db::connect_sqlite(target.join("grundbok.sqlite3")).await.unwrap()
+    }
+
+    async fn antal(db: &Db, sql: &str) -> i64 {
+        let (n,): (i64,) = sqlx::query_as(sql).fetch_one(db.pool()).await.unwrap();
+        n
+    }
+
+    const ANTAL_TRIGGERS: &str = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'grundbok_%'";
+
+    #[tokio::test]
+    async fn avbruten_migrering_lamnar_malet_skyddat_och_tomt() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, "fel-summa").await;
+
+        let fel = run_migration(&db, &media, &target).await.unwrap_err();
+        assert!(fel.to_string().contains("SHA-256"), "{fel}");
+
+        let mal = oppna_mal(&target).await;
+        assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 23);
+        assert_eq!(antal(&mal, "SELECT COUNT(*) FROM verifikation").await, 0);
+    }
+
+    #[tokio::test]
+    async fn ny_korning_aterstaller_triggers_som_saknas_i_malet() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, &FileStore::sha256_hex(KVITTO)).await;
+
+        // Ett mål som skadats av en avbruten körning med en äldre version: inga triggers kvar.
+        let mal = oppna_mal(&target).await;
+        let namn: Vec<(String,)> = sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .fetch_all(mal.pool())
+            .await
+            .unwrap();
+        for (n,) in namn {
+            sqlx::query(&format!("DROP TRIGGER {n}")).execute(mal.pool()).await.unwrap();
+        }
+        assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 0);
+
+        run_migration(&db, &media, &target).await.unwrap();
+
+        assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 23);
+        assert_eq!(antal(&mal, "SELECT COUNT(*) FROM verifikation").await, 1);
+        let andring = sqlx::query("UPDATE verifikation SET text = 'x'").execute(mal.pool()).await;
+        assert!(andring.unwrap_err().to_string().contains("kan inte ändras"));
+        verify_migration(&db, &target).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_nekar_om_en_enda_trigger_saknas_eller_avviker() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("mal");
+        let (db, media) = kalla(&dir, &FileStore::sha256_hex(KVITTO)).await;
+        run_migration(&db, &media, &target).await.unwrap();
+        let mal = oppna_mal(&target).await;
+        // Samma anslutning hela vägen: en annan i poolen kan ha kvar det gamla schemat i minnet.
+        let mut conn = mal.pool().acquire().await.unwrap();
+
+        sqlx::query("DROP TRIGGER grundbok_ver_ej_radera").execute(&mut *conn).await.unwrap();
+        let fel = verify_migration(&db, &target).await.unwrap_err();
+        assert!(fel.to_string().contains("grundbok_ver_ej_radera"), "{fel}");
+
+        // Rätt namn men utan verkan ska inte heller godkännas.
+        sqlx::query("CREATE TRIGGER grundbok_ver_ej_radera BEFORE DELETE ON verifikation BEGIN SELECT 1; END")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(verify_migration(&db, &target).await.is_err());
     }
 }

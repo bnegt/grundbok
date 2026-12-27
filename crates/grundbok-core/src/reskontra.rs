@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::betalning::REGLERAT;
+use crate::betalning::{LEV_BETALKONTO, LEV_REGLERAT, REGLERAT};
 use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
 use crate::foretag::Rakenskapsar;
 use crate::kontoplan;
@@ -148,7 +148,7 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
     } else {
         // Vid kontantmetoden finns skulden inte på 2440. Där räknas fakturor som betalades från banken efter `dag`,
         // med samma villkor som när bokslutet tar upp obetalda leverantörsfakturor.
-        let underlag: Vec<Underlag> = sqlx::query_as(
+        let underlag: Vec<Underlag> = sqlx::query_as(&format!(
             "SELECT * FROM underlag u \
              WHERE u.foretag_id = ? \
                AND ( \
@@ -158,7 +158,7 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                    JOIN verifikation v ON v.id = k.verifikation_id \
                    JOIN verifikationrad r ON r.verifikation_id = v.id \
                    WHERE k.underlag_id = u.id AND k.makulerad = 0 AND v.datum > ? \
-                     AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0 \
+                     AND {LEV_BETALKONTO} AND r.ore < 0 \
                  )) \
                  OR EXISTS ( \
                    SELECT 1 FROM koppling k \
@@ -167,8 +167,8 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                    WHERE k.underlag_id = u.id AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ? \
                  ) \
                ) \
-             ORDER BY u.datum, u.id",
-        )
+             ORDER BY u.datum, u.id"
+        ))
         .bind(foretag_id)
         .bind(&dag_str)
         .bind(&dag_str)
@@ -194,7 +194,7 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                 "SELECT SUM(-r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.underlag_id = ? AND k.makulerad = 0 AND {REGLERAT} AND v.datum <= ?"
+                 WHERE k.underlag_id = ? AND k.makulerad = 0 AND {LEV_REGLERAT} AND v.datum <= ?"
             ))
             .bind(u.id)
             .bind(&dag_str)

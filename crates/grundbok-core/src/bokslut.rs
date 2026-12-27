@@ -18,6 +18,7 @@ use crate::tjanst::{
     self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad, INTERN,
 };
 use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
+use crate::betalning::{LEV_BETALKONTO, LEV_REGLERAT};
 use crate::underlag::{kopsrader, Underlag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -465,7 +466,7 @@ async fn samla_obokforda_kontant_poster(
     }
 
     // 2. Leverantörsfakturor som var obetalda på bokslutsdagen och inte bokförts på 2440, även de som betalats sedan dess
-    let lev_underlag: Vec<Underlag> = sqlx::query_as(
+    let lev_underlag: Vec<Underlag> = sqlx::query_as(&format!(
         "SELECT * FROM underlag \
          WHERE foretag_id = ?1 AND ( \
              (status = 'obetald' AND (datum IS NULL OR datum <= ?2)) \
@@ -473,9 +474,9 @@ async fn samla_obokforda_kontant_poster(
                  SELECT 1 FROM koppling k JOIN verifikation v ON v.id = k.verifikation_id \
                  JOIN verifikationrad r ON r.verifikation_id = v.id \
                  WHERE k.underlag_id = underlag.id AND k.makulerad = 0 AND v.datum > ?2 \
-                   AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0))) \
-         ORDER BY datum, id",
-    )
+                   AND {LEV_BETALKONTO} AND r.ore < 0))) \
+         ORDER BY datum, id"
+    ))
     .bind(foretag.id)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
@@ -500,12 +501,12 @@ async fn samla_obokforda_kontant_poster(
         if total.raw() <= 0 {
             continue;
         }
-        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(
+        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(-r.ore) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
-        )
+             WHERE k.underlag_id = ? AND k.makulerad = 0 AND {LEV_REGLERAT} AND v.datum <= ?"
+        ))
         .bind(u.id)
         .bind(&ar.slut)
         .fetch_one(&mut *conn)

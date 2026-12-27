@@ -6,11 +6,11 @@ use crate::bank::Banktransaktion;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
-use crate::foretag::{alla_konton, hamta_foretag};
+use crate::foretag::{alla_konton, hamta_foretag, Foretag};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
-use crate::underlag::{kopsrader, Underlag};
+use crate::underlag::{kopsrader, privat_betalare, registrera_utlagg_tx, PrivatBetalare, Underlag};
 
 /// Högsta tillåtna växelkursskillnad i procent av kvarvarande belopp vid slutbetalning.
 pub const MAX_KURSSKILLNAD_PROCENT: i64 = 3;
@@ -65,6 +65,22 @@ fn validera_kursskillnad_lev(valuta: &str, kvar: Ore, diff: Ore) -> Result<()> {
 /// kursskillnaden. Utan kursskillnaden ser en slutbetald faktura ut att ha en rest kvar.
 pub(crate) const REGLERAT: &str =
     "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (3960, 7960))";
+
+/// Konton som en leverantörsfaktura kan betalas från: banken, eller ägarens, en delägares eller en persons egna pengar.
+pub(crate) const LEV_BETALKONTO: &str =
+    "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (2018, 2028, 2038, 2048, 2893))";
+
+/// Som [`REGLERAT`], för leverantörsfakturor.
+pub(crate) const LEV_REGLERAT: &str =
+    "(r.konto_id BETWEEN 1900 AND 1999 OR r.konto_id IN (2018, 2028, 2038, 2048, 2893, 3960, 7960))";
+
+/// Varifrån en leverantörsfaktura betalas.
+#[derive(Debug, Clone, Copy)]
+pub enum Betalkalla {
+    Bank { konto: Option<u16>, bankrad_id: Option<i64> },
+    /// `person_id` i ett aktiebolag, `delagare_id` i ett handels- eller kommanditbolag.
+    Privat { person_id: Option<i64>, delagare_id: Option<i64> },
+}
 
 /// Väljer bankkonto för en betalning. Kommer den från en bankrad måste belopp, datum och konto stämma med raden.
 async fn valj_bankkonto_tx(
@@ -132,7 +148,7 @@ pub(crate) async fn uppdatera_betalstatus_tx(
             "SELECT COUNT(DISTINCT k.id), \
                     COALESCE(SUM(r.konto_id = 2440), 0), \
                     COALESCE(SUM(CASE WHEN r.konto_id = 2440 THEN r.ore END), 0), \
-                    COALESCE(SUM(CASE WHEN {REGLERAT} THEN -r.ore END), 0) \
+                    COALESCE(SUM(CASE WHEN {LEV_REGLERAT} THEN -r.ore END), 0) \
              FROM koppling k JOIN verifikationrad r ON r.verifikation_id = k.verifikation_id \
              WHERE k.underlag_id = ? AND k.makulerad = 0"
         ))
@@ -485,8 +501,7 @@ pub async fn bokfor_kundforlust(
     Ok(ver)
 }
 
-/// Registrerar hel- eller delbetalning av en leverantörsfaktura (`underlag`),
-/// både mot bokförd skuld på 2440 och direkt vid kontantmetoden, med valfri bankrad och växelkurs.
+/// Som [`betala_leverantorsfaktura_fran`], från banken.
 #[allow(clippy::too_many_arguments)]
 pub async fn betala_leverantorsfaktura(
     db: &Db,
@@ -499,12 +514,29 @@ pub async fn betala_leverantorsfaktura(
     slutbetalning: bool,
     kostnadskonto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
+    let kalla = Betalkalla::Bank { konto: bankkonto, bankrad_id };
+    betala_leverantorsfaktura_fran(db, ctx, underlag_id, datum, belopp, kalla, slutbetalning, kostnadskonto).await
+}
+
+/// Registrerar hel- eller delbetalning av en leverantörsfaktura (`underlag`), från banken eller med privata pengar,
+/// både mot bokförd skuld på 2440 och direkt vid kontantmetoden, med valfri bankrad och växelkurs.
+#[allow(clippy::too_many_arguments)]
+pub async fn betala_leverantorsfaktura_fran(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    belopp: Ore,
+    kalla: Betalkalla,
+    slutbetalning: bool,
+    kostnadskonto: Option<u16>,
+) -> Result<VerifikationMedRader> {
     if belopp.raw() <= 0 {
         return Err(Fel::regel("Betalningsbeloppet måste vara större än noll"));
     }
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
-    let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
         .fetch_one(&mut *tx)
         .await?;
@@ -519,8 +551,16 @@ pub async fn betala_leverantorsfaktura(
         return Err(Fel::regel("Underlaget är markerat som bilaga. Spara uppgifterna först."));
     }
 
-    let bank_konto =
-        valj_bankkonto_tx(&mut tx, ctx.id(), bankrad_id, bankkonto, datum, -belopp).await?;
+    let (bankrad_id, betalare) = match kalla {
+        Betalkalla::Bank { konto, bankrad_id } => {
+            let konto = valj_bankkonto_tx(&mut tx, ctx.id(), bankrad_id, konto, datum, -belopp).await?;
+            (bankrad_id, PrivatBetalare { konto, delagare_id: None, utlagg_av: None })
+        }
+        Betalkalla::Privat { person_id, delagare_id } => {
+            (None, privat_betalare(&mut tx, ctx, foretag.bolagsform(), person_id, delagare_id).await?)
+        }
+    };
+    let bank_konto = betalare.konto;
 
     let (bokf_2440_raw,): (Option<i64>,) = sqlx::query_as(
         "SELECT SUM(r.ore) FROM verifikationrad r \
@@ -574,7 +614,7 @@ pub async fn betala_leverantorsfaktura(
         let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(-r.ore) FROM verifikationrad r \
              JOIN koppling k ON k.verifikation_id = r.verifikation_id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 AND {REGLERAT}"
+             WHERE k.underlag_id = ? AND k.makulerad = 0 AND {LEV_REGLERAT}"
         ))
         .bind(u.id)
         .fetch_one(&mut *tx)
@@ -594,7 +634,7 @@ pub async fn betala_leverantorsfaktura(
         } else {
             0
         };
-        vrader.extend(kopsrader(&konton, momsregistrerad, &u.kontering(total, kostnadskonto)?, total - kvar, del, Ore(moms_del))?);
+        vrader.extend(kopsrader(&konton, foretag.momsregistrerad, &u.kontering(total, kostnadskonto)?, total - kvar, del, Ore(moms_del))?);
         vrader.push(NyRad {
             konto: bank_konto,
             ore: -belopp,
@@ -647,6 +687,9 @@ pub async fn betala_leverantorsfaktura(
         .execute(&mut *tx)
         .await?;
 
+    if let Some(person) = &betalare.utlagg_av {
+        registrera_utlagg_tx(&mut tx, ctx, ver.verifikation.id, person, -belopp).await?;
+    }
     uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
 
     if let Some(bid) = bankrad_id {

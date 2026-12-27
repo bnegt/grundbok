@@ -272,6 +272,78 @@ pub struct KvittoBokforing {
     pub delagare_id: Option<i64>,
 }
 
+/// Kontot och personen när någon betalat med privata pengar.
+pub(crate) struct PrivatBetalare {
+    pub konto: u16,
+    pub delagare_id: Option<i64>,
+    /// Aktiebolag: personen som har pengar att få på 2893.
+    pub utlagg_av: Option<(i64, String)>,
+}
+
+pub(crate) async fn privat_betalare(
+    conn: &mut sqlx::SqliteConnection,
+    ctx: &ForetagCtx,
+    form: Bolagsform,
+    person_id: Option<i64>,
+    delagare_id: Option<i64>,
+) -> Result<PrivatBetalare> {
+    if form != Bolagsform::Ab && person_id.is_some() {
+        return Err(Fel::regel("person_id gäller bara privata utlägg i ett aktiebolag"));
+    }
+    if !matches!(form, Bolagsform::Hb | Bolagsform::Kb) && delagare_id.is_some() {
+        return Err(Fel::regel("delagare_id gäller bara privata köp i ett handels- eller kommanditbolag"));
+    }
+    match form {
+        Bolagsform::Enskild => Ok(PrivatBetalare { konto: 2018, delagare_id: None, utlagg_av: None }),
+        Bolagsform::Ab => {
+            let id = person_id.ok_or_else(|| Fel::regel("Ange vem som gjorde utlägget (person_id)"))?;
+            let (namn,): (String,) = sqlx::query_as(
+                "SELECT COALESCE(NULLIF(TRIM(a.namn), ''), a.anvandarnamn) FROM anvandare a \
+                 JOIN medlemskap m ON m.anvandare_id = a.id WHERE a.id = ? AND m.foretag_id = ?",
+            )
+            .bind(id)
+            .bind(ctx.id())
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(|| Fel::regel("Personen är inte med i företaget"))?;
+            Ok(PrivatBetalare { konto: kontoplan::AGARSKULD, delagare_id: None, utlagg_av: Some((id, namn)) })
+        }
+        Bolagsform::Hb | Bolagsform::Kb => {
+            let id = delagare_id.ok_or_else(|| Fel::regel("Ange vilken delägare som betalade (delagare_id)"))?;
+            let (plats,): (i64,) = sqlx::query_as("SELECT plats FROM delagare WHERE id = ? AND foretag_id = ?")
+                .bind(id)
+                .bind(ctx.id())
+                .fetch_optional(conn)
+                .await?
+                .ok_or_else(|| Fel::saknas("Delägaren finns inte"))?;
+            let konto = kontoplan::delagarkonto(plats as u8, "insattning")
+                .ok_or_else(|| Fel::regel("Ogiltig delägarplats"))?;
+            Ok(PrivatBetalare { konto, delagare_id: Some(id), utlagg_av: None })
+        }
+    }
+}
+
+/// Registrerar bolagets skuld till den som lagt ut pengar. `ore` är beloppet på 2893, minus när bolaget är skyldigt.
+pub(crate) async fn registrera_utlagg_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &ForetagCtx,
+    verifikation_id: i64,
+    person: &(i64, String),
+    ore: Ore,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) VALUES (?, ?, ?, ?, 'utlagg', ?)",
+    )
+    .bind(ctx.id())
+    .bind(verifikation_id)
+    .bind(person.0)
+    .bind(&person.1)
+    .bind(ore.raw())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 struct Forberedd {
     ver: NyVerifikation,
     konto_id: Option<i64>,
@@ -323,42 +395,15 @@ async fn forbered(
         Some("privat") => true,
         Some(annat) => return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat."))),
     };
-    if !(privat && form == Bolagsform::Ab) && k.person_id.is_some() {
-        return Err(Fel::regel("person_id gäller bara privata utlägg i ett aktiebolag"));
+    if !privat && (k.person_id.is_some() || k.delagare_id.is_some()) {
+        return Err(Fel::regel("person_id och delagare_id gäller bara när köpet är betalt privat"));
     }
-    if !(privat && matches!(form, Bolagsform::Hb | Bolagsform::Kb)) && k.delagare_id.is_some() {
-        return Err(Fel::regel("delagare_id gäller bara privata köp i ett handels- eller kommanditbolag"));
-    }
-    let (mut delagare_id, mut utlagg_av) = (None, None);
-    let mot = match form {
-        _ if !privat => k.motkonto.unwrap_or(kontoplan::BANK),
-        Bolagsform::Enskild => 2018,
-        Bolagsform::Ab => {
-            let id = k.person_id.ok_or_else(|| Fel::regel("Ange vem som gjorde utlägget (person_id)"))?;
-            let (namn,): (String,) = sqlx::query_as(
-                "SELECT COALESCE(NULLIF(TRIM(a.namn), ''), a.anvandarnamn) FROM anvandare a \
-                 JOIN medlemskap m ON m.anvandare_id = a.id WHERE a.id = ? AND m.foretag_id = ?",
-            )
-            .bind(id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| Fel::regel("Personen är inte med i företaget"))?;
-            utlagg_av = Some((id, namn));
-            kontoplan::AGARSKULD
-        }
-        Bolagsform::Hb | Bolagsform::Kb => {
-            let id = k.delagare_id.ok_or_else(|| Fel::regel("Ange vilken delägare som betalade (delagare_id)"))?;
-            let (plats,): (i64,) = sqlx::query_as("SELECT plats FROM delagare WHERE id = ? AND foretag_id = ?")
-                .bind(id)
-                .bind(ctx.id())
-                .fetch_optional(&mut *conn)
-                .await?
-                .ok_or_else(|| Fel::saknas("Delägaren finns inte"))?;
-            delagare_id = Some(id);
-            kontoplan::delagarkonto(plats as u8, "insattning").ok_or_else(|| Fel::regel("Ogiltig delägarplats"))?
-        }
+    let betalare = if privat {
+        privat_betalare(&mut *conn, ctx, form, k.person_id, k.delagare_id).await?
+    } else {
+        PrivatBetalare { konto: k.motkonto.unwrap_or(kontoplan::BANK), delagare_id: None, utlagg_av: None }
     };
+    let PrivatBetalare { konto: mot, delagare_id, utlagg_av } = betalare;
     if k.total_ore.raw() < 0 && mot == kontoplan::LEVSKULD {
         return Err(Fel::regel("En retur kan bara bokföras mot pengar som kommit tillbaka, inte mot leverantörsskulden"));
     }
@@ -445,18 +490,8 @@ pub async fn bokfor_kvitto(
     let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &f.ver).await?;
     koppla_tx(&mut tx, ctx, ver.verifikation.id, u.id).await?;
 
-    if let Some((person_id, namn)) = &f.utlagg_av {
-        sqlx::query(
-            "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
-             VALUES (?, ?, ?, ?, 'utlagg', ?)",
-        )
-        .bind(ctx.id())
-        .bind(ver.verifikation.id)
-        .bind(person_id)
-        .bind(namn)
-        .bind(-k.total_ore.raw())
-        .execute(&mut *tx)
-        .await?;
+    if let Some(person) = &f.utlagg_av {
+        registrera_utlagg_tx(&mut tx, ctx, ver.verifikation.id, person, -k.total_ore).await?;
     }
     sqlx::query(
         "UPDATE underlag SET status = 'bokford', leverantor = ?, datum = ?, total_ore = ?, moms_ore = ?, konto_id = ?, \

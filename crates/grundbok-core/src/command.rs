@@ -186,6 +186,15 @@ pub enum Command {
         slutbetalning: bool,
         #[serde(default)]
         kostnadskonto: Option<u16>,
+        /// `foretag` (standard) eller `privat`
+        #[serde(default)]
+        betalt_med: Option<String>,
+        /// Vem som gjorde utlägget i ett aktiebolag
+        #[serde(default)]
+        person_id: Option<i64>,
+        /// Vem som betalade i ett handels- eller kommanditbolag
+        #[serde(default)]
+        delagare_id: Option<i64>,
     },
     SkapaDokument {
         slag: String,
@@ -924,20 +933,39 @@ pub async fn execute_med_filer(
             bankrad_id,
             slutbetalning,
             kostnadskonto,
-        } => serde_json::to_value(
-            betalning::betala_leverantorsfaktura(
+            betalt_med,
+            person_id,
+            delagare_id,
+        } => {
+            let kalla = match betalt_med.as_deref() {
+                None | Some("foretag") if person_id.is_none() && delagare_id.is_none() => {
+                    betalning::Betalkalla::Bank { konto: bankkonto, bankrad_id }
+                }
+                None | Some("foretag") => {
+                    return Err(Fel::regel("person_id och delagare_id gäller bara när fakturan är betald privat"));
+                }
+                Some("privat") if bankkonto.is_some() || bankrad_id.is_some() => {
+                    return Err(Fel::regel("En privat betalning har inget bankkonto och ingen bankrad"));
+                }
+                Some("privat") => betalning::Betalkalla::Privat { person_id, delagare_id },
+                Some(annat) => {
+                    return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat.")));
+                }
+            };
+            serde_json::to_value(
+            betalning::betala_leverantorsfaktura_fran(
                 db,
                 ctx,
                 underlag_id,
                 datum,
                 belopp,
-                bankkonto,
-                bankrad_id,
+                kalla,
                 slutbetalning,
                 kostnadskonto,
             )
             .await?,
-        )?,
+        )?
+        }
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
             let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
             moduler

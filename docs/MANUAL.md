@@ -276,6 +276,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 |---|---|
 | `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning`, `omvand` och `rader`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `rader` är en egen kontering inklusive moms, och en tom lista tar bort den. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
 | `bokfor_underlag` | Bokför kvittot med `kostnadskonto` eller `rader`, annars med det som sparats. Minus på `total_ore` och `moms_ore` är en retur. `betalt_med: "privat"` väljer motkonto: 2018 i en enskild firma, 2893 i ett aktiebolag (kräver `person_id`) och delägarens konto i ett handels- eller kommanditbolag (kräver `delagare_id`). Kan provköras |
+| `betala_leverantorsfaktura` | Betalar hela eller en del av en obetald leverantörsfaktura från `bankkonto` eller en bankrad. `betalt_med: "privat"` väljer konto på samma sätt som i `bokfor_underlag` och kräver samma `person_id` eller `delagare_id` |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
 | `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |
 

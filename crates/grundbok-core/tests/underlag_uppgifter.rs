@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use grundbok_core::betalning::betala_leverantorsfaktura;
+use grundbok_core::betalning::{betala_leverantorsfaktura, betala_leverantorsfaktura_fran, Betalkalla};
+use grundbok_core::reskontra;
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use grundbok_core::underlag::{self, KvittoBokforing, Underlag, UnderlagUppgifter};
@@ -545,4 +546,70 @@ async fn privat_kop_i_handelsbolag_hamnar_hos_delagaren() {
     assert!(boka_kvitto(&m, id, &k).await.is_err(), "delägaren saknas");
     boka_kvitto(&m, id, &KvittoBokforing { delagare_id: Some(id2), ..k }).await.unwrap();
     assert_eq!((m.saldo(2028).await, hamta(&m, id).await.delagare_id), (-12_500, Some(id2)));
+}
+
+/// En obetald faktura på 125,00 kr daterad 3 februari 2025.
+async fn obetald(m: &Miljo) -> i64 {
+    let id = m.ladda_upp(b"%PDF-1.4 lev").await;
+    let nya = UnderlagUppgifter { total_ore: Some(Ore(12_500)), moms_ore: Some(Ore(2_500)), konto: Some(5410), obetald: Some(true), ..kop() };
+    m.spara(id, nya).await.unwrap();
+    id
+}
+
+async fn betala_privat(m: &Miljo, id: i64, datum: NaiveDate, ore: i64) -> grundbok_core::Result<VerifikationMedRader> {
+    let kalla = Betalkalla::Privat { person_id: None, delagare_id: None };
+    betala_leverantorsfaktura_fran(&m.db, &m.ctx, id, datum, Ore(ore), kalla, false, None).await
+}
+
+async fn skuld(m: &Miljo, dag: NaiveDate) -> i64 {
+    reskontra::poster(&m.db, m.ctx.id(), "leverantor", dag).await.unwrap().iter().map(|p| p.ore.raw()).sum()
+}
+
+#[tokio::test]
+async fn leverantorsfaktura_delbetalas_med_privata_pengar() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = obetald(&m).await;
+    betala_privat(&m, id, d(3, 1), 5_000).await.unwrap();
+    assert_eq!((m.status(id).await.as_str(), skuld(&m, d(3, 1)).await), ("obetald", 7_500));
+    assert!(betala_privat(&m, id, d(3, 2), 7_501).await.is_err(), "mer än det som är kvar");
+    betala_leverantorsfaktura(&m.db, &m.ctx, id, d(3, 2), Ore(7_500), None, None, false, None).await.unwrap();
+    assert_eq!(m.status(id).await, "bokford");
+    assert!(betala_privat(&m, id, d(3, 3), 1).await.is_err(), "redan betald");
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, 10_000), (2641, 2_500), (2018, -5_000), (1930, -7_500)]));
+    assert_eq!([skuld(&m, d(2, 28)).await, skuld(&m, d(3, 1)).await, skuld(&m, d(3, 2)).await], [12_500, 7_500, 0]);
+}
+
+#[tokio::test]
+async fn faktura_betald_privat_efter_arsskiftet_ar_en_skuld_i_bokslutet() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = obetald(&m).await;
+    betala_privat(&m, id, d(6, 1), 5_000).await.unwrap();
+    betala_privat(&m, id, NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(), 7_500).await.unwrap();
+    let (ar_id,): (i64,) =
+        sqlx::query_as("SELECT id FROM rakenskapsar WHERE start = '2025-01-01'").fetch_one(m.db.pool()).await.unwrap();
+    bokslut::bokfor_bokslutsfordringar(&m.db, &m.ctx, ar_id).await.unwrap();
+    let (skuld_2440, kostnad): (i64, i64) = sqlx::query_as(
+        "SELECT SUM(CASE WHEN r.konto_id = 2440 THEN r.ore ELSE 0 END), SUM(CASE WHEN r.konto_id = 5410 THEN r.ore ELSE 0 END) \
+         FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id WHERE v.datum <= '2025-12-31'",
+    )
+    .fetch_one(m.db.pool())
+    .await
+    .unwrap();
+    assert_eq!((skuld_2440, kostnad), (-7_500, 10_000));
+    // Hela kostnaden och momsen är bokförd en gång, och skulden är borta efter betalningen
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5410, 10_000), (2641, 2_500), (2018, -12_500)]));
+}
+
+#[tokio::test]
+async fn faktura_betald_av_person_i_aktiebolag() {
+    let m = miljo_for(Bolagsform::Ab, Metod::Faktura, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 ab").await;
+    let k = KvittoBokforing { kostnadskonto: Some(5410), motkonto: Some(2440), ..kvitto(12_500, 2_500) };
+    boka_kvitto(&m, id, &k).await.unwrap();
+    assert!(betala_privat(&m, id, d(3, 1), 12_500).await.is_err(), "personen saknas");
+    let kalla = Betalkalla::Privat { person_id: Some(m.ctx.actor.user_id), delagare_id: None };
+    betala_leverantorsfaktura_fran(&m.db, &m.ctx, id, d(3, 1), Ore(12_500), kalla, false, None).await.unwrap();
+    assert_eq!((m.saldo(2440).await, m.saldo(2893).await, m.status(id).await.as_str()), (0, -12_500, "bokford"));
+    let skuld = grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(skuld, vec![("Karin".to_string(), Ore(12_500))]);
 }

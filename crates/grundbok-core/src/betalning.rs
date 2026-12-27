@@ -191,6 +191,15 @@ pub async fn betala_kundfaktura(
     let Some(nr) = f.nummer else {
         return Err(Fel::regel("Fakturan är inte utfärdad ännu"));
     };
+    if let Some(ref f_datum_str) = f.datum {
+        let f_datum = NaiveDate::parse_from_str(f_datum_str, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt fakturadatum"))?;
+        if datum < f_datum {
+            return Err(Fel::regel(format!(
+                "Betalningsdatum ({datum}) kan inte vara före fakturadatum ({f_datum_str})"
+            )));
+        }
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(&mut *tx)
@@ -378,6 +387,15 @@ pub async fn bokfor_kundforlust(
     let Some(nr) = f.nummer else {
         return Err(Fel::regel("Fakturan är inte utfärdad ännu"));
     };
+    if let Some(ref f_datum_str) = f.datum {
+        let f_datum = NaiveDate::parse_from_str(f_datum_str, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt fakturadatum"))?;
+        if datum < f_datum {
+            return Err(Fel::regel(format!(
+                "Kundförlustdatum ({datum}) kan inte vara före fakturadatum ({f_datum_str})"
+            )));
+        }
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(&mut *tx)

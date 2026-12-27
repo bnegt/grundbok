@@ -436,3 +436,78 @@ async fn ai_discover_och_valj_leverantor() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn importera_granska_och_lista_bankrader_via_api() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Granska inklistrad text före sparande (?dry_run=true) -> sparar inget
+    let klistrad_req = serde_json::json!({
+        "format": "klistrad",
+        "innehall": "2025-04-10\tBankavgift\t-50,00\t950,00\n2025-04-12\tInbetalning\t1000,00\t1950,00"
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(klistrad_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["antal"], 2);
+
+    // 2. Importera CSV på riktigt
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "kontoutdrag.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-04-10;Bankavgift;-50,00\n2025-04-12;Kundbetalning;1250,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let imp_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(imp_body["nya"], 2);
+    assert_eq!(imp_body["dubbletter"], 0);
+
+    // 3. Lista bankrader med status=ny
+    let list = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let rader: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(rader.len(), 2);
+}

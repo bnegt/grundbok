@@ -205,6 +205,37 @@ pub async fn spara_bankimport(
     Ok((imp_id, nya, dubb))
 }
 
+/// Listar bankrader för ett företag (valfritt filtrerat på status: `"ny"`, `"bokford"`, `"ignorerad"`).
+pub async fn lista_bankrader(
+    db: &Db,
+    foretag_id: i64,
+    status: Option<&str>,
+) -> Result<Vec<Banktransaktion>> {
+    let rows: Vec<Banktransaktion> = if let Some(st) = status {
+        sqlx::query_as(
+            "SELECT t.* FROM banktransaktion t \
+             JOIN bankimport i ON i.id = t.imp_id \
+             WHERE i.foretag_id = ? AND t.status = ? \
+             ORDER BY t.datum DESC, t.id DESC",
+        )
+        .bind(foretag_id)
+        .bind(st)
+        .fetch_all(db.pool())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT t.* FROM banktransaktion t \
+             JOIN bankimport i ON i.id = t.imp_id \
+             WHERE i.foretag_id = ? \
+             ORDER BY t.datum DESC, t.id DESC",
+        )
+        .bind(foretag_id)
+        .fetch_all(db.pool())
+        .await?
+    };
+    Ok(rows)
+}
+
 /// Bokför en bankrad mot ett motkonto.
 pub async fn bokfor_bankrad(
     db: &Db,

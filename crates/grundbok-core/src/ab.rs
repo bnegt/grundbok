@@ -208,8 +208,12 @@ pub async fn bokfor_agarskuld(
     }
     // Kredit (minus) på 2893 = bolaget är skyldigt personen; debet (plus) = återbetalning.
     let ore_2893 = if slag == "aterbetalning" { belopp } else { -belopp };
-    let ver = tjanst::bokfor(
-        db,
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum,
@@ -237,12 +241,14 @@ pub async fn bokfor_agarskuld(
     .bind(namn.trim())
     .bind(slag)
     .bind(ore_2893.raw())
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let post: AgarskuldPost = sqlx::query_as("SELECT * FROM agarskuld WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+
+    tx.commit().await?;
     Ok((ver, post))
 }
 

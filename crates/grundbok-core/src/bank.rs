@@ -9,6 +9,7 @@ use sqlx::FromRow;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::FileStore;
+use crate::foretag::Rakenskapsar;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{Fel, Ore, Result};
 
@@ -270,6 +271,9 @@ pub async fn bokfor_bankrad(
 }
 
 /// Registrerar en bankavstämning (låst av BFL-trigger efter skapande).
+///
+/// Det bokförda saldot räknas alltid ut här. Skickar klienten med `vantat_bokfort` måste det
+/// stämma, så att en avstämning mot inaktuella siffror nekas i stället för att låsas.
 #[allow(clippy::too_many_arguments)]
 pub async fn skapa_avstamning(
     db: &Db,
@@ -278,26 +282,64 @@ pub async fn skapa_avstamning(
     konto: u16,
     datum: NaiveDate,
     bank_ore: Ore,
-    bokfort_ore: Ore,
+    vantat_bokfort: Option<Ore>,
     forklaring: &str,
 ) -> Result<Avstamning> {
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(ctx.id())
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if datum < ar.start_date()? || datum > ar.slut_date()? {
+        return Err(Fel::regel(format!("Datumet ska ligga i räkenskapsåret {}", ar.etikett())));
+    }
+
+    const SENASTE: &str = "SELECT COALESCE(MAX(id), 0) FROM verifikation";
+    let (fore,): (i64,) = sqlx::query_as(SENASTE).fetch_one(db.pool()).await?;
+    let ingaende = tjanst::ingaende(db, &ar).await?.get(&konto).copied().unwrap_or(Ore::ZERO);
+    let rorelse = tjanst::rorelser(db, ar.id, None, Some(datum), false).await?.get(&konto).copied().unwrap_or(Ore::ZERO);
+    let bokfort = ingaende + rorelse;
+
+    if vantat_bokfort.is_some_and(|v| v != bokfort) {
+        return Err(Fel::konflikt(format!(
+            "Bokfört saldo på {konto} per {datum} är {} kr. Hämta saldot på nytt och stäm av igen.",
+            bokfort.kr()
+        )));
+    }
+    let forklaring = forklaring.trim();
+    if bank_ore != bokfort && forklaring.is_empty() {
+        return Err(Fel::regel(format!(
+            "Det skiljer {} kr mot bokfört saldo {} kr. Rätta bokföringen, eller skriv vad skillnaden beror på.",
+            (bank_ore - bokfort).abs().kr(),
+            bokfort.kr()
+        )));
+    }
+
+    let mut tx = db.begin_write().await?;
+    // Saldot räknades utanför skrivlåset. Har något bokförts sedan dess gäller det kanske inte.
+    let (efter,): (i64,) = sqlx::query_as(SENASTE).fetch_one(&mut *tx).await?;
+    if efter != fore {
+        return Err(Fel::konflikt("Något bokfördes under tiden. Stäm av igen."));
+    }
     let res = sqlx::query(
         "INSERT INTO avstamning (foretag_id, ar_id, konto_id, datum, bank_ore, bokfort_ore, forklaring, skapad_av_id) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(ctx.id())
-    .bind(ar_id)
+    .bind(ar.id)
     .bind(i64::from(konto))
     .bind(datum.format("%Y-%m-%d").to_string())
     .bind(bank_ore.raw())
-    .bind(bokfort_ore.raw())
-    .bind(forklaring.trim())
+    .bind(bokfort.raw())
+    .bind(forklaring)
     .bind(ctx.actor.user_id)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
     let avst: Avstamning = sqlx::query_as("SELECT * FROM avstamning WHERE id = ?")
         .bind(res.last_insert_rowid())
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(avst)
 }

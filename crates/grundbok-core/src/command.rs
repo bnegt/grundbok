@@ -132,6 +132,10 @@ pub enum Command {
     Arsavslut {
         ar_id: i64,
     },
+    SattIngaendeBalans {
+        ar_id: i64,
+        rader: Vec<NyRad>,
+    },
     ImporteraSie4 {
         innehall: String,
     },
@@ -258,6 +262,7 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
             Self::ImporteraSie4 { .. } => "importera_sie4",
             Self::ForeslaVerifikation { .. } => "foresla_verifikation",
             Self::GodkannForslag { .. } => "godkann_forslag",
@@ -305,6 +310,7 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
             CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Importera verifikationer från SIE 4-fil" },
             CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
             CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Godkänn och bokför ett väntande förslag" },
@@ -530,6 +536,14 @@ pub async fn execute(
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::SattIngaendeBalans { ar_id, rader } => {
+            let poster: Vec<(u16, Ore)> = rader.into_iter().map(|r| (r.konto, r.ore)).collect();
+            if dry_run {
+                serde_json::to_value(foretag::provkor_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+            } else {
+                serde_json::to_value(foretag::satt_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+            }
         }
         Command::ImporteraSie4 { innehall } => {
             let antal = sie::importera(db, ctx, &innehall).await?;

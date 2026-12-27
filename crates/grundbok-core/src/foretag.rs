@@ -684,7 +684,7 @@ pub struct UppdateraForetag {
 }
 
 /// De fält som skiljer sig, som `{"falt": [gammalt, nytt]}`.
-fn andrade_falt<T: Serialize>(fore: &T, efter: &T) -> Result<serde_json::Value> {
+pub(crate) fn andrade_falt<T: Serialize>(fore: &T, efter: &T) -> Result<serde_json::Value> {
     let (fore, efter) = (serde_json::to_value(fore)?, serde_json::to_value(efter)?);
     let mut ut = serde_json::Map::new();
     for (namn, nytt) in efter.as_object().into_iter().flatten() {

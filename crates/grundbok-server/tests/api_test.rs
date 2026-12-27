@@ -1068,6 +1068,113 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
 }
 
 #[tokio::test]
+async fn avyttra_och_utrangera_inventarie_med_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value, dry_run: bool| {
+        let app = app.clone();
+        let token = token.clone();
+        let uri = if dry_run {
+            format!("/api/v1/companies/{fid}/commands?dry_run=true")
+        } else {
+            format!("/api/v1/companies/{fid}/commands")
+        };
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Registrera två inventarier
+    let (st, i1) = post_cmd(
+        serde_json::json!({
+            "command": "skapa_inventarie",
+            "payload": { "namn": "Maskin A", "konto": 1220, "anskaffad": "2025-01-15", "anskaffning_ore": 1000000 }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv1_id = i1["result"]["id"].as_i64().unwrap();
+
+    let (st, i2) = post_cmd(
+        serde_json::json!({
+            "command": "skapa_inventarie",
+            "payload": { "namn": "Skrotad dator", "konto": 1250, "anskaffad": "2025-02-01", "anskaffning_ore": 500000 }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv2_id = i2["result"]["id"].as_i64().unwrap();
+
+    // 2. Provkör försäljning med vinst (12 000 kr exkl. moms + 3 000 kr moms)
+    let salj_cmd = serde_json::json!({
+        "command": "avyttra_inventarie",
+        "payload": {
+            "inventarie_id": inv1_id,
+            "slag": "sald",
+            "datum": "2025-06-15",
+            "ersattning_ore": 1200000,
+            "moms_ore": 300000,
+            "motpart": "Köpare AB"
+        }
+    });
+    let (st, dry) = post_cmd(salj_cmd.clone(), true).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dry["dry_run"], true);
+
+    // 3. Bokför försäljningen. I enskild firma minskar ersättningen inventariernas gemensamma värde
+    let (st, res) = post_cmd(salj_cmd.clone(), false).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["inventarie"]["avgang"], "sald");
+    assert_eq!(res["result"]["inventarie"]["ersattning_ore"], 1200000);
+    let rader = res["result"]["verifikation"]["rader"].as_array().unwrap();
+    let belopp = |konto: i64| rader.iter().find(|r| r["konto_id"] == konto).map(|r| r["ore"].as_i64().unwrap());
+    assert_eq!((belopp(1930), belopp(2611), belopp(1220)), (Some(1500000), Some(-300000), Some(-1200000)));
+    assert_eq!(rader.len(), 3, "ingen vinst eller förlust");
+
+    // 4. Sälja samma inventarie igen -> 409 Conflict
+    let (st, _) = post_cmd(salj_cmd, false).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 5. Utrangera inventarie 2 -> bara markerad, värdet dras av genom årets avskrivning
+    let (st, utr) = post_cmd(
+        serde_json::json!({
+            "command": "avyttra_inventarie",
+            "payload": { "inventarie_id": inv2_id, "slag": "utrangerad", "datum": "2025-07-01" }
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(utr["result"]["inventarie"]["avgang"], "utrangerad");
+    assert!(utr["result"]["verifikation"].is_null());
+
+    // 6. Ångra utrangeringen
+    let angra = serde_json::json!({ "command": "angra_avyttring", "payload": { "inventarie_id": inv2_id } });
+    let (st, res) = post_cmd(angra, false).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["avgang"], "");
+}
+
+#[tokio::test]
 async fn hamta_verifikation_med_rader_rattelse_huvudbok_och_filter() {
     let (app, fid, token, _dir) = test_app().await;
 
@@ -1690,7 +1797,7 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 4. Stäm av bank 1930 per 2025-12-31 och stäng året
+    // 4. Stäm av bank 1930 per 2025-12-31, redovisa momsen och stäng året
     let (st, _) = post_cmd(serde_json::json!({
         "command": "skapa_avstamning",
         "payload": {
@@ -1699,6 +1806,13 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
             "datum": "2025-12-31",
             "bank_ore": -10000
         }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "bokfor_momsperiod",
+        "payload": { "start": "2025-01-01", "slut": "2025-12-31" }
     }))
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -1801,4 +1915,400 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(d2["result"]["version"], 2);
+}
+
+#[tokio::test]
+async fn uppdatera_kund_och_andra_ta_bort_fakturautkast_men_lasa_utfardad() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Skapa kund med postnr, epost och land
+    let (st, k_res) = post_cmd(serde_json::json!({
+        "command": "skapa_kund",
+        "payload": {
+            "namn": "Nordisk Kund AB",
+            "adress": "Kungsgatan 1",
+            "postnr": "11143",
+            "ort": "Stockholm",
+            "land": "SE",
+            "epost": "ekonomi@example.com"
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let kund_id = k_res["result"]["id"].as_i64().unwrap();
+    assert_eq!(k_res["result"]["postnr"], "11143");
+    assert_eq!(k_res["result"]["epost"], "ekonomi@example.com");
+
+    // 2. Uppdatera kunden
+    let (st, ku_res) = post_cmd(serde_json::json!({
+        "command": "uppdatera_kund",
+        "payload": {
+            "kund_id": kund_id,
+            "ort": "Malmö",
+            "postnr": "21118",
+            "epost": "faktura@example.com"
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ku_res["result"]["ort"], "Malmö");
+    assert_eq!(ku_res["result"]["postnr"], "21118");
+
+    // 3. Skapa två fakturautkast
+    let (st, f1_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Rad 1", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 10000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f1_id = f1_res["result"]["id"].as_i64().unwrap();
+
+    let (st, f2_res) = post_cmd(serde_json::json!({
+        "command": "skapa_faktura_utkast",
+        "payload": {
+            "kund_id": kund_id,
+            "rader": [{ "beskrivning": "Tillfällig", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 5000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f2_id = f2_res["result"]["id"].as_i64().unwrap();
+
+    // 4. Ändra utkast 1 och ta bort utkast 2
+    let (st, fu_res) = post_cmd(serde_json::json!({
+        "command": "uppdatera_faktura_utkast",
+        "payload": {
+            "faktura_id": f1_id,
+            "betalningsvillkor": 15,
+            "meddelande": "Uppdaterad text",
+            "rader": [{ "beskrivning": "Ny rad", "antal_tusendelar": 2000, "enhet": "tim", "apris_ore": 50000, "momssats": 25 }]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(fu_res["result"]["betalningsvillkor"], 15);
+    assert_eq!(fu_res["result"]["meddelande"], "Uppdaterad text");
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "ta_bort_faktura_utkast",
+        "payload": { "faktura_id": f2_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Utfärda faktura 1 -> därefter måste både ändring och borttagning nekas (400)
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "utfarda_faktura",
+        "payload": { "faktura_id": f1_id, "datum": "2025-04-01" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "uppdatera_faktura_utkast",
+        "payload": { "faktura_id": f1_id, "meddelande": "Försök ändra" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "ta_bort_faktura_utkast",
+        "payload": { "faktura_id": f1_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ignorera_aterstall_bankrad_och_angra_bankimport() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Importera 2 bankrader
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "felkonto.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-01;Avgift;-50,00\n2025-05-02;Inbetalning;500,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let imp_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let imp_id = imp_json["import_id"].as_i64().unwrap();
+
+    // 2. Hämta bankrader
+    let list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rader: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(rader.len(), 2);
+    let rad_id = rader[0]["id"].as_i64().unwrap();
+
+    // 3. Hoppa över och ta tillbaka bankrad
+    let (st, ign) = post_cmd(serde_json::json!({
+        "command": "ignorera_bankrad",
+        "payload": { "bankrad_id": rad_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ign["result"]["status"], "ignorerad");
+
+    let (st, back) = post_cmd(serde_json::json!({
+        "command": "aterstall_bankrad",
+        "payload": { "bankrad_id": rad_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(back["result"]["status"], "ny");
+
+    // 4. Ångra hela importen (ingen rad bokförd) -> 2 borttagna rader
+    let (st, undo) = post_cmd(serde_json::json!({
+        "command": "angra_bankimport",
+        "payload": { "import_id": imp_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(undo["result"]["borttagna_rader"], 2);
+
+    // 5. Importera igen, bokför en rad -> ångra importen måste nekas (409 Conflict)
+    let imp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp2.status(), StatusCode::OK);
+    let imp2_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp2.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let imp2_id = imp2_json["import_id"].as_i64().unwrap();
+
+    let list2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rader2: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list2.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let rad2_id = rader2[0]["id"].as_i64().unwrap();
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "bokfor_bankrad",
+        "payload": { "bankrad_id": rad2_id, "motkonto": 6570, "motpart": "Banken" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "angra_bankimport",
+        "payload": { "import_id": imp2_id }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
+    use tokio_stream::StreamExt;
+
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Importera bankrader -> skickar bank_importerad på SSE-bussen
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "sse.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-01;Avgift;-50,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+
+    // 2. Ett nummer från före en omstart eller utanför bufferten -> klienten ska läsa om
+    let sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut strom = sse.into_body().into_data_stream();
+    let mut nasta = async || {
+        let bit = tokio::time::timeout(std::time::Duration::from_secs(2), strom.next()).await;
+        String::from_utf8_lossy(&bit.expect("timeout").expect("tom ström").expect("fel i strömmen")).into_owned()
+    };
+    assert!(nasta().await.contains("event: resync"));
+
+    // 3. En ny import kommer i strömmen med ett nummer, och återupptagning från numret före ger samma händelse
+    let igen = serde_json::json!({
+        "format": "csv", "filnamn": "sse2.csv", "konto": 1930, "delimiter": ";",
+        "datum_col": 0, "text_col": 1, "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-05-02;Avgift;-60,00\n"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/companies/{fid}/bank/import"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-actor-id", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(igen.to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    let text = nasta().await;
+    assert!(text.contains("event: bank_importerad"), "{text}");
+    let id: u64 = text.lines().find_map(|r| r.strip_prefix("id: ")).unwrap().trim().parse().unwrap();
+    let sse = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("last-event-id", (id - 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bit = tokio::time::timeout(std::time::Duration::from_secs(2), sse.into_body().into_data_stream().next()).await;
+    let text = String::from_utf8_lossy(&bit.unwrap().unwrap().unwrap()).into_owned();
+    assert!(text.contains("event: bank_importerad") && text.contains(&format!("id: {id}")), "{text}");
+}
+
+#[tokio::test]
+async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/ai/discover"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::HOST, "127.0.0.1:8100")
+                .header("x-forwarded-host", "bokforing.local:9200")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let args = body["agent_mcp"]["claude"]["mcpServers"]["grundbok"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(args[1], "https://bokforing.local:9200");
 }

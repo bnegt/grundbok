@@ -200,6 +200,284 @@ pub async fn skapa_utkast(
     Ok(f)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UppdateraKund {
+    pub namn: Option<String>,
+    pub orgnr: Option<String>,
+    pub momsregnr: Option<String>,
+    pub referens: Option<String>,
+    pub adress: Option<String>,
+    pub postnr: Option<String>,
+    pub ort: Option<String>,
+    pub land: Option<String>,
+    pub epost: Option<String>,
+    pub betalningsvillkor: Option<i64>,
+    pub aktiv: Option<bool>,
+}
+
+/// Uppdaterar en befintlig kund och loggar ändringen.
+pub async fn uppdatera_kund(
+    db: &Db,
+    ctx: &ForetagCtx,
+    kund_id: i64,
+    andring: &UppdateraKund,
+) -> Result<Kund> {
+    if let Some(ref n) = andring.namn {
+        if n.trim().is_empty() {
+            return Err(Fel::regel("Kundens namn får inte vara tomt"));
+        }
+    }
+    if let Some(v) = andring.betalningsvillkor {
+        if v < 0 {
+            return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
+        }
+    }
+
+    let mut tx = db.begin_write().await?;
+    let fore: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
+        .bind(kund_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
+
+    let namn = andring.namn.as_deref().map(str::trim).unwrap_or(&fore.namn);
+    let orgnr = andring.orgnr.as_deref().map(str::trim).unwrap_or(&fore.orgnr);
+    let momsregnr = andring.momsregnr.as_deref().map(str::trim).unwrap_or(&fore.momsregnr);
+    let referens = andring.referens.as_deref().map(str::trim).unwrap_or(&fore.referens);
+    let adress = andring.adress.as_deref().map(str::trim).unwrap_or(&fore.adress);
+    let postnr = andring.postnr.as_deref().map(str::trim).unwrap_or(&fore.postnr);
+    let ort = andring.ort.as_deref().map(str::trim).unwrap_or(&fore.ort);
+    let land = andring.land.as_deref().map(str::trim).unwrap_or(&fore.land);
+    let epost = andring.epost.as_deref().map(str::trim).unwrap_or(&fore.epost);
+    let betalningsvillkor = andring.betalningsvillkor.or(fore.betalningsvillkor);
+    let aktiv = andring.aktiv.unwrap_or(fore.aktiv);
+
+    sqlx::query(
+        "UPDATE kund SET \
+         namn = ?, orgnr = ?, momsregnr = ?, referens = ?, adress = ?, \
+         postnr = ?, ort = ?, land = ?, epost = ?, betalningsvillkor = ?, aktiv = ? \
+         WHERE id = ?",
+    )
+    .bind(namn)
+    .bind(orgnr)
+    .bind(momsregnr)
+    .bind(referens)
+    .bind(adress)
+    .bind(postnr)
+    .bind(ort)
+    .bind(land)
+    .bind(epost)
+    .bind(betalningsvillkor)
+    .bind(aktiv)
+    .bind(fore.id)
+    .execute(&mut *tx)
+    .await?;
+
+    let uppd: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+        .bind(fore.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let diff = crate::foretag::andrade_falt(&fore, &uppd)?;
+    Db::logga_andring(&mut tx, ctx, "Kund", uppd.id, "andrad", &uppd.namn, &diff).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UppdateraFakturaUtkast {
+    pub kund_id: Option<i64>,
+    pub betalningsvillkor: Option<i64>,
+    pub er_referens: Option<String>,
+    pub meddelande: Option<String>,
+    pub momsfritt: Option<String>,
+    pub momstext: Option<String>,
+    pub rader: Option<Vec<NyFakturaRad>>,
+}
+
+/// Ändrar ett fakturautkast (huvud och/eller rader). Utfärdade fakturor är låsta och nekas.
+pub async fn uppdatera_utkast(
+    db: &Db,
+    ctx: &ForetagCtx,
+    faktura_id: i64,
+    andring: &UppdateraFakturaUtkast,
+) -> Result<Faktura> {
+    if let Some(ref rader) = andring.rader {
+        if rader.is_empty() {
+            return Err(Fel::regel("Lägg till minst en fakturarad"));
+        }
+    }
+    if let Some(v) = andring.betalningsvillkor {
+        if v < 0 {
+            return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
+        }
+    }
+
+    let mut tx = db.begin_write().await?;
+    let fore: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
+        .bind(faktura_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    if fore.nummer.is_some() {
+        return Err(Fel::regel(
+            "En utfärdad faktura kan inte ändras. Skapa en kreditfaktura i stället.",
+        ));
+    }
+
+    let kund_id = match andring.kund_id {
+        Some(kid) => {
+            let finns: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM kund WHERE id = ? AND foretag_id = ?")
+                    .bind(kid)
+                    .bind(ctx.id())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if finns.is_none() {
+                return Err(Fel::saknas("Kunden finns inte"));
+            }
+            kid
+        }
+        None => fore.kund_id,
+    };
+    let betalningsvillkor = andring.betalningsvillkor.unwrap_or(fore.betalningsvillkor);
+    let er_referens = andring
+        .er_referens
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&fore.er_referens);
+    let meddelande = andring
+        .meddelande
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&fore.meddelande);
+    let momsfritt = andring
+        .momsfritt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&fore.momsfritt);
+    let momstext = andring
+        .momstext
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&fore.momstext);
+
+    sqlx::query(
+        "UPDATE faktura SET \
+         kund_id = ?, betalningsvillkor = ?, er_referens = ?, meddelande = ?, momsfritt = ?, momstext = ? \
+         WHERE id = ?",
+    )
+    .bind(kund_id)
+    .bind(betalningsvillkor)
+    .bind(er_referens)
+    .bind(meddelande)
+    .bind(momsfritt)
+    .bind(momstext)
+    .bind(fore.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(ref rader) = andring.rader {
+        sqlx::query("DELETE FROM fakturarad WHERE faktura_id = ?")
+            .bind(fore.id)
+            .execute(&mut *tx)
+            .await?;
+        for r in rader {
+            sqlx::query(
+                "INSERT INTO fakturarad (faktura_id, extern_artikel_ref, beskrivning, antal_tusendelar, enhet, apris_ore, momssats) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(fore.id)
+            .bind(&r.extern_artikel_ref)
+            .bind(r.beskrivning.trim())
+            .bind(r.antal_tusendelar)
+            .bind(r.enhet.trim())
+            .bind(r.apris_ore)
+            .bind(i64::from(r.momssats))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    let uppd: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ?")
+        .bind(fore.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut diff = crate::foretag::andrade_falt(&fore, &uppd)?;
+    if let Some(rader) = &andring.rader {
+        diff["nya_rader"] = serde_json::to_value(rader)?;
+    }
+    Db::logga_andring(&mut tx, ctx, "Faktura", uppd.id, "andrad", "Fakturautkast", &diff).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Tar bort ett fakturautkast. Utfärdade fakturor är låsta och nekas.
+pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Result<()> {
+    let mut tx = db.begin_write().await?;
+    let fore: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
+        .bind(faktura_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    if fore.nummer.is_some() {
+        return Err(Fel::regel("En utfärdad faktura kan inte tas bort."));
+    }
+
+    sqlx::query("DELETE FROM faktura WHERE id = ?")
+        .bind(fore.id)
+        .execute(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Faktura",
+        fore.id,
+        "bort",
+        "Fakturautkast",
+        &serde_json::json!({ "faktura_id": fore.id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Säljarens och köparens uppgifter som de är när fakturan eller dokumentet får sitt nummer.
+pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "foretag": {
+            "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr,
+            "adress": foretag.adress, "postnr": foretag.postnr, "ort": foretag.ort, "sate": foretag.sate,
+            "epost": foretag.epost, "telefon": foretag.telefon, "f_skatt": foretag.f_skatt,
+            "bankgiro": foretag.bankgiro, "plusgiro": foretag.plusgiro, "swish": foretag.swish, "iban": foretag.iban,
+        },
+        "kund": kund,
+    }))
+}
+
+/// Uppgifterna att skriva ut: de sparade i `kopia` när de finns, annars dagens. En utfärdad faktura ändras
+/// därför inte när kunden eller företaget byter adress.
+pub fn uppgifter_vid_utfardandet(foretag: Foretag, kund: Kund, kopia: Option<&str>) -> (Foretag, Kund) {
+    fn med_sparade<T: Serialize + serde::de::DeserializeOwned>(nu: T, sparade: &serde_json::Value) -> T {
+        let Ok(mut v) = serde_json::to_value(&nu) else { return nu };
+        // Äldre kopior saknar postnumret. Då används dagens adress hel, i stället för en blandning.
+        let hel_adress = sparade.get("postnr").is_some();
+        for (namn, varde) in sparade.as_object().into_iter().flatten() {
+            if !hel_adress && matches!(namn.as_str(), "adress" | "ort") {
+                continue;
+            }
+            if let Some(plats) = v.get_mut(namn).filter(|p| std::mem::discriminant(*p) == std::mem::discriminant(varde)) {
+                *plats = varde.clone();
+            }
+        }
+        serde_json::from_value(v).unwrap_or(nu)
+    }
+    let sparat: serde_json::Value = kopia.and_then(|k| serde_json::from_str(k).ok()).unwrap_or_default();
+    (med_sparade(foretag, &sparat["foretag"]), med_sparade(kund, &sparat["kund"]))
+}
+
 /// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510
 /// vid faktureringsmetoden – allt inom en enda atomär skrivtransaktion.
 pub async fn utfarda(
@@ -247,10 +525,7 @@ pub async fn utfarda(
         .await?;
 
     let forfallodatum = datum + Duration::days(f.betalningsvillkor);
-    let kopia = serde_json::json!({
-        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
-        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort }
-    });
+    let kopia = parternas_uppgifter(&foretag, &kund)?;
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(
@@ -484,11 +759,8 @@ pub async fn kreditera(
         .await?;
 
     let forfallodatum = datum + Duration::days(orig.betalningsvillkor);
-    let kopia = serde_json::json!({
-        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
-        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort },
-        "krediterar_nummer": orig_nr
-    });
+    let mut kopia = parternas_uppgifter(&foretag, &kund)?;
+    kopia["krediterar_nummer"] = orig_nr.into();
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(

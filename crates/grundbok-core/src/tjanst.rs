@@ -422,6 +422,8 @@ pub(crate) async fn ratta_tx(
         ));
     }
 
+    crate::inventarier::aterstall_vid_rattelse(tx, ctx, ver.id, ratt_datum, nya_rader.is_some()).await?;
+
     let gamla_rader: Vec<VerifikationRad> =
         sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id")
             .bind(ver.id)

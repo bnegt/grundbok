@@ -487,3 +487,42 @@ async fn betalning_och_kundforlust_nekas_fore_fakturadatum() {
         .unwrap();
     assert_eq!(saldo(&m, 1510).await, 0);
 }
+
+#[tokio::test]
+async fn leverantorsreskontra_historiskt_datum_efter_betalning() {
+    let m = miljo(Metod::Faktura).await;
+    let u = underlag::spara(&m.db, &m.store, &m.ctx, "lev_hist.pdf", "application/pdf", b"%PDF-1.4 h")
+        .await
+        .unwrap();
+    underlag::bokfor_underlag(
+        &m.db,
+        &m.ctx,
+        u.id,
+        d(3, 1),
+        "Lev AB",
+        "Konsult",
+        6540,
+        Ore(125_000),
+        Ore(25_000),
+        Some(2440),
+    )
+    .await
+    .unwrap();
+
+    // Betala fakturan 15 april (status blir 'bokford')
+    betala_leverantorsfaktura(&m.db, &m.ctx, u.id, d(4, 15), Ore(125_000), None, None, true, None)
+        .await
+        .unwrap();
+
+    // Per 31 mars ska fakturan fortfarande synas som öppen (1 250 kr) och stämma mot 2440
+    let per_mars = reskontra::poster(&m.db, m.ctx.id(), "lev", d(3, 31)).await.unwrap();
+    assert_eq!(per_mars.len(), 1);
+    assert_eq!(per_mars[0].ore, Ore(125_000));
+    let avst_mars = reskontra::avstamning(&m.db, m.ctx.id(), d(3, 31)).await.unwrap();
+    let lev_avst = avst_mars.iter().find(|a| a.konto == 2440).unwrap();
+    assert_eq!(lev_avst.skillnad, Ore::ZERO);
+
+    // Per 30 april är fakturan betald och reskontran tom
+    let per_april = reskontra::poster(&m.db, m.ctx.id(), "lev", d(4, 30)).await.unwrap();
+    assert!(per_april.is_empty());
+}

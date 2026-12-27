@@ -526,3 +526,98 @@ async fn leverantorsreskontra_historiskt_datum_efter_betalning() {
     let per_april = reskontra::poster(&m.db, m.ctx.id(), "lev", d(4, 30)).await.unwrap();
     assert!(per_april.is_empty());
 }
+
+/// Leverantörsfaktura på 1 000 kr + 250 kr moms som väntar på betalning.
+async fn obetald_levfaktura(m: &Miljo, datum: NaiveDate) -> i64 {
+    let innehall = format!("%PDF-1.4 {datum}");
+    let u = underlag::spara(&m.db, &m.store, &m.ctx, "lev.pdf", "application/pdf", innehall.as_bytes()).await.unwrap();
+    let uppgifter = underlag::UnderlagUppgifter {
+        datum: Some(datum),
+        leverantor: Some("Leverantören AB".into()),
+        total_ore: Some(Ore(125_000)),
+        moms_ore: Some(Ore(25_000)),
+        konto: Some(6540),
+        obetald: Some(true),
+        ..Default::default()
+    };
+    underlag::spara_uppgifter(&m.db, &m.ctx, u.id, &uppgifter).await.unwrap();
+    u.id
+}
+
+async fn betala_lev(m: &Miljo, id: i64, datum: NaiveDate, ore: i64) {
+    betala_leverantorsfaktura(&m.db, &m.ctx, id, datum, Ore(ore), None, None, false, Some(6540)).await.unwrap();
+}
+
+/// Beloppen i leverantörsreskontran per en viss dag.
+async fn lev_per(m: &Miljo, dag: NaiveDate) -> Vec<i64> {
+    reskontra::poster(&m.db, m.ctx.id(), "lev", dag).await.unwrap().iter().map(|p| p.ore.raw()).collect()
+}
+
+#[tokio::test]
+async fn leverantorsreskontra_historiskt_datum_vid_kontantmetoden() {
+    let m = miljo(Metod::Kontant).await;
+    let id = obetald_levfaktura(&m, d(3, 1)).await;
+    assert_eq!(lev_per(&m, d(3, 31)).await, [125_000]);
+    betala_lev(&m, id, d(4, 15), 125_000).await;
+    assert_eq!(lev_per(&m, d(2, 28)).await, [0; 0], "fakturan fanns inte än");
+    assert_eq!(lev_per(&m, d(3, 31)).await, [125_000], "var obetald då");
+    assert_eq!(lev_per(&m, d(4, 14)).await, [125_000]);
+    assert_eq!(lev_per(&m, d(4, 15)).await, [0; 0], "betald");
+    let avstamning = reskontra::avstamning(&m.db, m.ctx.id(), d(3, 31)).await.unwrap();
+    assert!(avstamning.iter().all(|a| a.skillnad.is_zero()), "skulden är inte bokförd på 2440");
+}
+
+#[tokio::test]
+async fn leverantorsreskontra_bakat_med_delbetalningar_vid_kontantmetoden() {
+    let m = miljo(Metod::Kontant).await;
+    let id = obetald_levfaktura(&m, d(3, 1)).await;
+    betala_lev(&m, id, d(3, 20), 50_000).await;
+    betala_lev(&m, id, d(4, 15), 75_000).await;
+    assert_eq!(lev_per(&m, d(3, 10)).await, [125_000]);
+    assert_eq!(lev_per(&m, d(3, 31)).await, [75_000]);
+    assert_eq!(lev_per(&m, d(4, 30)).await, [0; 0]);
+
+    // Betald samma dag som den är daterad: aldrig en skuld
+    let direkt = obetald_levfaktura(&m, d(5, 2)).await;
+    betala_lev(&m, direkt, d(5, 2), 125_000).await;
+    assert_eq!(lev_per(&m, d(5, 2)).await, [0; 0]);
+}
+
+#[tokio::test]
+async fn leverantorsreskontra_per_bokslutsdagen_ar_samma_fore_och_efter_bokslutsposterna() {
+    let m = miljo(Metod::Kontant).await;
+    let id = obetald_levfaktura(&m, d(12, 1)).await;
+    let januari = |dag| NaiveDate::from_ymd_opt(2026, 1, dag).unwrap();
+    // Året skapas av första verifikationen
+    tjanst::bokfor(
+        &m.db,
+        &m.ctx,
+        &NyVerifikation {
+            datum: d(12, 5),
+            text: "Insättning".into(),
+            motpart: "Ägaren".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: vec![NyRad { konto: 1930, ore: Ore(100) }, NyRad { konto: 2893, ore: Ore(-100) }],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    betala_lev(&m, id, januari(15), 125_000).await;
+    assert_eq!(lev_per(&m, d(12, 31)).await, [125_000]);
+
+    let (ar,): (i64,) = sqlx::query_as("SELECT id FROM rakenskapsar WHERE slut = '2025-12-31'")
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    grundbok_core::bokslut::bokfor_bokslutsfordringar(&m.db, &m.ctx, ar).await.unwrap();
+    assert_eq!(lev_per(&m, d(12, 31)).await, [125_000]);
+    assert_eq!(lev_per(&m, januari(14)).await, [125_000]);
+    assert_eq!(lev_per(&m, januari(31)).await, [0; 0]);
+    for dag in [d(12, 31), januari(31)] {
+        let avstamning = reskontra::avstamning(&m.db, m.ctx.id(), dag).await.unwrap();
+        assert!(avstamning.iter().all(|a| a.skillnad.is_zero()), "{dag}");
+    }
+}

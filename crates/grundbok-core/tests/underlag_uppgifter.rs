@@ -1,5 +1,7 @@
 //! Spara kvittouppgifter, bilagor och kvitton som kommer efter att köpet bokförts från banken.
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use grundbok_core::betalning::betala_leverantorsfaktura;
 use grundbok_core::foretag::{self, NyttForetag};
@@ -236,4 +238,120 @@ async fn bara_kop_kan_kompletteras() {
     let k = underlag::komplettera(&m.db, &m.ctx, id, klart.verifikation.id, None).await.unwrap();
     assert!(k.ny.is_none());
     assert_eq!(m.status(id).await, "bokford");
+}
+
+/// Saldot på alla konton som inte är noll.
+async fn saldon(m: &Miljo) -> BTreeMap<i64, i64> {
+    let rader: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT konto_id, SUM(ore) FROM verifikationrad GROUP BY konto_id HAVING SUM(ore) <> 0")
+            .fetch_all(m.db.pool())
+            .await
+            .unwrap();
+    rader.into_iter().collect()
+}
+
+async fn ruta(m: &Miljo, nr: &str) -> i64 {
+    *tjanst::momsrutor(&m.db, m.ctx.id(), d(1, 1), d(12, 31)).await.unwrap().get(nr).unwrap_or(&0)
+}
+
+async fn boka_omvand(m: &Miljo, slag: &str, konto: u16, total: i64, mot: Option<u16>) -> grundbok_core::Result<i64> {
+    let id = m.ladda_upp(format!("%PDF-1.4 {slag} {konto} {total}").as_bytes()).await;
+    m.spara(id, UnderlagUppgifter { omvand: Some(slag.into()), ..Default::default() }).await?;
+    underlag::provkor_bokfor_underlag(&m.db, &m.ctx, id, d(2, 3), "Example", "Köp", konto, Ore(total), Ore(0), mot).await?;
+    assert!(saldon(m).await.is_empty(), "provkörningen får inte spara något");
+    underlag::bokfor_underlag(&m.db, &m.ctx, id, d(2, 3), "Example", "Köp", konto, Ore(total), Ore(0), mot).await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn omvand_moms_ger_ratt_konton_och_rutor() {
+    for (slag, inkop, ingaende, nr) in
+        [("eu_tjanst", 4535, 2645, "21"), ("utanfor_eu_tjanst", 4531, 2645, "22"), ("eu_vara", 4515, 2645, "20"), ("bygg", 4425, 2647, "24")]
+    {
+        let m = miljo(Metod::Kontant, true).await;
+        boka_omvand(&m, slag, 5420, 10_000, None).await.unwrap();
+        let vantat = BTreeMap::from([(5420, 10_000), (inkop, 10_000), (4598, -10_000), (2614, -2_500), (ingaende, 2_500), (1930, -10_000)]);
+        assert_eq!(saldon(&m).await, vantat, "{slag}");
+        for (r, kr) in [(nr, 100), ("30", 25), ("48", 25), ("49", 0)] {
+            assert_eq!(ruta(&m, r).await, kr, "{slag} ruta {r}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn omvand_moms_direkt_pa_inkopskontot_raknas_en_gang_i_rutan() {
+    let m = miljo(Metod::Kontant, true).await;
+    boka_omvand(&m, "eu_tjanst", 4535, 10_000, None).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(4535, 10_000), (2614, -2_500), (2645, 2_500), (1930, -10_000)]));
+    assert_eq!(ruta(&m, "21").await, 100);
+}
+
+#[tokio::test]
+async fn omvand_moms_mot_leverantorsskuld_bokfors_bara_en_gang() {
+    let m = miljo(Metod::Faktura, true).await;
+    let id = boka_omvand(&m, "eu_tjanst", 5420, 10_000, Some(2440)).await.unwrap();
+    betala_leverantorsfaktura(&m.db, &m.ctx, id, d(3, 1), Ore(10_000), None, None, false, None).await.unwrap();
+    assert_eq!((m.saldo(2440).await, m.saldo(1930).await), (0, -10_000));
+    assert_eq!((m.saldo(2614).await, m.saldo(2645).await, ruta(&m, "21").await), (-2_500, 2_500, 100));
+}
+
+async fn obetald_omvand(m: &Miljo) -> i64 {
+    let id = m.ladda_upp(b"%PDF-1.4 obetald").await;
+    let nya = UnderlagUppgifter {
+        total_ore: Some(Ore(10_001)),
+        moms_ore: Some(Ore(0)),
+        konto: Some(5420),
+        omvand: Some("eu_tjanst".into()),
+        obetald: Some(true),
+        ..kop()
+    };
+    m.spara(id, nya).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn omvand_moms_vid_delbetalning_blir_ratt_pa_oret() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = obetald_omvand(&m).await;
+    for (dag, ore) in [(1, 3_333), (2, 3_333), (3, 3_335)] {
+        betala_leverantorsfaktura(&m.db, &m.ctx, id, d(3, dag), Ore(ore), None, None, false, None).await.unwrap();
+    }
+    let vantat = BTreeMap::from([(5420, 10_001), (4535, 10_001), (4598, -10_001), (2614, -2_500), (2645, 2_500), (1930, -10_001)]);
+    assert_eq!(saldon(&m).await, vantat);
+    assert_eq!(m.status(id).await, "bokford");
+}
+
+#[tokio::test]
+async fn omvand_moms_i_bokslutsposterna() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = obetald_omvand(&m).await;
+    betala_leverantorsfaktura(&m.db, &m.ctx, id, d(3, 1), Ore(3_333), None, None, false, None).await.unwrap();
+    let (ar_id,): (i64,) = sqlx::query_as("SELECT id FROM rakenskapsar").fetch_one(m.db.pool()).await.unwrap();
+    bokslut::bokfor_bokslutsfordringar(&m.db, &m.ctx, ar_id).await.unwrap();
+    let vantat =
+        BTreeMap::from([(5420, 10_001), (4535, 10_001), (4598, -10_001), (2614, -2_500), (2645, 2_500), (1930, -3_333), (2440, -6_668)]);
+    assert_eq!(saldon(&m).await, vantat);
+}
+
+#[tokio::test]
+async fn omvand_moms_nekar_fel_uppgifter() {
+    let m = miljo(Metod::Kontant, true).await;
+    let id = m.ladda_upp(b"%PDF-1.4 fel").await;
+    m.spara(id, kop()).await.unwrap();
+    let omvand = |s: &str| UnderlagUppgifter { omvand: Some(s.into()), ..Default::default() };
+    assert!(m.spara(id, omvand("eu_tjanst")).await.is_err(), "avläst moms och omvänd moms samtidigt");
+    assert!(m.spara(id, omvand("hittepa")).await.is_err());
+    m.spara(id, UnderlagUppgifter { moms_ore: Some(Ore(0)), ..omvand("eu_tjanst") }).await.unwrap();
+    let boka = |konto, moms| underlag::bokfor_underlag(&m.db, &m.ctx, id, d(2, 3), "Example", "Köp", konto, Ore(10_000), Ore(moms), None);
+    assert!(boka(5420, 2_000).await.is_err(), "moms på fakturan");
+    assert!(boka(4531, 0).await.is_err(), "kontot hör till en annan ruta");
+    assert_eq!(m.antal_ver().await, 0);
+    assert_eq!(m.spara(id, omvand("")).await.unwrap().omvand, "");
+}
+
+#[tokio::test]
+async fn utan_momsregistrering_bokfors_bara_kostnaden() {
+    let m = miljo(Metod::Kontant, false).await;
+    boka_omvand(&m, "eu_tjanst", 5420, 10_000, None).await.unwrap();
+    assert_eq!(saldon(&m).await, BTreeMap::from([(5420, 10_000), (1930, -10_000)]));
 }

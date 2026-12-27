@@ -16,6 +16,8 @@ pub const LEVSKULD: u16 = 2440;
 pub const EGEN_INSATTNING: u16 = 2018;
 pub const EGET_UTTAG: u16 = 2013;
 pub const INGAENDE_MOMS: u16 = 2641;
+pub const UTGAENDE_MOMS_OMVAND: u16 = 2614;
+pub const JUSTERING_OMVAND: u16 = 4598;
 pub const MOMSKONTO: u16 = 2650;
 pub const UTJAMNING: u16 = 3740;
 pub const KURSVINST: u16 = 3960;
@@ -237,6 +239,17 @@ pub const RUTOR: &[(&str, &str)] = &[
 
 pub fn is_debetruta(ruta: &str) -> bool {
     matches!(ruta, "20" | "21" | "22" | "23" | "24" | "48")
+}
+
+/// Omvänd moms på ett inköp: (inköpskonto för momsrutan, konto för ingående moms). `None` för okänt slag.
+pub fn omvand_moms(slag: &str) -> Option<(u16, u16)> {
+    match slag {
+        "eu_tjanst" => Some((4535, 2645)),
+        "utanfor_eu_tjanst" => Some((4531, 2645)),
+        "eu_vara" => Some((4515, 2645)),
+        "bygg" => Some((4425, 2647)),
+        _ => None,
+    }
 }
 
 /// Försäljnings- och momskonto för given momssats (25, 12, 6).

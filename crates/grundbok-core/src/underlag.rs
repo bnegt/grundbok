@@ -10,9 +10,9 @@ use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::{validera_bild, FileStore};
 use crate::kontoplan;
-use crate::foretag::{alla_konton, Foretag};
+use crate::foretag::{alla_konton, hamta_foretag, Foretag, Konto};
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
-use crate::types::{idag, Fel, Metod, Ore, Result};
+use crate::types::{avrunda_kvot, idag, Fel, Metod, Ore, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Underlag {
@@ -117,8 +117,63 @@ pub async fn spara(
     Ok(u)
 }
 
+/// Raderna för ett köp, utom betalningen. `belopp` är den del av fakturan som bokförs nu, `fore` det som redan är
+/// bokfört (så att momsen på delbetalningar tillsammans blir rätt på öret) och `moms_ore` den avlästa momsen på delen.
+///
+/// Vid omvänd moms räknas momsen ut här. Beloppet förs till inköpskontot för rätt momsruta och tillbaka på 4598, så
+/// att kostnaden ligger på valt konto. Är valt konto redan ett konto för rutan behövs inte det.
+pub(crate) fn kopsrader(
+    konton: &BTreeMap<u16, Konto>,
+    momsregistrerad: bool,
+    omvand: &str,
+    kostnadskonto: u16,
+    fore: Ore,
+    belopp: Ore,
+    moms_ore: Ore,
+) -> Result<Vec<NyRad>> {
+    let rad = |konto, ore| NyRad { konto, ore: Ore(ore) };
+    if omvand.is_empty() {
+        let mut rader = vec![rad(kostnadskonto, belopp.raw() - moms_ore.raw())];
+        if !moms_ore.is_zero() {
+            rader.push(rad(kontoplan::INGAENDE_MOMS, moms_ore.raw()));
+        }
+        return Ok(rader);
+    }
+    let (inkopskonto, ingaende) =
+        kontoplan::omvand_moms(omvand).ok_or_else(|| Fel::regel(format!("Okänd typ av omvänd moms: {omvand}")))?;
+    if !moms_ore.is_zero() {
+        return Err(Fel::regel("Ett köp med omvänd moms har ingen moms på fakturan. Sätt momsen till 0."));
+    }
+    let mut rader = vec![rad(kostnadskonto, belopp.raw())];
+    if !momsregistrerad {
+        return Ok(rader);
+    }
+    let ruta = |k: u16| konton.get(&k).map(|k| k.momskod.as_str()).unwrap_or_default();
+    match ruta(kostnadskonto) {
+        r if r == ruta(inkopskonto) => {}
+        "20" | "21" | "22" | "23" | "24" => {
+            return Err(Fel::regel(format!(
+                "Konto {kostnadskonto} hör till en annan sorts omvänd moms. Välj ett annat konto eller ändra typen."
+            )));
+        }
+        _ => {
+            rader.push(rad(inkopskonto, belopp.raw()));
+            rader.push(rad(kontoplan::JUSTERING_OMVAND, -belopp.raw()));
+        }
+    }
+    let moms_pa = |ore: i64| avrunda_kvot(i128::from(ore) * 25, 100);
+    let moms = moms_pa(fore.raw() + belopp.raw()) - moms_pa(fore.raw());
+    if moms != 0 {
+        rader.push(rad(kontoplan::UTGAENDE_MOMS_OMVAND, -moms));
+        rader.push(rad(ingaende, moms));
+    }
+    Ok(rader)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bygg_underlag_verifikation(
+    konton: &BTreeMap<u16, Konto>,
+    momsregistrerad: bool,
     u: &Underlag,
     datum: NaiveDate,
     leverantor: &str,
@@ -138,18 +193,8 @@ fn bygg_underlag_verifikation(
         return Err(Fel::konflikt("Underlaget är redan bokfört"));
     }
 
-    let netto = total_ore - moms_ore;
     let mot = motkonto.unwrap_or(kontoplan::BANK);
-    let mut rader = vec![NyRad {
-        konto: kostnadskonto,
-        ore: netto,
-    }];
-    if !moms_ore.is_zero() {
-        rader.push(NyRad {
-            konto: kontoplan::INGAENDE_MOMS,
-            ore: moms_ore,
-        });
-    }
+    let mut rader = kopsrader(konton, momsregistrerad, &u.omvand, kostnadskonto, Ore(0), total_ore, moms_ore)?;
     rader.push(NyRad {
         konto: mot,
         ore: -total_ore,
@@ -194,6 +239,8 @@ pub async fn provkor_bokfor_underlag(
     moms_ore: Ore,
     motkonto: Option<u16>,
 ) -> Result<tjanst::ProvkorResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let momsregistrerad = hamta_foretag(db, ctx.id()).await?.momsregistrerad;
     let u: Underlag =
         sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
             .bind(underlag_id)
@@ -202,6 +249,8 @@ pub async fn provkor_bokfor_underlag(
             .await?
             .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
     let ny_ver = bygg_underlag_verifikation(
+        &konton,
+        momsregistrerad,
         &u,
         datum,
         leverantor,
@@ -232,8 +281,12 @@ pub async fn bokfor_underlag(
     moms_ore: Ore,
     motkonto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
-    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
+    let (momsregistrerad,): (bool,) = sqlx::query_as("SELECT momsregistrerad FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
 
     let u: Underlag =
         sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
@@ -243,6 +296,8 @@ pub async fn bokfor_underlag(
             .await?
             .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
     let ny_ver = bygg_underlag_verifikation(
+        &konton,
+        momsregistrerad,
         &u,
         datum,
         leverantor,
@@ -357,6 +412,9 @@ pub struct UnderlagUppgifter {
     pub konto: Option<u16>,
     #[serde(default)]
     pub beskrivning: Option<String>,
+    /// Omvänd moms: `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg`. Tom sträng tar bort valet.
+    #[serde(default)]
+    pub omvand: Option<String>,
     /// `true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden), `false` tar tillbaka godkännandet.
     #[serde(default)]
     pub obetald: Option<bool>,
@@ -428,7 +486,17 @@ pub async fn spara_uppgifter(
     if let Some(v) = &nya.beskrivning {
         u.beskrivning = v.trim().to_string();
     }
+    if let Some(v) = &nya.omvand {
+        let v = v.trim();
+        if !v.is_empty() && kontoplan::omvand_moms(v).is_none() {
+            return Err(Fel::regel(format!("Okänd typ av omvänd moms: {v}")));
+        }
+        u.omvand = v.to_string();
+    }
 
+    if !u.omvand.is_empty() && u.moms_ore != 0 {
+        return Err(Fel::regel("Ett köp med omvänd moms har ingen moms på fakturan. Sätt momsen till 0."));
+    }
     if u.total_ore.is_some_and(|t| t <= 0) {
         return Err(Fel::regel("Beloppet måste vara större än noll"));
     }
@@ -458,7 +526,7 @@ pub async fn spara_uppgifter(
     // Varningarna gällde de avlästa uppgifterna, som en person nu har gått igenom
     sqlx::query(
         "UPDATE underlag SET status = ?, leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, moms_ore = ?, \
-         konto_id = ?, beskrivning = ?, varningar = '[]' WHERE id = ?",
+         konto_id = ?, beskrivning = ?, omvand = ?, varningar = '[]' WHERE id = ?",
     )
     .bind(&u.status)
     .bind(&u.leverantor)
@@ -468,6 +536,7 @@ pub async fn spara_uppgifter(
     .bind(u.moms_ore)
     .bind(u.konto_id)
     .bind(&u.beskrivning)
+    .bind(&u.omvand)
     .bind(u.id)
     .execute(&mut *tx)
     .await?;
@@ -524,6 +593,7 @@ async fn logga_uppgifter(
     let mut falt = serde_json::Map::new();
     for namn in [
         "status", "leverantor", "datum", "forfallodatum", "total_ore", "moms_ore", "konto_id", "beskrivning",
+        "omvand",
     ] {
         if fore[namn] != efter_json[namn] {
             falt.insert(namn.to_string(), serde_json::json!([fore[namn], efter_json[namn]]));

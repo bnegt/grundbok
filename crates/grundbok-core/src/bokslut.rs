@@ -18,7 +18,7 @@ use crate::tjanst::{
     self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad, INTERN,
 };
 use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
-use crate::underlag::Underlag;
+use crate::underlag::{kopsrader, Underlag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Dokumentation {
@@ -88,6 +88,7 @@ fn sista_momsdag(momsperiod: &str, ar_slut: NaiveDate) -> NaiveDate {
 
 async fn arsavslut_hinder_fran(
     conn: &mut SqliteConnection,
+    konton: &BTreeMap<u16, Konto>,
     foretag: &Foretag,
     ar: &Rakenskapsar,
     ib_12xx: Ore,
@@ -272,7 +273,7 @@ async fn arsavslut_hinder_fran(
 
     // Kontantmetoden: obetalda fakturor ska tas upp per bokslutsdagen (5 kap. 2 § BFL)
     if foretag.bokforingsmetod() == Metod::Kontant {
-        match samla_obokforda_kontant_poster(&mut *conn, foretag.id, ar).await {
+        match samla_obokforda_kontant_poster(&mut *conn, konton, foretag, ar).await {
             Ok(p) if p.is_empty() => {}
             Ok(p) => hinder.push(format!(
                 "{} bokslutsposter för obetalda kund- och leverantörsfakturor är inte bokförda på 1510/2440 per {} (5 kap. 2 § BFL).",
@@ -299,8 +300,9 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar).await?);
+    let konton = alla_konton(db, foretag_id).await?;
     let mut conn = db.pool().acquire().await?;
-    let mut hinder = arsavslut_hinder_fran(&mut conn, &foretag, &ar, ib_12xx).await?;
+    let mut hinder = arsavslut_hinder_fran(&mut conn, &konton, &foretag, &ar, ib_12xx).await?;
     drop(conn);
 
     // 8. Reskontra mot 1510 och 2440 per bokslutsdagen
@@ -331,7 +333,8 @@ enum BokslutsPost {
 
 async fn samla_obokforda_kontant_poster(
     conn: &mut sqlx::SqliteConnection,
-    foretag_id: i64,
+    konton: &BTreeMap<u16, Konto>,
+    foretag: &Foretag,
     ar: &Rakenskapsar,
 ) -> Result<Vec<BokslutsPost>> {
     let ar_slut = ar.slut_date()?;
@@ -343,7 +346,7 @@ async fn samla_obokforda_kontant_poster(
          WHERE foretag_id = ? AND nummer IS NOT NULL AND krediterar_id IS NULL AND datum <= ? \
          ORDER BY datum, id",
     )
-    .bind(foretag_id)
+    .bind(foretag.id)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
     .await?;
@@ -473,7 +476,7 @@ async fn samla_obokforda_kontant_poster(
                    AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0))) \
          ORDER BY datum, id",
     )
-    .bind(foretag_id)
+    .bind(foretag.id)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
     .await?;
@@ -525,17 +528,7 @@ async fn samla_obokforda_kontant_poster(
         } else {
             0
         };
-        let netto_del = kvar.raw() - moms_del;
-        let mut vrader = vec![NyRad {
-            konto: kk,
-            ore: Ore(netto_del),
-        }];
-        if moms_del > 0 {
-            vrader.push(NyRad {
-                konto: kontoplan::INGAENDE_MOMS,
-                ore: Ore(moms_del),
-            });
-        }
+        let mut vrader = kopsrader(konton, foretag.momsregistrerad, &u.omvand, kk, total - kvar, kvar, Ore(moms_del))?;
         vrader.push(NyRad {
             konto: kontoplan::LEVSKULD,
             ore: -kvar,
@@ -803,7 +796,7 @@ async fn bokslutsfordringar_tx(
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
 
-    let poster = samla_obokforda_kontant_poster(tx, ctx.id(), &ar).await?;
+    let poster = samla_obokforda_kontant_poster(tx, konton, &foretag, &ar).await?;
     let mut sparade = Vec::with_capacity(poster.len());
     for p in poster {
         let (faktura_id, underlag_id, objekt, ver) = match p {
@@ -862,7 +855,7 @@ pub async fn arsavslut(
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
 
-    let mut hinder = arsavslut_hinder_fran(&mut tx, &foretag, &ar, ib_12xx).await?;
+    let mut hinder = arsavslut_hinder_fran(&mut tx, &konton, &foretag, &ar, ib_12xx).await?;
     for avst in reskontra_avst {
         if !avst.skillnad.is_zero() {
             hinder.push(format!(

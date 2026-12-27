@@ -262,7 +262,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 | Kommando | Gör |
 |---|---|
-| `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto` och `beskrivning`. Utelämnade fält ändras inte. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
+| `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning` och `omvand`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
 | `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |
 

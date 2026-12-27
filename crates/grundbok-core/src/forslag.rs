@@ -73,10 +73,13 @@ pub async fn godkann(
     forslag_id: i64,
     svar: &str,
 ) -> Result<VerifikationMedRader> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
     let f: Forslag = sqlx::query_as("SELECT * FROM forslag WHERE id = ? AND foretag_id = ?")
         .bind(forslag_id)
         .bind(ctx.id())
-        .fetch_optional(db.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fel::saknas("Förslaget finns inte"))?;
     if f.status != "vantar" {
@@ -86,7 +89,7 @@ pub async fn godkann(
         return Err(Fel::regel(format!("Förslagstyp '{}' hanteras separat", f.slag)));
     }
     let indata: NyVerifikation = serde_json::from_str(&f.data)?;
-    let ver = tjanst::bokfor(db, ctx, &indata).await?;
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &indata).await?;
 
     sqlx::query(
         "UPDATE forslag SET status = 'godkant', avgjord = ?, avgjord_av_id = ?, svar = ?, verifikation_id = ? \
@@ -97,8 +100,10 @@ pub async fn godkann(
     .bind(svar.trim())
     .bind(ver.verifikation.id)
     .bind(f.id)
-    .execute(db.pool())
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
     Ok(ver)
 }
 

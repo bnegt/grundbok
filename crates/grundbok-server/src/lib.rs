@@ -467,8 +467,75 @@ async fn lista_verifikationer_ep(
     Ok(Json(vers))
 }
 
+enum IdemReservation {
+    Cached(StatusCode, CommandResponse),
+    Reserved,
+}
+
+/// Reserverar en `Idempotency-Key` atomärt under skrivlås (`BEGIN IMMEDIATE`).
+/// Samtidiga anrop med samma nyckel väntar tills det första är klart och får exakt samma svar.
+/// Samma nyckel med annat innehåll eller kommando nekas direkt.
+async fn reserve_idempotency(
+    db: &Db,
+    foretag_id: i64,
+    key: &str,
+    cmd_name: &str,
+    request_hash: &str,
+) -> ApiResult<IdemReservation> {
+    for _ in 0..200 {
+        let mut tx = db.begin_write().await?;
+        let existing: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT statuskod, svar_json, request_hash FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
+        )
+        .bind(foretag_id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(Fel::Databas)?;
+
+        match existing {
+            Some((_, _, sparad_hash)) if sparad_hash != request_hash => {
+                return Err(Fel::konflikt(
+                    "Idempotency-Key har redan använts med ett annat innehåll eller kommando.",
+                )
+                .into());
+            }
+            Some((code, body, _)) if code > 0 => {
+                drop(tx);
+                let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
+                let resp: CommandResponse = serde_json::from_str(&body).map_err(Fel::Json)?;
+                return Ok(IdemReservation::Cached(status, resp));
+            }
+            Some(_) => {
+                // Pågående (eller avbruten) begäran med samma nyckel – släpp låset och vänta kort.
+                drop(tx);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
+                     VALUES (?, ?, 'COMMAND', ?, ?, 0, '')",
+                )
+                .bind(foretag_id)
+                .bind(key)
+                .bind(cmd_name)
+                .bind(request_hash)
+                .execute(&mut *tx)
+                .await
+                .map_err(Fel::Databas)?;
+                tx.commit().await.map_err(Fel::Databas)?;
+                return Ok(IdemReservation::Reserved);
+            }
+        }
+    }
+    Err(Fel::konflikt(
+        "En begäran med samma Idempotency-Key pågår redan eller avbröts. Kontrollera bokföringen innan du försöker igen.",
+    )
+    .into())
+}
+
 /// Den gemensamma kommandokanalen för både `POST /commands` och alla REST-endpoints.
-/// Hanterar autentisering, `Idempotency-Key`, `dry_run` och domänhändelser på ett enda ställe.
+/// Hanterar autentisering, atomär `Idempotency-Key`, `dry_run` och domänhändelser på ett enda ställe.
 async fn dispatch_command(
     state: &AppState,
     headers: &HeaderMap,
@@ -486,46 +553,60 @@ async fn dispatch_command(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let request_hash = if !dry_run && idem_key.is_some() {
+        let canonical = serde_json::to_string(&cmd).map_err(Fel::Json)?;
+        hash_token(&canonical)
+    } else {
+        String::new()
+    };
+
     if !dry_run {
         if let Some(ref key) = idem_key {
-            let existing: Option<(i64, String)> = sqlx::query_as(
-                "SELECT statuskod, svar_json FROM idempotency_post WHERE foretag_id = ? AND nyckel = ?",
-            )
-            .bind(ctx.id())
-            .bind(key)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(Fel::Databas)?;
-            if let Some((code, body)) = existing {
-                let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
-                let resp: CommandResponse = serde_json::from_str(&body).map_err(Fel::Json)?;
+            if let IdemReservation::Cached(status, resp) =
+                reserve_idempotency(&state.db, ctx.id(), key, cmd_name, &request_hash).await?
+            {
                 return Ok((status, resp));
             }
         }
     }
 
-    let resp = command::execute(&state.db, &state.moduler, &ctx, cmd, dry_run).await?;
+    let exec_res = command::execute(&state.db, &state.moduler, &ctx, cmd, dry_run).await;
+    let resp = match exec_res {
+        Ok(r) => r,
+        Err(e) => {
+            if !dry_run {
+                if let Some(ref key) = idem_key {
+                    let _ = sqlx::query(
+                        "DELETE FROM idempotency_post WHERE foretag_id = ? AND nyckel = ? AND statuskod = 0",
+                    )
+                    .bind(ctx.id())
+                    .bind(key)
+                    .execute(state.db.pool())
+                    .await;
+                }
+            }
+            return Err(e.into());
+        }
+    };
     let status = if dry_run { StatusCode::OK } else { StatusCode::CREATED };
 
     if !dry_run {
-        state
-            .events
-            .publish(ctx.id(), cmd_name, &ctx.actor.username, resp.result.clone());
         if let Some(ref key) = idem_key {
             let body = serde_json::to_string(&resp).map_err(Fel::Json)?;
             sqlx::query(
-                "INSERT OR IGNORE INTO idempotency_post (foretag_id, nyckel, metod, sokvag, request_hash, statuskod, svar_json) \
-                 VALUES (?, ?, 'COMMAND', ?, '', ?, ?)",
+                "UPDATE idempotency_post SET statuskod = ?, svar_json = ? WHERE foretag_id = ? AND nyckel = ?",
             )
-            .bind(ctx.id())
-            .bind(key)
-            .bind(cmd_name)
             .bind(i64::from(status.as_u16()))
             .bind(&body)
+            .bind(ctx.id())
+            .bind(key)
             .execute(state.db.pool())
             .await
             .map_err(Fel::Databas)?;
         }
+        state
+            .events
+            .publish(ctx.id(), cmd_name, &ctx.actor.username, resp.result.clone());
     }
 
     Ok((status, resp))

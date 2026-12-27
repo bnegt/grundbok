@@ -348,3 +348,646 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn misslyckad_rattelse_rullar_tillbaka_allt() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Enskild, Metod::Kontant).await;
+
+    // 1. Bokför 5410 / 1930 på 100 kr (A1)
+    let v1 = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 3, 10).unwrap(),
+            text: "Verktyg".into(),
+            motpart: "Byggmax".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v1.nr, "2026-A1");
+
+    // 2. Rätta med obalanserade nya_rader (50 kr debet, 40 kr kredit) -> måste ge fel
+    let fel = tjanst::ratta(
+        &db,
+        &ctx,
+        v1.verifikation.id,
+        Some(NaiveDate::from_ymd_opt(2026, 3, 11).unwrap()),
+        Some(vec![
+            NyRad { konto: 5410, ore: Ore(5_000) },
+            NyRad { konto: 1930, ore: Ore(-4_000) },
+        ]),
+        None,
+    )
+    .await;
+    assert!(fel.is_err());
+
+    // 3. Ingen vändning får ligga kvar och nummerserien måste vara obruten (nästa nummer är fortfarande 2)
+    let (antal,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal, 1, "Misslyckad rättelse får inte lämna vändningen kvar");
+
+    let (nasta,): (i64,) = sqlx::query_as("SELECT nasta_vernr FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nasta, 2, "Nummerserien får inte få någon lucka efter tillbakarullad rättelse");
+}
+
+#[tokio::test]
+async fn utfarda_faktura_i_last_period_rullar_tillbaka_nummer() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // Skapa räkenskapsår 2026 låst till 2026-06-30
+    sqlx::query(
+        "INSERT INTO rakenskapsar (foretag_id, start, slut, last_till, metod) VALUES (?, '2026-01-01', '2026-12-31', '2026-06-30', 'faktura')",
+    )
+    .bind(ctx.id())
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Tjänst".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 10_000,
+            momssats: 25,
+            extern_artikel_ref: "".into(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Utfärda i låst period -> måste ge fel OCH rulla tillbaka både fakturanummer och faktura.nummer
+    let res = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2026, 3, 20).unwrap()).await;
+    assert!(res.is_err());
+
+    let (nr,): (Option<i64>,) = sqlx::query_as("SELECT nummer FROM faktura WHERE id = ?")
+        .bind(utkast.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nr, None, "Misslyckat utfärdande får inte lämna fakturan numrerad och låst");
+
+    let (nasta,): (i64,) = sqlx::query_as("SELECT nasta_fakturanr FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nasta, 1, "nasta_fakturanr får inte räknas upp vid misslyckat utfärdande");
+}
+
+#[tokio::test]
+async fn samtidiga_bokfor_bankrad_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bank_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let store = FileStore::new(dir.path().join("filer")).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Banktest AB".to_string(),
+            orgnr: "559123-4568".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut bankrader_text = String::new();
+    for i in 1..=10 {
+        bankrader_text.push_str(&format!("2025-04-{i:02}\tBankavgift {i}\t-50,00\t1000,00\n"));
+    }
+    let rader = bank::tolka_klistrad(&bankrader_text).unwrap();
+    let (imp_id, nya, _) = bank::spara_bankimport(
+        &db,
+        &store,
+        &ctx,
+        "bank.txt",
+        1930,
+        bankrader_text.as_bytes(),
+        &rader,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nya, 10);
+
+    let ids: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ? ORDER BY id")
+            .bind(imp_id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(ids.len(), 10);
+
+    for (rad_id,) in ids {
+        let (r1, r2) = tokio::join!(
+            bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank"),
+            bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank"),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "bankrad {rad_id} måste bokföras exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+}
+
+#[tokio::test]
+async fn samtidiga_godkann_forslag_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("forslag_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Forslagtest AB".to_string(),
+            orgnr: "559123-4569".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut forslag_ids = Vec::new();
+    for i in 1..=10 {
+        let fr = forslag::foresla_ny_verifikation(
+            &db,
+            &ctx,
+            &NyVerifikation {
+                datum: NaiveDate::from_ymd_opt(2025, 4, i).unwrap(),
+                text: format!("Bankavgift {i}"),
+                motpart: "Swedbank".into(),
+                hanvisning: "".into(),
+                kalla: "manuell".into(),
+                rader: vec![
+                    NyRad { konto: 6570, ore: Ore(5000) },
+                    NyRad { konto: 1930, ore: Ore(-5000) },
+                ],
+                rattar_id: None,
+                i_last_period: false,
+            },
+            "Vanlig månadsavgift",
+        )
+        .await
+        .unwrap();
+        forslag_ids.push(fr.id);
+    }
+
+    for fid in forslag_ids {
+        let (r1, r2) = tokio::join!(
+            forslag::godkann(&db, &ctx, fid, "OK"),
+            forslag::godkann(&db, &ctx, fid, "OK"),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "förslag {fid} måste godkännas exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+}
+
+#[tokio::test]
+async fn samtidiga_bokfor_underlag_bokfor_bara_en_gang() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("underlag_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let store = FileStore::new(dir.path().join("filer")).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Kvittotest AB".to_string(),
+            orgnr: "559123-4570".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let mut uids = Vec::new();
+    for i in 1..=10 {
+        let u = underlag::spara(
+            &db,
+            &store,
+            &ctx,
+            &format!("kvitto_{i}.pdf"),
+            "application/pdf",
+            format!("%PDF-1.4 kvitto {i}").as_bytes(),
+        )
+        .await
+        .unwrap();
+        uids.push(u.id);
+    }
+
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+    for uid_item in uids {
+        let (r1, r2) = tokio::join!(
+            underlag::bokfor_underlag(
+                &db,
+                &ctx,
+                uid_item,
+                datum,
+                "Leverantör AB",
+                "Programvara",
+                5420,
+                Ore(12500),
+                Ore(2500),
+                None,
+            ),
+            underlag::bokfor_underlag(
+                &db,
+                &ctx,
+                uid_item,
+                datum,
+                "Leverantör AB",
+                "Programvara",
+                5420,
+                Ore(12500),
+                Ore(2500),
+                None,
+            ),
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "underlag {uid_item} måste bokföras exakt en gång");
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, grundbok_core::Fel::Konflikt(_)),
+            "förväntade Konflikt, fick: {err:?}"
+        );
+    }
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let (antal_kopp,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM koppling")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 10);
+    assert_eq!(antal_kopp, 10);
+}
+
+#[tokio::test]
+async fn arsavslut_ar_atomart_vid_samtidig_bokforing_och_dubbelanrop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("arsavslut_race.db");
+    let db = Db::connect_sqlite(&db_path).await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Bokslutstest AB".to_string(),
+            orgnr: "559123-4571".to_string(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+
+    let v = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
+            text: "Försäljning".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(100_000) },
+                NyRad { konto: 3001, ore: Ore(-100_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ar_id = v.verifikation.ar_id;
+
+    // Kör två samtidiga årsavslut + en samtidig bokföring mot samma år
+    let extra = NyVerifikation {
+        datum: NaiveDate::from_ymd_opt(2025, 11, 1).unwrap(),
+        text: "Sen försäljning".into(),
+        motpart: "Kund AB".into(),
+        hanvisning: "".into(),
+        kalla: "manuell".into(),
+        rader: vec![
+            NyRad { konto: 1930, ore: Ore(50_000) },
+            NyRad { konto: 3001, ore: Ore(-50_000) },
+        ],
+        rattar_id: None,
+        i_last_period: false,
+    };
+
+    let (a1, a2, _b) = tokio::join!(
+        bokslut::arsavslut(&db, &ctx, ar_id),
+        bokslut::arsavslut(&db, &ctx, ar_id),
+        tjanst::bokfor(&db, &ctx, &extra),
+    );
+
+    let ok_avslut = usize::from(a1.is_ok()) + usize::from(a2.is_ok());
+    assert_eq!(ok_avslut, 1, "årsavslut får bara lyckas exakt en gång");
+    let err = a1.err().or_else(|| a2.err()).unwrap();
+    assert!(matches!(err, grundbok_core::Fel::Konflikt(_)));
+
+    // Oavsett om `extra` bokfördes före eller nekades efter årsavslutet måste 3000–8999 summera till 0
+    let (netto_rr,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND r.konto_id >= 3000",
+    )
+    .bind(ar_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(netto_rr, 0, "resultatkonton måste vara helt nollställda efter årsavslut");
+
+    let (stangt,): (bool,) = sqlx::query_as("SELECT stangt FROM rakenskapsar WHERE id = ?")
+        .bind(ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(stangt);
+}
+
+#[tokio::test]
+async fn misslyckad_sie_import_rullar_tillbaka_allt() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // Första verifikationen balanserar, men andra verifikationen är obalanserad
+    let trasig_sie = r#"#FLAGGA 0
+#SIETYP 4
+#VER A 1 20250501 "Giltig verifikation"
+{
+    #TRANS 1930 {} 1000.00
+    #TRANS 3001 {} -1000.00
+}
+#VER A 2 20250502 "Obalanserad verifikation"
+{
+    #TRANS 1930 {} 500.00
+    #TRANS 3001 {} -400.00
+}
+"#;
+
+    let res = sie::importera(&db, &ctx, trasig_sie).await;
+    assert!(res.is_err(), "obalanserad SIE-import ska ge fel");
+
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 0, "inga verifikationer får lämnas kvar efter misslyckad SIE-import");
+}
+
+#[tokio::test]
+async fn ersattande_verifikation_behaller_underlag_vid_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+
+    let u = underlag::spara(
+        &db,
+        &store,
+        &ctx,
+        "kvitto_rattelse.pdf",
+        "application/pdf",
+        b"%PDF-1.4 kvitto",
+    )
+    .await
+    .unwrap();
+    let v = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara fel konto",
+        5420,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (_vandning, ersatt) = tjanst::ratta(
+        &db,
+        &ctx,
+        v.verifikation.id,
+        Some(datum),
+        Some(vec![
+            NyRad { konto: 6540, ore: Ore(10_000) },
+            NyRad { konto: 2641, ore: Ore(2_500) },
+            NyRad { konto: 1930, ore: Ore(-12_500) },
+        ]),
+        Some("IT-tjänster rätt konto".to_string()),
+    )
+    .await
+    .unwrap();
+    let ersatt = ersatt.expect("ersättande verifikation ska skapas");
+
+    // Den gamla verifikationen ska ha sin koppling makulerad
+    assert!(
+        underlag::for_verifikation(&db, ctx.id(), v.verifikation.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Den ersättande verifikationen ska ha fått med sig underlaget
+    let nya_underlag = underlag::for_verifikation(&db, ctx.id(), ersatt.verifikation.id)
+        .await
+        .unwrap();
+    assert_eq!(nya_underlag.len(), 1);
+    assert_eq!(nya_underlag[0].id, u.id);
+}
+
+#[tokio::test]
+async fn kvitto_kan_bokforas_igen_efter_ren_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+
+    let u = underlag::spara(
+        &db,
+        &store,
+        &ctx,
+        "kvitto_igen.pdf",
+        "application/pdf",
+        b"%PDF-1.4 kvitto igen",
+    )
+    .await
+    .unwrap();
+    let v1 = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara",
+        5420,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Rätta utan ersättning -> kvittot ska återgå till status 'ny'
+    tjanst::ratta(&db, &ctx, v1.verifikation.id, Some(datum), None, None)
+        .await
+        .unwrap();
+
+    // Nu ska kvittot kunna bokföras igen
+    let v2 = underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        u.id,
+        datum,
+        "Leverantör AB",
+        "Programvara rättad",
+        6540,
+        Ore(12_500),
+        Ore(2_500),
+        None,
+    )
+    .await
+    .unwrap();
+    let aktiva = underlag::for_verifikation(&db, ctx.id(), v2.verifikation.id)
+        .await
+        .unwrap();
+    assert_eq!(aktiva.len(), 1);
+    assert_eq!(aktiva[0].id, u.id);
+}
+
+#[tokio::test]
+async fn bankrad_aterstalls_eller_foljer_med_vid_rattelse() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let datum = NaiveDate::from_ymd_opt(2025, 4, 12).unwrap();
+
+    let rader = bank::tolka_klistrad("2025-04-12\tBankavgift\t-50,00\t1000,00").unwrap();
+    let (imp_id, _, _) =
+        bank::spara_bankimport(&db, &store, &ctx, "bank.txt", 1930, b"raw", &rader, true)
+            .await
+            .unwrap();
+    let (rad_id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ?")
+        .bind(imp_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // 1. Bokför bankraden -> rätta utan ersättning -> bankraden ska bli 'ny' och kunna bokföras igen
+    let v1 = bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank")
+        .await
+        .unwrap();
+    tjanst::ratta(&db, &ctx, v1.verifikation.id, Some(datum), None, None)
+        .await
+        .unwrap();
+    let (status, ver_ref): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, verifikation_id FROM banktransaktion WHERE id = ?")
+            .bind(rad_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status, "ny");
+    assert_eq!(ver_ref, None);
+
+    // 2. Bokför bankraden igen -> rätta med ersättning -> bankraden ska peka på ersättande verifikation
+    let v2 = bank::bokfor_bankrad(&db, &ctx, rad_id, 6570, None, "Swedbank")
+        .await
+        .unwrap();
+    let (_vand, ersatt) = tjanst::ratta(
+        &db,
+        &ctx,
+        v2.verifikation.id,
+        Some(datum),
+        Some(vec![
+            NyRad { konto: 1930, ore: Ore(-5_000) },
+            NyRad { konto: 6540, ore: Ore(5_000) },
+        ]),
+        Some("Övriga banktjänster".to_string()),
+    )
+    .await
+    .unwrap();
+    let ersatt = ersatt.expect("ersättande verifikation ska skapas");
+    let (status2, ver_ref2): (String, Option<i64>) =
+        sqlx::query_as("SELECT status, verifikation_id FROM banktransaktion WHERE id = ?")
+            .bind(rad_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status2, "bokford");
+    assert_eq!(ver_ref2, Some(ersatt.verifikation.id));
+}

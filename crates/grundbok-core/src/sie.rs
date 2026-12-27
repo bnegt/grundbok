@@ -186,10 +186,10 @@ fn tokenize_sie_line(line: &str) -> Vec<String> {
     tokens
 }
 
-/// Importerar verifikationer från en SIE 4-fil genom `tjanst::bokfor()`.
+/// Importerar verifikationer från en SIE 4-fil i en enda transaktion (allt eller inget).
 /// Returnerar antal importerade verifikationer.
 pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<usize> {
-    let mut importerade = 0usize;
+    let mut verifikationer: Vec<NyVerifikation> = Vec::new();
     let mut aktuell_ver: Option<(NaiveDate, String, Vec<NyRad>)> = None;
 
     for raw_line in sie_innehall.lines() {
@@ -199,22 +199,16 @@ pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<
         }
         if line == "}" {
             if let Some((datum, text, rader)) = aktuell_ver.take() {
-                tjanst::bokfor(
-                    db,
-                    ctx,
-                    &NyVerifikation {
-                        datum,
-                        text,
-                        motpart: INTERN.to_string(),
-                        hanvisning: "SIE 4-import".to_string(),
-                        kalla: "manuell".to_string(),
-                        rader,
-                        rattar_id: None,
-                        i_last_period: false,
-                    },
-                )
-                .await?;
-                importerade += 1;
+                verifikationer.push(NyVerifikation {
+                    datum,
+                    text,
+                    motpart: INTERN.to_string(),
+                    hanvisning: "SIE 4-import".to_string(),
+                    kalla: "manuell".to_string(),
+                    rader,
+                    rattar_id: None,
+                    i_last_period: false,
+                });
             }
             continue;
         }
@@ -255,5 +249,16 @@ pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<
         }
     }
 
-    Ok(importerade)
+    if aktuell_ver.is_some() {
+        return Err(Fel::regel("Oavslutad #VER-sektion i SIE-fil"));
+    }
+
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    for ver in &verifikationer {
+        tjanst::bokfor_tx(&mut tx, &konton, ctx, ver).await?;
+    }
+    tx.commit().await?;
+
+    Ok(verifikationer.len())
 }

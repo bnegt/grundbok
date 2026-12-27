@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, Sqlite, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -140,50 +140,53 @@ fn validera_indata(
 }
 
 /// Provkör en verifikation utan att spara något i databasen (Princip #5).
+///
+/// Bokför på riktigt och rullar sedan tillbaka. Därmed gäller exakt samma kontroller som i `bokfor()`,
+/// till exempel låst period, avslutat år och år som inte kan skapas.
 pub async fn provkor(
     db: &Db,
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
 ) -> Result<ProvkorResultat> {
     let konton = alla_konton(db, ctx.id()).await?;
-    let rader = validera_indata(indata, &konton)?;
-    let omslutning = rader
+    let mut tx = db.begin_write().await?;
+    let ver = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
+    tx.rollback().await?;
+
+    let rader = ver
+        .rader
         .iter()
-        .filter(|r| r.ore.raw() > 0)
-        .map(|r| r.ore)
-        .sum();
-    let prov_rader = rader
-        .into_iter()
-        .map(|r| ProvkorRad {
-            konto: r.konto,
-            kontonamn: konton
-                .get(&r.konto)
-                .map(|k| k.namn.clone())
-                .unwrap_or_default(),
-            ore: r.ore,
+        .map(|r| {
+            let konto = r.konto_id as u16;
+            ProvkorRad {
+                konto,
+                kontonamn: konton.get(&konto).map(|k| k.namn.clone()).unwrap_or_default(),
+                ore: Ore(r.ore),
+            }
         })
         .collect();
     Ok(ProvkorResultat {
         datum: indata.datum,
-        text: indata.text.trim().to_string(),
-        motpart: indata.motpart.trim().to_string(),
-        kalla: indata.kalla.clone(),
-        omslutning,
-        rader: prov_rader,
+        text: ver.verifikation.text,
+        motpart: ver.verifikation.motpart,
+        kalla: ver.verifikation.kalla,
+        omslutning: ver.omslutning,
+        rader,
     })
 }
 
-/// Skapar en verifikation i obruten nummerserie (enda vägen in – Princip #2).
-pub async fn bokfor(
-    db: &Db,
+/// Bokför en verifikation inom en pågående skrivtransaktion (`BEGIN IMMEDIATE`).
+///
+/// Används av `bokfor()` samt av sammansatta operationer som `ratta()` för att garantera allt-eller-inget.
+pub(crate) async fn bokfor_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
     ctx: &ForetagCtx,
     indata: &NyVerifikation,
 ) -> Result<VerifikationMedRader> {
-    let konton = alla_konton(db, ctx.id()).await?;
-    let rader = validera_indata(indata, &konton)?;
+    let rader = validera_indata(indata, konton)?;
 
-    let mut tx = db.begin_write().await?;
-    let ar = ar_for_tx(&mut tx, ctx.id(), indata.datum).await?;
+    let ar = ar_for_tx(tx, ctx.id(), indata.datum).await?;
     if ar.stangt {
         return Err(Fel::regel(format!(
             "Räkenskapsåret {} är avslutat",
@@ -195,7 +198,7 @@ pub async fn bokfor(
     let kontonr: Vec<u16> = rader.iter().map(|r| r.konto).collect();
     let bokslut_ok = (indata.i_last_period
         || (indata.kalla == "bokslut" && indata.datum == ar_slut))
-        && ar_momsneutral(&konton, &kontonr);
+        && ar_momsneutral(konton, &kontonr);
     if let Some(ref last_str) = ar.last_till {
         let last = NaiveDate::parse_from_str(last_str, "%Y-%m-%d")
             .map_err(|_| Fel::regel("Ogiltigt låsdatum"))?;
@@ -210,7 +213,7 @@ pub async fn bokfor(
     let nummer = ar.nasta_vernr;
     sqlx::query("UPDATE rakenskapsar SET nasta_vernr = nasta_vernr + 1 WHERE id = ?")
         .bind(ar.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     let text: String = indata.text.trim().chars().take(200).collect();
@@ -230,7 +233,7 @@ pub async fn bokfor(
     .bind(&indata.kalla)
     .bind(indata.rattar_id)
     .bind(ctx.actor.user_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let ver_id = res.last_insert_rowid();
 
@@ -242,7 +245,7 @@ pub async fn bokfor(
         .bind(ver_id)
         .bind(i64::from(r.konto))
         .bind(r.ore.raw())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sparade_rader.push(VerifikationRad {
             id: r_res.last_insert_rowid(),
@@ -254,12 +257,12 @@ pub async fn bokfor(
 
     let ver: Verifikation = sqlx::query_as("SELECT * FROM verifikation WHERE id = ?")
         .bind(ver_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     let nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
     Db::logga_andring(
-        &mut tx,
+        tx,
         ctx,
         "Verifikation",
         ver.id,
@@ -268,8 +271,6 @@ pub async fn bokfor(
         &serde_json::json!({}),
     )
     .await?;
-
-    tx.commit().await?;
 
     let omslutning = sparade_rader
         .iter()
@@ -285,26 +286,64 @@ pub async fn bokfor(
     })
 }
 
-/// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
-pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
+/// Skapar en verifikation i obruten nummerserie (enda vägen in – Princip #2).
+pub async fn bokfor(
+    db: &Db,
+    ctx: &ForetagCtx,
+    indata: &NyVerifikation,
+) -> Result<VerifikationMedRader> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let res = bokfor_tx(&mut tx, &konton, ctx, indata).await?;
+    tx.commit().await?;
+    Ok(res)
+}
+
+fn kan_rattas_statiskt(ver: &Verifikation) -> Option<String> {
     match ver.kalla.as_str() {
         "moms" => {
-            return Ok(Some(
+            return Some(
                 "Återkalla momsperioden i stället, under Rapporter → Moms.".to_string(),
-            ))
+            )
         }
-        "arsavslut" => return Ok(Some("Årsavslutet kan inte rättas.".to_string())),
+        "arsavslut" => return Some("Årsavslutet kan inte rättas.".to_string()),
         "utfardad" => {
-            return Ok(Some(
+            return Some(
                 "En utfärdad faktura rättas med en kreditfaktura.".to_string(),
-            ))
+            )
         }
         _ => {}
     }
     if ver.rattar_id.is_some() {
-        return Ok(Some(
+        return Some(
             "Det här är redan en rättelse. Bokför en ny verifikation i stället.".to_string(),
-        ));
+        );
+    }
+    None
+}
+
+async fn kan_rattas_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ver: &Verifikation,
+) -> Result<Option<String>> {
+    if let Some(hinder) = kan_rattas_statiskt(ver) {
+        return Ok(Some(hinder));
+    }
+    let redan: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
+            .bind(ver.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if redan.is_some() {
+        return Ok(Some("Verifikationen är redan rättad.".to_string()));
+    }
+    Ok(None)
+}
+
+/// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
+pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
+    if let Some(hinder) = kan_rattas_statiskt(ver) {
+        return Ok(Some(hinder));
     }
     let redan: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
@@ -317,7 +356,8 @@ pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Rättar en verifikation genom att skapa en vändande verifikation (och valfritt en ny ersättande).
+/// Rättar en verifikation genom att skapa en vändande verifikation (och valfritt en ny ersättande)
+/// i en enda atomär transaktion tillsammans med makulering av kopplingar.
 pub async fn ratta(
     db: &Db,
     ctx: &ForetagCtx,
@@ -326,6 +366,9 @@ pub async fn ratta(
     nya_rader: Option<Vec<NyRad>>,
     ny_text: Option<String>,
 ) -> Result<(VerifikationMedRader, Option<VerifikationMedRader>)> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
     let ver: Verifikation = sqlx::query_as(
         "SELECT v.* FROM verifikation v \
          JOIN rakenskapsar a ON a.id = v.ar_id \
@@ -333,17 +376,17 @@ pub async fn ratta(
     )
     .bind(ver_id)
     .bind(ctx.id())
-    .fetch_optional(db.pool())
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
 
-    if let Some(hinder) = kan_rattas(db, &ver).await? {
+    if let Some(hinder) = kan_rattas_tx(&mut tx, &ver).await? {
         return Err(Fel::regel(hinder));
     }
 
     let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
         .bind(ver.ar_id)
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await?;
     let ver_datum = NaiveDate::parse_from_str(&ver.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
@@ -357,8 +400,23 @@ pub async fn ratta(
     let gamla_rader: Vec<VerifikationRad> =
         sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id")
             .bind(ver.id)
-            .fetch_all(db.pool())
+            .fetch_all(&mut *tx)
             .await?;
+
+    let gamla_agarskulder: Vec<(Option<i64>, String, String, i64)> = sqlx::query_as(
+        "SELECT person_id, namn, slag, ore FROM agarskuld WHERE verifikation_id = ? AND foretag_id = ? ORDER BY id",
+    )
+    .bind(ver.id)
+    .bind(ctx.id())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let aktiva_kopplingar: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT faktura_id, underlag_id FROM koppling WHERE verifikation_id = ? AND makulerad = 0 ORDER BY id",
+    )
+    .bind(ver.id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     let ver_nr = format!("{}-{}{}", ar.etikett(), ver.serie, ver.nummer);
     let motpart = if ver.motpart.is_empty() {
@@ -367,8 +425,9 @@ pub async fn ratta(
         ver.motpart.clone()
     };
 
-    let vandning = bokfor(
-        db,
+    let vandning = bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum: ratt_datum,
@@ -389,9 +448,24 @@ pub async fn ratta(
     )
     .await?;
 
+    for (person_id, namn, _slag, ore) in &gamla_agarskulder {
+        sqlx::query(
+            "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+             VALUES (?, ?, ?, ?, 'rattelse', ?)",
+        )
+        .bind(ctx.id())
+        .bind(vandning.verifikation.id)
+        .bind(person_id)
+        .bind(namn)
+        .bind(-ore)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     let ny = if let Some(rader) = nya_rader {
-        let ersatt = bokfor(
-            db,
+        let ersatt = bokfor_tx(
+            &mut tx,
+            &konton,
             ctx,
             &NyVerifikation {
                 datum: ratt_datum,
@@ -407,17 +481,97 @@ pub async fn ratta(
             },
         )
         .await?;
+        if let Some((person_id, namn, slag, _)) = gamla_agarskulder.first() {
+            let ny_2893: i64 = ersatt
+                .rader
+                .iter()
+                .filter(|r| r.konto_id == i64::from(kontoplan::AGARSKULD))
+                .map(|r| r.ore)
+                .sum();
+            if ny_2893 != 0 {
+                let ny_slag = if ny_2893 > 0 {
+                    "aterbetalning"
+                } else if slag == "lan" {
+                    "lan"
+                } else {
+                    "utlagg"
+                };
+                sqlx::query(
+                    "INSERT INTO agarskuld (foretag_id, verifikation_id, person_id, namn, slag, ore) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(ctx.id())
+                .bind(ersatt.verifikation.id)
+                .bind(person_id)
+                .bind(namn)
+                .bind(ny_slag)
+                .bind(ny_2893)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         Some(ersatt)
     } else {
         None
     };
 
-    // Makulera aktiva kopplingar på den rättade verifikationen
+    // Makulera aktiva kopplingar på den rättade verifikationen i samma transaktion
     sqlx::query("UPDATE koppling SET makulerad = 1 WHERE verifikation_id = ? AND makulerad = 0")
         .bind(ver.id)
-        .execute(db.pool())
+        .execute(&mut *tx)
         .await?;
 
+    // Underlagen följer med till den ersättande verifikationen
+    if let Some(ref ersatt) = ny {
+        for (faktura_id, underlag_id) in &aktiva_kopplingar {
+            sqlx::query(
+                "INSERT INTO koppling (verifikation_id, faktura_id, underlag_id, skapad_av_id) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(ersatt.verifikation.id)
+            .bind(faktura_id)
+            .bind(underlag_id)
+            .bind(ctx.actor.user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    } else {
+        // Ren vändning: kvitton utan annan aktiv koppling blir åter obokförda
+        for underlag_id in aktiva_kopplingar.iter().filter_map(|(_, u)| *u) {
+            sqlx::query(
+                "UPDATE underlag SET status = 'ny' \
+                 WHERE id = ? AND foretag_id = ? AND status = 'bokford' \
+                   AND NOT EXISTS (SELECT 1 FROM koppling WHERE underlag_id = ? AND makulerad = 0)",
+            )
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .bind(underlag_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    // Uppdatera eventuell bankrad: peka på ersättaren eller återställ till 'ny' vid ren vändning
+    if let Some(ref ersatt) = ny {
+        sqlx::query(
+            "UPDATE banktransaktion SET verifikation_id = ? \
+             WHERE verifikation_id = ? AND status = 'bokford'",
+        )
+        .bind(ersatt.verifikation.id)
+        .bind(ver.id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE banktransaktion SET status = 'ny', verifikation_id = NULL \
+             WHERE verifikation_id = ? AND status = 'bokford'",
+        )
+        .bind(ver.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
     Ok((vandning, ny))
 }
 
@@ -562,6 +716,23 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
     }
     ut.retain(|_, v| !v.is_zero());
     Ok(ut)
+}
+
+/// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
+pub(crate) async fn resultat_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ar_id: i64,
+) -> Result<Ore> {
+    let (summa,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) \
+         FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id >= 3000",
+    )
+    .bind(ar_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Ore(summa))
 }
 
 /// Årets resultat som det är bokfört (vinst är minus, före årsavslut).

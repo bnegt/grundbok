@@ -288,8 +288,32 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
 }
 
 enum BokslutsPost {
-    Kund { faktura_id: i64, ver: NyVerifikation },
+    Kund { faktura_id: i64, extra_faktura_id: Option<i64>, ver: NyVerifikation },
     Lev { underlag_id: i64, ver: NyVerifikation },
+}
+
+async fn forsta_oppna_dag(
+    conn: &mut sqlx::SqliteConnection,
+    foretag_id: i64,
+    datum: NaiveDate,
+) -> Result<NaiveDate> {
+    let d_str = datum.format("%Y-%m-%d").to_string();
+    let rad: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT last_till FROM rakenskapsar WHERE foretag_id = ? AND start <= ? AND slut >= ? LIMIT 1",
+    )
+    .bind(foretag_id)
+    .bind(&d_str)
+    .bind(&d_str)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((Some(lt_str),)) = rad {
+        if let Ok(lt) = NaiveDate::parse_from_str(&lt_str, "%Y-%m-%d") {
+            if datum <= lt {
+                return Ok(lt + chrono::Duration::days(1));
+            }
+        }
+    }
+    Ok(datum)
 }
 
 async fn samla_obokforda_kontant_poster(
@@ -411,10 +435,11 @@ async fn samla_obokforda_kontant_poster(
         let nr = f.nummer.unwrap_or(0);
         poster.push(BokslutsPost::Kund {
             faktura_id: f.id,
+            extra_faktura_id: None,
             ver: NyVerifikation {
                 datum: ar_slut,
                 text: format!("Kundfordran vid bokslut, faktura {nr} ({})", kund.namn),
-                motpart: kund.namn,
+                motpart: kund.namn.clone(),
                 hanvisning: format!("Faktura {nr}"),
                 kalla: "bokslut".to_string(),
                 rader: vrader,
@@ -422,6 +447,52 @@ async fn samla_obokforda_kontant_poster(
                 i_last_period: false,
             },
         });
+
+        // Senare utfärdade kreditfakturor som ännu inte bokförts mot 1510 bokförs i samma transaktion
+        let senare_krediter: Vec<Faktura> = sqlx::query_as(
+            "SELECT * FROM faktura \
+             WHERE krediterar_id = ? AND nummer IS NOT NULL AND datum > ? \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM koppling k \
+                   JOIN verifikationrad r ON r.verifikation_id = k.verifikation_id \
+                   WHERE k.faktura_id = faktura.id AND k.makulerad = 0 AND r.konto_id = ? \
+               ) \
+             ORDER BY datum, id",
+        )
+        .bind(f.id)
+        .bind(&ar.slut)
+        .bind(i64::from(kontoplan::KUNDFORDRAN))
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for kf in senare_krediter {
+            let kf_rader: Vec<FakturaRad> =
+                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+                    .bind(kf.id)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            if kf_rader.is_empty() {
+                continue;
+            }
+            let kf_datum = kf
+                .datum
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(ar_slut + chrono::Duration::days(1));
+            let bok_datum = forsta_oppna_dag(&mut *conn, foretag_id, kf_datum).await?;
+            let kredit_ver = crate::faktura::bygg_kredit_verifikation(
+                &kf,
+                nr,
+                &kund.namn,
+                &kf_rader,
+                bok_datum,
+            );
+            poster.push(BokslutsPost::Kund {
+                faktura_id: f.id,
+                extra_faktura_id: Some(kf.id),
+                ver: kredit_ver,
+            });
+        }
     }
 
     // 2. Obetalda leverantörsfakturor (`status = 'obetald'`) som inte ännu bokförts på 2440
@@ -586,7 +657,7 @@ pub async fn bokfor_bokslutsfordringar(
     let mut sparade = Vec::with_capacity(poster.len());
     for p in poster {
         match p {
-            BokslutsPost::Kund { faktura_id, ver } => {
+            BokslutsPost::Kund { faktura_id, extra_faktura_id, ver } => {
                 let v = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?;
                 sqlx::query(
                     "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
@@ -596,6 +667,16 @@ pub async fn bokfor_bokslutsfordringar(
                 .bind(ctx.actor.user_id)
                 .execute(&mut *tx)
                 .await?;
+                if let Some(extra_id) = extra_faktura_id {
+                    sqlx::query(
+                        "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
+                    )
+                    .bind(v.verifikation.id)
+                    .bind(extra_id)
+                    .bind(ctx.actor.user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sparade.push(v);
             }
             BokslutsPost::Lev { underlag_id, ver } => {

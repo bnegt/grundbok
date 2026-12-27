@@ -248,3 +248,43 @@ async fn undertecknat_arsbokslut_ar_en_bilaga_och_galler_ensamt_for_aret() {
     let hinder = bokslut::arsavslut_hinder(&db, ctx.id(), ar2.id).await.unwrap();
     assert!(hinder.is_empty(), "det undertecknade exemplaret ska inte hindra nästa år: {hinder:?}");
 }
+
+#[tokio::test]
+async fn kontantmetoden_kreditfaktura_i_januari_fore_bokslut_bokfors_mot_1510() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    let ar2025 = boka(&db, &ctx, dag(2025, 3, 1), &[(1910, 10_000), (2018, -10_000)]).await;
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Storgatan 1", "Stockholm", "").await.unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Tjänst".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000,
+            momssats: 25,
+            extern_artikel_ref: String::new(),
+        }],
+    )
+    .await
+    .unwrap();
+    let f = faktura::utfarda(&db, &ctx, utkast.id, dag(2025, 3, 15)).await.unwrap();
+
+    // Kreditera hela fakturan 15 januari 2026 INNAN bokfor_bokslutsfordringar för 2025
+    faktura::kreditera(&db, &ctx, f.id, dag(2026, 1, 15), None, "").await.unwrap();
+
+    // Provkör och bokför bokslutsfordringar för 2025 -> både fordran (2025-12-31) och kredit (2026-01-15)
+    let prov = bokslut::provkor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(prov.len(), 2);
+
+    let vers = bokslut::bokfor_bokslutsfordringar(&db, &ctx, ar2025.id).await.unwrap();
+    assert_eq!(vers.len(), 2);
+
+    // Sammanlagt över båda åren ska 1510, 3001 och 2611 vara 0
+    assert_eq!(saldo(&db, 1510).await, 0, "1510 ska nollas av kreditfakturan");
+    assert_eq!(saldo(&db, 3001).await, 0, "3001 ska nollas av kreditfakturan");
+    assert_eq!(saldo(&db, 2611).await, 0, "2611 ska nollas av kreditfakturan");
+}

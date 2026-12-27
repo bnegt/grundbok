@@ -424,3 +424,202 @@ pub async fn bokfor_avskrivning(
     tx.commit().await?;
     Ok(ver)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn bygg_avyttring_verifikation(
+    inv: &Inventarie,
+    slag: &str,
+    datum: NaiveDate,
+    ersattning_ore: Ore,
+    moms_ore: Ore,
+    betalkonto: u16,
+    motpart: &str,
+) -> Result<NyVerifikation> {
+    if !matches!(slag, "sald" | "utrangerad") {
+        return Err(Fel::regel("Välj avgångsslag: 'sald' eller 'utrangerad'."));
+    }
+    if !inv.avgang.is_empty() {
+        return Err(Fel::konflikt(
+            "Inventarien är redan registrerad som såld eller utrangerad.",
+        ));
+    }
+    let ansk = NaiveDate::parse_from_str(&inv.anskaffad, "%Y-%m-%d")
+        .map_err(|_| Fel::regel("Ogiltigt anskaffningsdatum på inventarien"))?;
+    if datum < ansk {
+        return Err(Fel::regel(format!(
+            "Avgångsdatum ({datum}) kan inte vara tidigare än anskaffningsdatum ({ansk})."
+        )));
+    }
+    if ersattning_ore.raw() < 0 || moms_ore.raw() < 0 {
+        return Err(Fel::regel("Ersättning och moms kan inte vara negativa."));
+    }
+    if slag == "utrangerad" && (!ersattning_ore.is_zero() || !moms_ore.is_zero()) {
+        return Err(Fel::regel(
+            "En utrangerad (skrotad) inventarie kan inte ha ersättning eller moms.",
+        ));
+    }
+
+    let hist: std::collections::BTreeMap<String, i64> =
+        serde_json::from_str(&inv.avskrivningar).unwrap_or_default();
+    let ack: i64 = hist.values().sum::<i64>().clamp(0, inv.anskaffning_ore);
+    let restvarde = inv.anskaffning_ore - ack;
+    let resultat = ersattning_ore.raw() - restvarde;
+
+    let mut rader = Vec::new();
+    let total_in = ersattning_ore + moms_ore;
+    if !total_in.is_zero() {
+        rader.push(NyRad {
+            konto: betalkonto,
+            ore: total_in,
+        });
+    }
+    if !moms_ore.is_zero() {
+        rader.push(NyRad {
+            konto: 2611,
+            ore: -moms_ore,
+        });
+    }
+    if ack > 0 {
+        rader.push(NyRad {
+            konto: crate::planenlig::ackumulerat_konto(inv.konto_id as u16),
+            ore: Ore(ack),
+        });
+    }
+    rader.push(NyRad {
+        konto: inv.konto_id as u16,
+        ore: Ore(-inv.anskaffning_ore),
+    });
+    if resultat > 0 {
+        rader.push(NyRad {
+            konto: crate::kontoplan::AVYTTRINGSVINST,
+            ore: Ore(-resultat),
+        });
+    } else if resultat < 0 {
+        rader.push(NyRad {
+            konto: crate::kontoplan::AVYTTRINGSFORLUST,
+            ore: Ore(-resultat),
+        });
+    }
+
+    let etikett = if slag == "sald" { "Försäljning" } else { "Utrangering" };
+    let mp = if motpart.trim().is_empty() {
+        INTERN.to_string()
+    } else {
+        motpart.trim().to_string()
+    };
+
+    Ok(NyVerifikation {
+        datum,
+        text: format!("{etikett} inventarie: {}", inv.namn),
+        motpart: mp,
+        hanvisning: format!("Inventarie #{} ({slag})", inv.id),
+        kalla: "inventarie".to_string(),
+        rader,
+        rattar_id: None,
+        i_last_period: false,
+    })
+}
+
+/// Provkör försäljning eller utrangering av ett inventarie utan att spara något.
+#[allow(clippy::too_many_arguments)]
+pub async fn provkor_avyttra(
+    db: &Db,
+    ctx: &ForetagCtx,
+    inventarie_id: i64,
+    slag: &str,
+    datum: NaiveDate,
+    ersattning_ore: Ore,
+    moms_ore: Ore,
+    betalkonto: u16,
+    motpart: &str,
+) -> Result<tjanst::ProvkorResultat> {
+    let inv: Inventarie =
+        sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+            .bind(inventarie_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
+    let ny_ver = bygg_avyttring_verifikation(
+        &inv,
+        slag,
+        datum,
+        ersattning_ore,
+        moms_ore,
+        betalkonto,
+        motpart,
+    )?;
+    tjanst::provkor(db, ctx, &ny_ver).await
+}
+
+/// Registrerar och bokför försäljning eller utrangering av ett inventarie.
+#[allow(clippy::too_many_arguments)]
+pub async fn avyttra(
+    db: &Db,
+    ctx: &ForetagCtx,
+    inventarie_id: i64,
+    slag: &str,
+    datum: NaiveDate,
+    ersattning_ore: Ore,
+    moms_ore: Ore,
+    betalkonto: u16,
+    motpart: &str,
+) -> Result<(Inventarie, VerifikationMedRader)> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let inv: Inventarie =
+        sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+            .bind(inventarie_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Inventarien finns inte"))?;
+
+    let ny_ver = bygg_avyttring_verifikation(
+        &inv,
+        slag,
+        datum,
+        ersattning_ore,
+        moms_ore,
+        betalkonto,
+        motpart,
+    )?;
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
+
+    let d_str = datum.format("%Y-%m-%d").to_string();
+    sqlx::query(
+        "UPDATE inventarie SET avgang = ?, avgang_datum = ?, ersattning_ore = ?, avgang_ver_id = ? \
+         WHERE id = ?",
+    )
+    .bind(slag)
+    .bind(&d_str)
+    .bind(ersattning_ore.raw())
+    .bind(ver.verifikation.id)
+    .bind(inv.id)
+    .execute(&mut *tx)
+    .await?;
+
+    let uppd: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
+        .bind(inv.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Db::logga_andring(
+        &mut tx,
+        ctx,
+        "Inventarie",
+        uppd.id,
+        "andrad",
+        &uppd.namn,
+        &serde_json::json!({
+            "avgang": slag,
+            "avgang_datum": d_str,
+            "ersattning_ore": ersattning_ore.raw(),
+            "verifikation_id": ver.verifikation.id,
+        }),
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok((uppd, ver))
+}

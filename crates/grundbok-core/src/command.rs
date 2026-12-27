@@ -241,6 +241,19 @@ pub enum Command {
         #[serde(default)]
         anteckning: String,
     },
+    AvyttraInventarie {
+        inventarie_id: i64,
+        slag: String,
+        datum: NaiveDate,
+        #[serde(default)]
+        ersattning_ore: Ore,
+        #[serde(default)]
+        moms_ore: Ore,
+        #[serde(default = "default_bankkonto")]
+        betalkonto: u16,
+        #[serde(default)]
+        motpart: String,
+    },
     BokforAvskrivningEf {
         ar_id: i64,
         /// `huvud`, `alternativ` eller `full`. Måste anges, så att ingen metod väljs av misstag.
@@ -418,6 +431,9 @@ fn default_true() -> bool {
 fn default_version() -> String {
     "0.1.0".to_string()
 }
+fn default_bankkonto() -> u16 {
+    1930
+}
 fn default_tolv() -> i32 {
     12
 }
@@ -463,6 +479,7 @@ impl Command {
             Self::TaBortBankregel { .. } => "ta_bort_bankregel",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
             Self::SkapaInventarie { .. } => "skapa_inventarie",
+            Self::AvyttraInventarie { .. } => "avyttra_inventarie",
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
@@ -549,6 +566,7 @@ impl Command {
             CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort en standardregel för bankrader" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
             CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till post i inventarieförteckningen" },
+            CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
@@ -977,6 +995,46 @@ pub async fn execute_med_filer(
             serde_json::to_value(
                 inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
             )?
+        }
+        Command::AvyttraInventarie {
+            inventarie_id,
+            slag,
+            datum,
+            ersattning_ore,
+            moms_ore,
+            betalkonto,
+            motpart,
+        } => {
+            if dry_run {
+                serde_json::to_value(
+                    inventarier::provkor_avyttra(
+                        db,
+                        ctx,
+                        inventarie_id,
+                        &slag,
+                        datum,
+                        ersattning_ore,
+                        moms_ore,
+                        betalkonto,
+                        &motpart,
+                    )
+                    .await?,
+                )?
+            } else {
+                let (inv, ver) = inventarier::avyttra(
+                    db,
+                    ctx,
+                    inventarie_id,
+                    &slag,
+                    datum,
+                    ersattning_ore,
+                    moms_ore,
+                    betalkonto,
+                    &motpart,
+                )
+                .await?;
+                json!({ "inventarie": inv, "verifikation": ver })
+            }
         }
         Command::BokforAvskrivningEf { ar_id, metod, manader } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;

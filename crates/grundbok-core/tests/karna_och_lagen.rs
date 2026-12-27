@@ -348,3 +348,74 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let zip_bytes = paket::exportera_paket(&db, &store, &ctx).await.unwrap();
     assert!(zip_bytes.len() > 100);
 }
+
+#[tokio::test]
+async fn kreditfaktura_skapas_bokfors_och_nollar_kundfordran() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Utveckling".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000,
+            momssats: 25,
+            extern_artikel_ref: "ART-1".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let orig = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2025, 4, 1).unwrap())
+        .await
+        .unwrap();
+
+    // Skapa och utfärda kreditfaktura via Command
+    let res = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::KrediteraFaktura {
+            faktura_id: orig.id,
+            datum: NaiveDate::from_ymd_opt(2025, 4, 5).unwrap(),
+            rader: None,
+            meddelande: "Felaktigt debiterad".to_string(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.result["krediterar_id"], orig.id);
+    assert_eq!(res.result["nummer"], 2);
+
+    // Saldo på 1510 ska nu vara 0 (original +125 000 + kredit -125 000)
+    let (saldo_1510,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE konto_id = 1510",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(saldo_1510, 0);
+
+    // Att kreditera kreditfakturan måste nekas
+    let kred_id = res.result["id"].as_i64().unwrap();
+    assert!(
+        faktura::kreditera(
+            &db,
+            &ctx,
+            kred_id,
+            NaiveDate::from_ymd_opt(2025, 4, 6).unwrap(),
+            None,
+            "",
+        )
+        .await
+        .is_err()
+    );
+}

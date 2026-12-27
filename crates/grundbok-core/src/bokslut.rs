@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection};
 
@@ -10,6 +11,7 @@ use crate::db::Db;
 use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
 use crate::filstore::FileStore;
 use crate::foretag::{hamta_foretag, Delagare, Foretag, Rakenskapsar};
+use crate::inventarier;
 use crate::kontoplan;
 use crate::reskontra;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader, INTERN};
@@ -70,10 +72,23 @@ pub fn fordela_hb(delagare: &[Delagare], belopp: Ore) -> BTreeMap<u8, Ore> {
     resultat
 }
 
+/// Sista dagen i årets sista momsperiod. Kvartal följer kalendern, så vid brutet räkenskapsår kan årets
+/// sista månader höra till ett kvartal som redovisas först nästa år.
+fn sista_momsdag(momsperiod: &str, ar_slut: NaiveDate) -> NaiveDate {
+    if momsperiod != "kvartal" || ar_slut.month().is_multiple_of(3) {
+        return ar_slut;
+    }
+    let forsta_manad = (ar_slut.month() - 1) / 3 * 3 + 1;
+    NaiveDate::from_ymd_opt(ar_slut.year(), forsta_manad, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or(ar_slut)
+}
+
 async fn arsavslut_hinder_fran(
     conn: &mut SqliteConnection,
     foretag: &Foretag,
     ar: &Rakenskapsar,
+    ib_12xx: Ore,
 ) -> Result<Vec<String>> {
     let mut hinder = Vec::new();
     let ar_slut = ar.slut_date()?;
@@ -114,7 +129,20 @@ async fn arsavslut_hinder_fran(
         .bind(ar.id)
         .fetch_all(&mut *conn)
         .await?;
-        if !oredovisad.is_empty() {
+        // Moms i ett kvartal som sträcker sig över årsskiftet redovisas i det år där kvartalet slutar
+        let (utanfor,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             WHERE v.ar_id = ? AND v.kalla <> 'moms' AND v.datum <= ? AND r.konto_id BETWEEN 2610 AND 2649 \
+               AND NOT EXISTS (SELECT 1 FROM momsperiod m \
+                               WHERE m.foretag_id = ? AND m.aterkallad = 0 AND m.start <= v.datum AND m.slut >= v.datum)",
+        )
+        .bind(ar.id)
+        .bind(sista_momsdag(&foretag.momsperiod, ar_slut).format("%Y-%m-%d").to_string())
+        .bind(foretag.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !oredovisad.is_empty() && utanfor > 0 {
             hinder.push(format!(
                 "Det finns oredovisad moms på momskonton (2610–2649) för {}. Bokför momsredovisningen först.",
                 ar.etikett()
@@ -167,14 +195,17 @@ async fn arsavslut_hinder_fran(
     .bind(&ar.slut)
     .fetch_one(&mut *conn)
     .await?;
-    if aktiva_inv > 0 {
-        let (har_avskr,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM verifikation WHERE ar_id = ? AND kalla = 'avskrivning'",
+    if aktiva_inv > 0 && !inventarier::avskrivning_ar_bokford(&mut *conn, ar.id).await? {
+        // Är allt redan avskrivet (12xx är noll) finns inget att bokföra
+        let (rorelse,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(SUM(r.ore), 0) FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             WHERE v.ar_id = ? AND r.konto_id BETWEEN 1200 AND 1299",
         )
         .bind(ar.id)
         .fetch_one(&mut *conn)
         .await?;
-        if har_avskr == 0 {
+        if ib_12xx.raw() + rorelse > 0 {
             hinder.push(format!(
                 "Det finns aktiva inventarier men ingen avskrivning är bokförd för {}.",
                 ar.etikett()
@@ -236,8 +267,9 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
             .fetch_optional(db.pool())
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar).await?);
     let mut conn = db.pool().acquire().await?;
-    let mut hinder = arsavslut_hinder_fran(&mut conn, &foretag, &ar).await?;
+    let mut hinder = arsavslut_hinder_fran(&mut conn, &foretag, &ar, ib_12xx).await?;
     drop(conn);
 
     // 8. Reskontra mot 1510 och 2440 per bokslutsdagen
@@ -604,6 +636,7 @@ pub async fn arsavslut(
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
     let reskontra_avst = reskontra::avstamning(db, ctx.id(), ar_for_reskontra.slut_date()?).await?;
+    let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar_for_reskontra).await?);
 
     let mut tx = db.begin_write().await?;
 
@@ -618,7 +651,7 @@ pub async fn arsavslut(
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
 
-    let mut hinder = arsavslut_hinder_fran(&mut tx, &foretag, &ar).await?;
+    let mut hinder = arsavslut_hinder_fran(&mut tx, &foretag, &ar, ib_12xx).await?;
     for avst in reskontra_avst {
         if !avst.skillnad.is_zero() {
             hinder.push(format!(

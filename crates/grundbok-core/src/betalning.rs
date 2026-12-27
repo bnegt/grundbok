@@ -215,8 +215,8 @@ pub async fn betala_kundfaktura(
         ore: belopp,
     }];
 
-    let (bokf_1510,): (Option<i64>,) = sqlx::query_as(
-        "SELECT SUM(r.ore) FROM verifikationrad r \
+    let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
          JOIN verifikation v ON v.id = r.verifikation_id \
          JOIN koppling k ON k.verifikation_id = v.id \
          WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ?",
@@ -229,7 +229,7 @@ pub async fn betala_kundfaktura(
 
     // Vid faktureringsmetoden – eller när en obetald kontantmetodsfaktura tagits upp på 1510 vid bokslut –
     // regleras betalningen mot 1510.
-    if foretag.bokforingsmetod() == Metod::Faktura || kvar_1510.raw() > 0 {
+    if foretag.bokforingsmetod() == Metod::Faktura || antal_1510 > 0 {
         let kvar = kvar_1510;
         if kvar.raw() <= 0 {
             return Err(Fel::konflikt("Fakturan är redan slutbetald"));
@@ -370,11 +370,6 @@ pub async fn bokfor_kundforlust(
     anledning: &str,
 ) -> Result<VerifikationMedRader> {
     let foretag = hamta_foretag(db, ctx.id()).await?;
-    if foretag.bokforingsmetod() != Metod::Faktura {
-        return Err(Fel::regel(
-            "Kundförlust bokförs bara i faktureringsmetoden (i kontantmetoden finns ingen bokförd kundfordran)",
-        ));
-    }
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
 
@@ -415,6 +410,11 @@ pub async fn bokfor_kundforlust(
     .await?;
     let kvar = Ore(bokf_1510.unwrap_or(0));
     if kvar.raw() <= 0 {
+        if foretag.bokforingsmetod() == Metod::Kontant {
+            return Err(Fel::regel(
+                "Vid kontantmetoden bokförs kundförlust bara på en fordran som tagits upp vid bokslut",
+            ));
+        }
         return Err(Fel::konflikt("Fakturan har ingen kvarvarande kundfordran"));
     }
 

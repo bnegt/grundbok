@@ -150,6 +150,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
+| `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
+| `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
 | `GET /api/v1/companies/{id}/closing/k2` | K2-årsredovisning för AB som JSON (inkl. flerårsöversikt & jämförelseår) |
 | `GET /api/v1/companies/{id}/closing/k2/pdf` | Komplett 4-sidig K2-årsredovisning (PDF inkl. fastställelseintyg) |
@@ -194,6 +196,8 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 Använd den beroendefria klienten i `clients/python/grundbok_client.py`:
 
+Med tjänstetoken måste varje skrivande anrop ange en aktiv användare i `X-Actor-Id` (`actor_id` i klienten), annars svarar servern `400`. En API-nyckel hör redan till en användare.
+
 ```python
 from grundbok_client import GrundbokClient
 
@@ -231,6 +235,8 @@ GRUNDBOK_TOKEN=gb_... \
 GRUNDBOK_COMPANY_ID=1 \
 cargo run -p grundbok-mcp
 ```
+
+Är token en tjänstetoken krävs även `GRUNDBOK_ACTOR_ID=<användar-id>` för att kunna lämna förslag.
 
 ---
 

@@ -159,7 +159,7 @@ pub async fn skapa_inventarie(
     Ok(inv)
 }
 
-fn summa_12xx(saldon: &std::collections::BTreeMap<u16, Ore>) -> Ore {
+pub(crate) fn summa_12xx(saldon: &std::collections::BTreeMap<u16, Ore>) -> Ore {
     saldon
         .iter()
         .filter(|(&k, _)| (1200..=1299).contains(&k))
@@ -173,11 +173,25 @@ pub async fn bokford_avskrivning(db: &Db, ar_id: i64) -> Result<Ore> {
     bokford_avskrivning_fran(&mut conn, ar_id).await
 }
 
+/// Finns årets avskrivning bokförd? En avskrivning som rättats bort räknas inte.
+pub(crate) async fn avskrivning_ar_bokford(conn: &mut SqliteConnection, ar_id: i64) -> Result<bool> {
+    let (antal,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM verifikation v \
+         WHERE v.ar_id = ? AND v.kalla = 'avskrivning' \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id)",
+    )
+    .bind(ar_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(antal > 0)
+}
+
 async fn bokford_avskrivning_fran(conn: &mut SqliteConnection, ar_id: i64) -> Result<Ore> {
     let row: (Option<i64>,) = sqlx::query_as(
         "SELECT SUM(r.ore) FROM verifikationrad r \
          JOIN verifikation v ON v.id = r.verifikation_id \
-         WHERE v.ar_id = ? AND v.kalla = 'avskrivning' AND r.konto_id BETWEEN 1200 AND 1299",
+         WHERE v.ar_id = ? AND v.kalla = 'avskrivning' AND r.konto_id BETWEEN 1200 AND 1299 \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id)",
     )
     .bind(ar_id)
     .fetch_one(&mut *conn)
@@ -200,7 +214,10 @@ async fn berakna_fran(
         let rows: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT r.konto_id, SUM(r.ore) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
-             WHERE v.ar_id = ? AND v.kalla <> 'avskrivning' GROUP BY r.konto_id",
+             WHERE v.ar_id = ? AND v.kalla <> 'avskrivning' \
+               AND NOT EXISTS (SELECT 1 FROM verifikation a \
+                               WHERE a.id = v.rattar_id AND a.ar_id = v.ar_id AND a.kalla = 'avskrivning') \
+             GROUP BY r.konto_id",
         )
         .bind(ar.id)
         .fetch_all(&mut *conn)

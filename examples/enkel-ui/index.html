@@ -21,6 +21,7 @@
     <label>Server-URL <input id="url" value="http://127.0.0.1:8100" /></label>
     <label>Token (Bearer) <input id="token" placeholder="gb_local_..." /></label>
     <label>Företags-ID <input id="cid" value="1" /></label>
+    <label>Användar-ID (krävs för att bokföra) <input id="actor" /></label>
     <p>
       <button onclick="hamtaVer()">Hämta verifikationer</button>
       <button class="sec" onclick="hamtaResultat()">Resultaträkning</button>
@@ -49,7 +50,7 @@
   <script>
     const $ = id => document.getElementById(id).value;
     const show = d => document.getElementById('out').textContent = JSON.stringify(d, null, 2);
-    const headers = () => ({ 'Authorization': 'Bearer ' + $('token'), 'Content-Type': 'application/json' });
+    const headers = () => ({ 'Authorization': 'Bearer ' + $('token'), 'Content-Type': 'application/json', ...($('actor') && { 'X-Actor-Id': $('actor') }) });
 
     async function hamtaVer() {
       const r = await fetch(`${$('url')}/api/v1/companies/${$('cid')}/vouchers`, { headers: headers() });

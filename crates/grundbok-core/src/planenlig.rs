@@ -195,8 +195,14 @@ pub async fn bokfor_ar(
         return Err(Fel::regel("Inget att skriva av för räkenskapsåret"));
     }
 
-    let ver = tjanst::bokfor(
-        db,
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    if crate::inventarier::avskrivning_ar_bokford(&mut tx, ar.id).await? {
+        return Err(Fel::konflikt("Årets avskrivning är redan bokförd."));
+    }
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum: ar.slut_date()?,
@@ -220,16 +226,17 @@ pub async fn bokfor_ar(
         let (raw,): (String,) =
             sqlx::query_as("SELECT avskrivningar FROM inventarie WHERE id = ?")
                 .bind(r.inventarie_id)
-                .fetch_one(db.pool())
+                .fetch_one(&mut *tx)
                 .await?;
         let mut hist: BTreeMap<String, i64> = serde_json::from_str(&raw).unwrap_or_default();
         hist.insert(ar_key.clone(), r.arets.raw());
         sqlx::query("UPDATE inventarie SET avskrivningar = ? WHERE id = ?")
             .bind(serde_json::to_string(&hist)?)
             .bind(r.inventarie_id)
-            .execute(db.pool())
+            .execute(&mut *tx)
             .await?;
     }
 
+    tx.commit().await?;
     Ok(ver)
 }

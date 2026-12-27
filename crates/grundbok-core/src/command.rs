@@ -195,7 +195,7 @@ pub enum Command {
     },
     BokforAvskrivningEf {
         ar_id: i64,
-        #[serde(default = "default_huvud")]
+        /// `huvud`, `alternativ` eller `full`. Måste anges, så att ingen metod väljs av misstag.
         metod: String,
         #[serde(default = "default_tolv")]
         manader: i32,
@@ -325,9 +325,6 @@ fn default_true() -> bool {
 }
 fn default_version() -> String {
     "0.1.0".to_string()
-}
-fn default_huvud() -> String {
-    "huvud".to_string()
 }
 fn default_tolv() -> i32 {
     12

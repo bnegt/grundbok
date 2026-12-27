@@ -79,6 +79,7 @@ async fn las_av_underlag_via_api() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{}/commands?dry_run={dry_run}", f.id))
                 .header(header::AUTHORIZATION, "Bearer token")
+                .header("x-actor-id", uid.to_string())
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("idempotency-key", kommando.to_string().replace(|c: char| !c.is_ascii(), ""))
                 .body(Body::from(kommando.to_string()))

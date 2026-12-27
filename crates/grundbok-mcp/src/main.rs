@@ -17,6 +17,9 @@ struct Cli {
     token: String,
     #[arg(long, env = "GRUNDBOK_COMPANY_ID", default_value_t = 1)]
     company_id: i64,
+    /// Användare som förslagen lämnas av. Krävs med tjänstetoken; en API-nyckel har redan en användare.
+    #[arg(long, env = "GRUNDBOK_ACTOR_ID")]
+    actor_id: Option<i64>,
 }
 
 async fn call_tool(cli: &Cli, client: &reqwest::Client, name: &str, args: &Value) -> Result<Value> {
@@ -51,9 +54,13 @@ async fn call_tool(cli: &Cli, client: &reqwest::Client, name: &str, args: &Value
                 .await?
         }
         "foresla_verifikation" => {
-            client
+            let mut anrop = client
                 .post(format!("{base}/api/v1/companies/{cid}/proposals"))
-                .bearer_auth(&cli.token)
+                .bearer_auth(&cli.token);
+            if let Some(id) = cli.actor_id {
+                anrop = anrop.header("X-Actor-Id", id);
+            }
+            anrop
                 .json(args)
                 .send()
                 .await?

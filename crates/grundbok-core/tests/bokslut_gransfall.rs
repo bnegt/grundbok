@@ -5,7 +5,7 @@ use grundbok_core::betalning::{betala_kundfaktura, bokfor_kundforlust};
 use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
-use grundbok_core::{bokslut, inventarier, planenlig, reskontra};
+use grundbok_core::{bokslut, inventarier, moms, planenlig, reskontra};
 use grundbok_core::{Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
 
 fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
@@ -155,4 +155,36 @@ async fn kundforlust_aret_efter_gar_att_bokfora_mot_fordran_fran_bokslutet() {
     bokfor_kundforlust(&db, &ctx, f.id, dag(2026, 6, 1), None, "Konkurs").await.unwrap();
     assert_eq!(saldo(&db, 1510).await, 0);
     assert!(betala_kundfaktura(&db, &ctx, f.id, dag(2026, 6, 2), Ore(125_000), None, None, false).await.is_err());
+}
+
+#[tokio::test]
+async fn kvartalsmoms_over_brutet_arsskifte_hindrar_inte_arsavslut() {
+    let (db, ctx) = miljo(Bolagsform::Ab, Metod::Faktura).await;
+    sqlx::query("UPDATE foretag SET momsperiod = 'kvartal', ar_borjar = 2 WHERE id = ?")
+        .bind(ctx.id())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let momshinder = |ar_id: i64| {
+        let (db, id) = (&db, ctx.id());
+        async move {
+            let h = bokslut::arsavslut_hinder(db, id, ar_id).await.unwrap();
+            h.iter().any(|h| h.contains("oredovisad moms"))
+        }
+    };
+    let forsaljning = [(1930, 125_000), (3001, -100_000), (2611, -25_000)];
+    // Räkenskapsåret är februari 2024 till januari 2025. Januari hör till kvartal 1 2025.
+    let ar1 = boka(&db, &ctx, dag(2024, 11, 5), &forsaljning).await;
+    assert_eq!((ar1.start.as_str(), ar1.slut.as_str()), ("2024-02-01", "2025-01-31"));
+    boka(&db, &ctx, dag(2025, 1, 15), &forsaljning).await;
+    assert!(momshinder(ar1.id).await, "kvartal 4 är inte redovisat");
+    for (m1, m2, d2) in [(1, 3, 31), (4, 6, 30), (7, 9, 30), (10, 12, 31)] {
+        moms::bokfor_period(&db, &ctx, dag(2024, m1, 1), dag(2024, m2, d2)).await.unwrap();
+    }
+    assert!(!momshinder(ar1.id).await, "januari redovisas med kvartal 1 nästa räkenskapsår");
+
+    let ar2 = boka(&db, &ctx, dag(2025, 3, 5), &forsaljning).await;
+    assert!(momshinder(ar2.id).await);
+    moms::bokfor_period(&db, &ctx, dag(2025, 1, 1), dag(2025, 3, 31)).await.unwrap();
+    assert!(!momshinder(ar2.id).await, "momsen från januari nollades i det nya året");
 }

@@ -2,19 +2,21 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqliteConnection};
+use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
 use crate::filstore::FileStore;
-use crate::foretag::{hamta_foretag, Delagare, Foretag, Rakenskapsar};
+use crate::foretag::{alla_konton, hamta_foretag, Delagare, Foretag, Konto, Rakenskapsar};
 use crate::inventarier;
 use crate::kontoplan;
 use crate::reskontra;
-use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader, INTERN};
+use crate::tjanst::{
+    self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad, INTERN,
+};
 use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
 use crate::underlag::Underlag;
 
@@ -520,100 +522,184 @@ async fn samla_obokforda_kontant_poster(
     Ok(poster)
 }
 
-/// Provkör bokföring av obetalda kund- och leverantörsfakturor vid bokslut (kontantmetoden, 5 kap. 2 § BFL).
+/// `datum`, eller den första dagen efter det som inte ligger i ett stängt år eller en låst period.
+async fn forsta_oppna_dag(tx: &mut Transaction<'_, Sqlite>, foretag_id: i64, datum: NaiveDate) -> Result<NaiveDate> {
+    let mut dag = datum;
+    loop {
+        let ar: Option<Rakenskapsar> = sqlx::query_as(
+            "SELECT * FROM rakenskapsar WHERE foretag_id = ?1 AND start <= ?2 AND slut >= ?2 LIMIT 1",
+        )
+        .bind(foretag_id)
+        .bind(dag.format("%Y-%m-%d").to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(ar) = ar else { return Ok(dag) };
+        let last = if ar.stangt {
+            Some(ar.slut_date()?)
+        } else {
+            ar.last_till
+                .as_deref()
+                .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
+                .transpose()
+                .map_err(|_| Fel::regel("Ogiltigt låsdatum"))?
+        };
+        match last {
+            Some(l) if dag <= l => dag = l + Duration::days(1),
+            _ => return Ok(dag),
+        }
+    }
+}
+
+/// Fordran har tagits upp på bokslutsdagen. Betalningar som redan bokförts efter den rättas så att de
+/// går mot 1510, annars räknas intäkten och momsen både i det gamla och det nya året.
+async fn flytta_senare_betalningar(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    faktura_id: i64,
+    ar_slut: &str,
+    fordran: &VerifikationMedRader,
+) -> Result<Vec<VerifikationMedRader>> {
+    let mut intaktskonton: Vec<i64> = fordran.rader.iter().map(|r| r.konto_id).collect();
+    intaktskonton.retain(|&k| k != i64::from(kontoplan::KUNDFORDRAN));
+
+    let senare: Vec<Verifikation> = sqlx::query_as(
+        "SELECT v.* FROM verifikation v \
+         WHERE v.datum > ? AND EXISTS (SELECT 1 FROM koppling k \
+             WHERE k.verifikation_id = v.id AND k.faktura_id = ? AND k.makulerad = 0) \
+         ORDER BY v.datum, v.id",
+    )
+    .bind(ar_slut)
+    .bind(faktura_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut ut = Vec::new();
+    for v in senare {
+        let rader: Vec<VerifikationRad> =
+            sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id")
+                .bind(v.id)
+                .fetch_all(&mut **tx)
+                .await?;
+        let (intakt, ovriga): (Vec<_>, Vec<_>) =
+            rader.into_iter().partition(|r| intaktskonton.contains(&r.konto_id));
+        let summa: i64 = intakt.iter().map(|r| r.ore).sum();
+        if summa == 0 {
+            continue;
+        }
+        let (andra,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM koppling \
+             WHERE verifikation_id = ? AND makulerad = 0 AND faktura_id IS NOT NULL AND faktura_id <> ?",
+        )
+        .bind(v.id)
+        .bind(faktura_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if andra > 0 {
+            return Err(Fel::regel(format!(
+                "{}{} den {} betalar flera fakturor. Rätta den till en verifikation per faktura först.",
+                v.serie, v.nummer, v.datum
+            )));
+        }
+        let mut nya: Vec<NyRad> =
+            ovriga.iter().map(|r| NyRad { konto: r.konto_id as u16, ore: Ore(r.ore) }).collect();
+        nya.push(NyRad { konto: kontoplan::KUNDFORDRAN, ore: Ore(summa) });
+        let datum = NaiveDate::parse_from_str(&v.datum, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+        let datum = forsta_oppna_dag(tx, ctx.id(), datum).await?;
+        let (vandning, ny) = tjanst::ratta_tx(tx, konton, ctx, v.id, Some(datum), Some(nya), None).await?;
+        ut.push(vandning);
+        ut.extend(ny);
+    }
+    Ok(ut)
+}
+
+/// Provkör bokföring av obetalda kund- och leverantörsfakturor vid bokslut: samma väg som
+/// `bokfor_bokslutsfordringar()`, men allt rullas tillbaka.
 pub async fn provkor_bokslutsfordringar(
     db: &Db,
     ctx: &ForetagCtx,
     ar_id: i64,
 ) -> Result<Vec<ProvkorResultat>> {
-    let foretag = hamta_foretag(db, ctx.id()).await?;
-    if foretag.bokforingsmetod() != Metod::Kontant {
-        return Err(Fel::regel(
-            "Bokslutsfordringar används bara vid kontantmetoden",
-        ));
-    }
-    let ar: Rakenskapsar =
-        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
-            .bind(ar_id)
-            .bind(ctx.id())
-            .fetch_optional(db.pool())
-            .await?
-            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
-    if ar.stangt {
-        return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
-    }
-    let mut conn = db.pool().acquire().await?;
-    let poster = samla_obokforda_kontant_poster(&mut conn, ctx.id(), &ar).await?;
-    drop(conn);
-
-    let mut ut = Vec::with_capacity(poster.len());
-    for p in poster {
-        let ver = match p {
-            BokslutsPost::Kund { ver, .. } | BokslutsPost::Lev { ver, .. } => ver,
-        };
-        ut.push(tjanst::provkor(db, ctx, &ver).await?);
-    }
-    Ok(ut)
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let sparade = bokslutsfordringar_tx(&mut tx, &konton, ctx, ar_id).await?;
+    tx.rollback().await?;
+    sparade
+        .into_iter()
+        .map(|v| {
+            let datum = NaiveDate::parse_from_str(&v.verifikation.datum, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+            Ok(ProvkorResultat::fran(datum, v, &konton))
+        })
+        .collect()
 }
 
 /// Bokför obetalda kund- och leverantörsfakturor mot 1510 och 2440 på bokslutsdagen (kontantmetoden, 5 kap. 2 § BFL).
+///
+/// Har en kundfaktura redan betalats efter bokslutsdagen rättas betalningen så att den går mot 1510.
+/// Svaret innehåller alla nya verifikationer, även rättelserna.
 pub async fn bokfor_bokslutsfordringar(
     db: &Db,
     ctx: &ForetagCtx,
     ar_id: i64,
 ) -> Result<Vec<VerifikationMedRader>> {
-    let foretag = hamta_foretag(db, ctx.id()).await?;
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let sparade = bokslutsfordringar_tx(&mut tx, &konton, ctx, ar_id).await?;
+    tx.commit().await?;
+    Ok(sparade)
+}
+
+async fn bokslutsfordringar_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+) -> Result<Vec<VerifikationMedRader>> {
+    let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Företaget finns inte"))?;
     if foretag.bokforingsmetod() != Metod::Kontant {
         return Err(Fel::regel(
             "Bokslutsfordringar används bara vid kontantmetoden",
         ));
     }
-    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
-
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
             .bind(ar_id)
             .bind(ctx.id())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
     }
 
-    let poster = samla_obokforda_kontant_poster(&mut tx, ctx.id(), &ar).await?;
+    let poster = samla_obokforda_kontant_poster(tx, ctx.id(), &ar).await?;
     let mut sparade = Vec::with_capacity(poster.len());
     for p in poster {
-        match p {
-            BokslutsPost::Kund { faktura_id, ver } => {
-                let v = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?;
-                sqlx::query(
-                    "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
-                )
-                .bind(v.verifikation.id)
-                .bind(faktura_id)
-                .bind(ctx.actor.user_id)
-                .execute(&mut *tx)
-                .await?;
-                sparade.push(v);
-            }
-            BokslutsPost::Lev { underlag_id, ver } => {
-                let v = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ver).await?;
-                sqlx::query(
-                    "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
-                )
-                .bind(v.verifikation.id)
-                .bind(underlag_id)
-                .bind(ctx.actor.user_id)
-                .execute(&mut *tx)
-                .await?;
-                sparade.push(v);
-            }
-        }
+        let (faktura_id, underlag_id, ver) = match p {
+            BokslutsPost::Kund { faktura_id, ver } => (Some(faktura_id), None, ver),
+            BokslutsPost::Lev { underlag_id, ver } => (None, Some(underlag_id), ver),
+        };
+        let v = tjanst::bokfor_tx(tx, konton, ctx, &ver).await?;
+        sqlx::query("INSERT INTO koppling (verifikation_id, faktura_id, underlag_id, skapad_av_id) VALUES (?, ?, ?, ?)")
+            .bind(v.verifikation.id)
+            .bind(faktura_id)
+            .bind(underlag_id)
+            .bind(ctx.actor.user_id)
+            .execute(&mut **tx)
+            .await?;
+        let rattade = match faktura_id {
+            Some(id) => flytta_senare_betalningar(tx, konton, ctx, id, &ar.slut, &v).await?,
+            None => Vec::new(),
+        };
+        sparade.push(v);
+        sparade.extend(rattade);
     }
-
-    tx.commit().await?;
     Ok(sparade)
 }
 

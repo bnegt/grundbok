@@ -356,3 +356,28 @@ async fn momsperiod_over_ett_arsskifte_laser_och_oppnar_bada_aren() {
     moms::aterkalla_period(&m.db, &m.ctx, r.momsperiod.id, None).await.unwrap();
     assert_eq!(las().await, vec![(None,), (None,)]);
 }
+
+#[tokio::test]
+async fn betalning_och_kundforlust_nekas_fore_fakturadatum() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await; // utfärdad 2025-04-01
+
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(3, 31), Ore(125_000), None, None, false)
+            .await
+            .is_err(),
+        "betalning före fakturadatum måste nekas"
+    );
+    assert!(
+        grundbok_core::betalning::bokfor_kundforlust(&m.db, &m.ctx, f.id, d(3, 31), None, "Konkurs")
+            .await
+            .is_err(),
+        "kundförlust före fakturadatum måste nekas"
+    );
+
+    // Samma dag som fakturadatum fungerar
+    betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 1), Ore(125_000), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(saldo(&m, 1510).await, 0);
+}

@@ -221,6 +221,7 @@ async fn sokning_hittar_stora_och_sma_svenska_bokstaver() {
 async fn undertecknat_arsbokslut_ar_en_bilaga_och_galler_ensamt_for_aret() {
     let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
     let ar = boka(&db, &ctx, dag(2024, 3, 1), &[(1910, 10_000), (3004, -10_000)]).await;
+    moms::bokfor_period(&db, &ctx, dag(2024, 1, 1), dag(2024, 12, 31)).await.unwrap();
     bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap();
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar.id).fetch_one(db.pool()).await.unwrap();
@@ -245,6 +246,7 @@ async fn undertecknat_arsbokslut_ar_en_bilaga_och_galler_ensamt_for_aret() {
 
     underlag::markera_bilaga(&db, &ctx, fil2.id, None).await.unwrap();
     let ar2 = boka(&db, &ctx, dag(2025, 3, 1), &[(1910, 10_000), (3004, -10_000)]).await;
+    moms::bokfor_period(&db, &ctx, dag(2025, 1, 1), dag(2025, 12, 31)).await.unwrap();
     let hinder = bokslut::arsavslut_hinder(&db, ctx.id(), ar2.id).await.unwrap();
     assert!(hinder.is_empty(), "det undertecknade exemplaret ska inte hindra nästa år: {hinder:?}");
 }

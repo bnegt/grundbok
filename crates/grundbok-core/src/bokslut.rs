@@ -95,8 +95,8 @@ async fn arsavslut_hinder_fran(
     let mut hinder = Vec::new();
     let ar_slut = ar.slut_date()?;
 
-    // 1. Pågående år får inte stängas före bokslutsdagen
-    if ar_slut > idag() {
+    // 1. Året får stängas först när bokslutsdagen har passerat
+    if ar_slut >= idag() {
         hinder.push(format!(
             "Räkenskapsåret {} är inte slut ännu (slutar {}).",
             ar.etikett(),
@@ -119,7 +119,7 @@ async fn arsavslut_hinder_fran(
         ));
     }
 
-    // 3. Oredovisad moms på momskonton (2610–2649) för momsregistrerade företag
+    // 3. Momsregistrerade företag ska ha redovisat hela året, även när ingen moms finns
     if foretag.momsregistrerad {
         let oredovisad: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT r.konto_id, SUM(r.ore) as s \
@@ -144,10 +144,23 @@ async fn arsavslut_hinder_fran(
         .bind(foretag.id)
         .fetch_one(&mut *conn)
         .await?;
+        let sista_dag = sista_momsdag(&foretag.momsperiod, ar_slut);
+        let (sista_redovisad,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM momsperiod \
+                            WHERE foretag_id = ?1 AND aterkallad = 0 AND start <= ?2 AND slut >= ?2)",
+        )
+        .bind(foretag.id)
+        .bind(sista_dag.format("%Y-%m-%d").to_string())
+        .fetch_one(&mut *conn)
+        .await?;
         if !oredovisad.is_empty() && utanfor > 0 {
             hinder.push(format!(
                 "Det finns oredovisad moms på momskonton (2610–2649) för {}. Bokför momsredovisningen först.",
                 ar.etikett()
+            ));
+        } else if !sista_redovisad && sista_dag >= ar.start_date()? {
+            hinder.push(format!(
+                "Momsen till och med {sista_dag} är inte redovisad. Bokför momsperioden, även om ingen moms finns."
             ));
         }
     }
@@ -254,6 +267,21 @@ async fn arsavslut_hinder_fran(
                 ));
             }
             _ => {}
+        }
+    }
+
+    // Kontantmetoden: obetalda fakturor ska tas upp per bokslutsdagen (5 kap. 2 § BFL)
+    if foretag.bokforingsmetod() == Metod::Kontant {
+        match samla_obokforda_kontant_poster(&mut *conn, foretag.id, ar).await {
+            Ok(p) if p.is_empty() => {}
+            Ok(p) => hinder.push(format!(
+                "{} bokslutsposter för obetalda kund- och leverantörsfakturor är inte bokförda på 1510/2440 per {} (5 kap. 2 § BFL).",
+                p.len(),
+                ar.slut
+            )),
+            // Till exempel en leverantörsfaktura utan kostnadskonto
+            Err(Fel::Regel(orsak)) => hinder.push(orsak),
+            Err(e) => return Err(e),
         }
     }
 
@@ -827,15 +855,6 @@ pub async fn arsavslut(
             "Årsavslut kan inte genomföras: {}",
             hinder.join(" ")
         )));
-    }
-    if foretag.bokforingsmetod() == Metod::Kontant {
-        let obokforda = samla_obokforda_kontant_poster(&mut tx, ctx.id(), &ar).await?;
-        if !obokforda.is_empty() {
-            return Err(Fel::regel(format!(
-                "Vid kontantmetoden måste {} obetalda kund-/leverantörsfakturor tas upp på 1510/2440 per bokslutsdagen (5 kap. 2 § BFL) innan årsavslut.",
-                obokforda.len()
-            )));
-        }
     }
 
     let res = tjanst::resultat_tx(&mut tx, ar.id).await?;

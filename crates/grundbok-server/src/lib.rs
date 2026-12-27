@@ -295,16 +295,51 @@ async fn authenticate(
 
     // 1. Tjänstetoken / lokal start-token
     if token_hash == state.service_token_hash {
-        let actor_id: i64 = headers
+        let actor_id_raw = headers
             .get("x-actor-id")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+            .map(str::trim);
+        let ar_skrivande = kravd_ratt != "las";
+        let (actor_id, anvandarnamn) = match actor_id_raw {
+            None | Some("") => {
+                if ar_skrivande {
+                    return Err(ApiError(Fel::regel(
+                        "X-Actor-Id krävs vid skrivande anrop med tjänstetoken",
+                    )));
+                }
+                (0, "system".to_string())
+            }
+            Some(s) => {
+                let id: i64 = s
+                    .parse()
+                    .map_err(|_| ApiError(Fel::regel(format!("Ogiltigt X-Actor-Id: '{s}'"))))?;
+                let rad: Option<(String, bool)> =
+                    sqlx::query_as("SELECT anvandarnamn, aktiv FROM anvandare WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(state.db.pool())
+                        .await
+                        .map_err(Fel::Databas)?;
+                match rad {
+                    Some((namn, true)) => (id, namn),
+                    Some((_, false)) => {
+                        return Err(ApiError(Fel::regel(format!(
+                            "Användare {id} (X-Actor-Id) är inaktiv"
+                        ))));
+                    }
+                    None => {
+                        return Err(ApiError(Fel::regel(format!(
+                            "Användare {id} (X-Actor-Id) finns inte"
+                        ))));
+                    }
+                }
+            }
+        };
         let actor_name = headers
             .get("x-actor-name")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("system")
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or(anvandarnamn);
         return Ok(ForetagCtx::new(
             company_id,
             Actor::new(actor_id, actor_name, "service"),
@@ -805,8 +840,8 @@ async fn sie4_ep(
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let text = sie::exportera(&state.db, &ctx, &ar).await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+    let bytes = sie::exportera_pc8(&state.db, &ctx, &ar).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=IBM437")], bytes).into_response())
 }
 
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/proposals", request_body = ForslagReq, responses((status = 201)))]
@@ -1138,6 +1173,19 @@ async fn lista_momsperioder_ep(
     Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
 }
 
+async fn giltiga_momsperioder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<Vec<grundbok_core::moms::MomsperiodVal>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(
+        grundbok_core::moms::perioder_for_ar(&state.db, ctx.id(), &ar).await?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BankStatusQuery {
     pub status: Option<String>,
@@ -1255,6 +1303,22 @@ async fn lista_bankrader_ep(
     ))
 }
 
+async fn arsavslut_hinder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let hinder = grundbok_core::bokslut::arsavslut_hinder(&state.db, ctx.id(), ar.id).await?;
+    Ok(Json(serde_json::json!({
+        "ar_id": ar.id,
+        "kan_stangas": hinder.is_empty(),
+        "hinder": hinder,
+    })))
+}
+
 /// Realtidsström (Server-Sent Events) för ett företag.
 /// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
 async fn events_sse_ep(
@@ -1316,6 +1380,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
@@ -1329,6 +1394,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
+        .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))

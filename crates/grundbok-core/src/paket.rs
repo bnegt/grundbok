@@ -30,14 +30,14 @@ pub async fn exportera_paket(db: &Db, store: &FileStore, ctx: &ForetagCtx) -> Re
 
         let mut manifest_filer = Vec::new();
         for ar in &ar_lista {
-            let sie_text = sie::exportera(db, ctx, ar).await?;
+            let sie_bytes = sie::exportera_pc8(db, ctx, ar).await?;
             let namn = format!("sie/{}.se", ar.etikett().replace('/', "-"));
             zip.start_file(&namn, opts)
                 .map_err(|e| Fel::regel(format!("ZIP-fel: {e}")))?;
-            zip.write_all(sie_text.as_bytes())?;
+            zip.write_all(&sie_bytes)?;
             manifest_filer.push(serde_json::json!({
                 "fil": namn,
-                "sha256": FileStore::sha256_hex(sie_text.as_bytes()),
+                "sha256": FileStore::sha256_hex(&sie_bytes),
             }));
         }
 

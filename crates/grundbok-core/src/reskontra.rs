@@ -147,15 +147,28 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
         }
     } else {
         let underlag: Vec<Underlag> = sqlx::query_as(
-            "SELECT * FROM underlag WHERE foretag_id = ? AND status = 'obetald' AND (datum IS NULL OR datum <= ?) ORDER BY datum, id",
+            "SELECT * FROM underlag u \
+             WHERE u.foretag_id = ? \
+               AND ( \
+                 (u.status = 'obetald' AND (u.datum IS NULL OR u.datum <= ?)) \
+                 OR EXISTS ( \
+                   SELECT 1 FROM koppling k \
+                   JOIN verifikation v ON v.id = k.verifikation_id \
+                   JOIN verifikationrad r ON r.verifikation_id = v.id \
+                   WHERE k.underlag_id = u.id AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ? \
+                 ) \
+               ) \
+             ORDER BY u.datum, u.id",
         )
         .bind(foretag_id)
+        .bind(&dag_str)
+        .bind(i64::from(kontoplan::LEVSKULD))
         .bind(&dag_str)
         .fetch_all(db.pool())
         .await?;
         for u in underlag {
-            let (bokf_2440,): (Option<i64>,) = sqlx::query_as(
-                "SELECT SUM(r.ore) FROM verifikationrad r \
+            let (antal_2440, bokf_2440): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
                  WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
@@ -177,7 +190,7 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             .fetch_one(db.pool())
             .await?;
             let total = Ore(u.total_ore.unwrap_or(0));
-            let kvar = if !bokfort.is_zero() {
+            let kvar = if antal_2440 > 0 {
                 bokfort
             } else {
                 total - Ore(betalt.unwrap_or(0))

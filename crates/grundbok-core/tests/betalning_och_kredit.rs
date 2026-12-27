@@ -423,3 +423,106 @@ async fn momsperiod_over_ett_arsskifte_laser_och_oppnar_bada_aren() {
     moms::aterkalla_period(&m.db, &m.ctx, r.momsperiod.id, None).await.unwrap();
     assert_eq!(las().await, vec![(None,), (None,)]);
 }
+
+#[tokio::test]
+async fn momsperiod_kraver_giltiga_datum_ordning_och_passerat_slutdatum() {
+    let m = miljo(Metod::Faktura).await; // kvartalsmoms
+
+    // 1. Kvartal 2 före kvartal 1 måste nekas
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, d(4, 1), d(6, 30)).await.is_err(),
+        "Q2 får inte låsas före Q1"
+    );
+
+    // 2. Fria datum (5–20 mars) måste nekas
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, d(3, 5), d(3, 20)).await.is_err(),
+        "fria datum får inte låsas"
+    );
+
+    // 3. Q1 sedan Q2 lyckas
+    moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    moms::bokfor_period(&m.db, &m.ctx, d(4, 1), d(6, 30)).await.unwrap();
+
+    // 4. Helårsmoms: Q1 nekas, hela året lyckas
+    let m_ar = miljo(Metod::Faktura).await;
+    sqlx::query("UPDATE foretag SET momsperiod = 'ar' WHERE id = ?")
+        .bind(m_ar.ctx.id())
+        .execute(m_ar.db.pool())
+        .await
+        .unwrap();
+    assert!(moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(3, 5), d(3, 20)).await.is_err());
+    assert!(moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(1, 1), d(3, 31)).await.is_err());
+    moms::bokfor_period(&m_ar.db, &m_ar.ctx, d(1, 1), d(12, 31)).await.unwrap();
+
+    // 5. En period som slutar i dag får inte låsas ännu
+    let idag = grundbok_core::types::idag();
+    assert!(
+        moms::bokfor_period(&m.db, &m.ctx, idag, idag).await.is_err(),
+        "period som slutar i dag får inte låsas"
+    );
+}
+
+#[tokio::test]
+async fn betalning_och_kundforlust_nekas_fore_fakturadatum() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await; // utfärdad 2025-04-01
+
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(3, 31), Ore(125_000), None, None, false)
+            .await
+            .is_err(),
+        "betalning före fakturadatum måste nekas"
+    );
+    assert!(
+        grundbok_core::betalning::bokfor_kundforlust(&m.db, &m.ctx, f.id, d(3, 31), None, "Konkurs")
+            .await
+            .is_err(),
+        "kundförlust före fakturadatum måste nekas"
+    );
+
+    // Samma dag som fakturadatum fungerar
+    betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 1), Ore(125_000), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(saldo(&m, 1510).await, 0);
+}
+
+#[tokio::test]
+async fn leverantorsreskontra_historiskt_datum_efter_betalning() {
+    let m = miljo(Metod::Faktura).await;
+    let u = underlag::spara(&m.db, &m.store, &m.ctx, "lev_hist.pdf", "application/pdf", b"%PDF-1.4 h")
+        .await
+        .unwrap();
+    underlag::bokfor_underlag(
+        &m.db,
+        &m.ctx,
+        u.id,
+        d(3, 1),
+        "Lev AB",
+        "Konsult",
+        6540,
+        Ore(125_000),
+        Ore(25_000),
+        Some(2440),
+    )
+    .await
+    .unwrap();
+
+    // Betala fakturan 15 april (status blir 'bokford')
+    betala_leverantorsfaktura(&m.db, &m.ctx, u.id, d(4, 15), Ore(125_000), None, None, true, None)
+        .await
+        .unwrap();
+
+    // Per 31 mars ska fakturan fortfarande synas som öppen (1 250 kr) och stämma mot 2440
+    let per_mars = reskontra::poster(&m.db, m.ctx.id(), "lev", d(3, 31)).await.unwrap();
+    assert_eq!(per_mars.len(), 1);
+    assert_eq!(per_mars[0].ore, Ore(125_000));
+    let avst_mars = reskontra::avstamning(&m.db, m.ctx.id(), d(3, 31)).await.unwrap();
+    let lev_avst = avst_mars.iter().find(|a| a.konto == 2440).unwrap();
+    assert_eq!(lev_avst.skillnad, Ore::ZERO);
+
+    // Per 30 april är fakturan betald och reskontran tom
+    let per_april = reskontra::poster(&m.db, m.ctx.id(), "lev", d(4, 30)).await.unwrap();
+    assert!(per_april.is_empty());
+}

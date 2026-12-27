@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
-use crate::foretag::{alla_konton, ar_for_tx, Foretag, Konto};
+use crate::foretag::{alla_konton, ar_for_tx, hamta_foretag, Foretag, Konto, Rakenskapsar};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad};
 use crate::types::{idag, Fel, Ore, Result};
@@ -58,14 +58,134 @@ pub struct AterkallaMomsperiodResultat {
     pub verifikation: Option<VerifikationMedRader>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MomsperiodVal {
+    pub start: NaiveDate,
+    pub slut: NaiveDate,
+    pub passerad: bool,
+    pub redovisad_id: Option<i64>,
+}
+
+fn sista_dagen_i_manad(ar: i32, manad: u32) -> NaiveDate {
+    let (nasta_ar, nasta_manad) = if manad == 12 {
+        (ar + 1, 1)
+    } else {
+        (ar, manad + 1)
+    };
+    NaiveDate::from_ymd_opt(nasta_ar, nasta_manad, 1)
+        .expect("giltig månad")
+        - Duration::days(1)
+}
+
 fn validera_period(start: NaiveDate, slut: NaiveDate) -> Result<()> {
     if start > slut {
         return Err(Fel::regel("Startdatum måste vara före eller samma som slutdatum"));
     }
-    if slut > idag() {
-        return Err(Fel::regel("Momsperiodens slutdatum ligger i framtiden"));
+    if slut >= idag() {
+        return Err(Fel::regel(format!(
+            "Momsperioden är inte slut ännu (slutar {slut})"
+        )));
     }
     Ok(())
+}
+
+fn ar_giltig_period(momsperiod: &str, ar: &Rakenskapsar, start: NaiveDate, slut: NaiveDate) -> Result<bool> {
+    let typ = if momsperiod.is_empty() { "ar" } else { momsperiod };
+    match typ {
+        "ar" => Ok(start == ar.start_date()? && slut == ar.slut_date()?),
+        "kvartal" => Ok(
+            start.day() == 1
+                && matches!(start.month(), 1 | 4 | 7 | 10)
+                && slut == sista_dagen_i_manad(start.year(), start.month() + 2),
+        ),
+        "manad" => Ok(start.day() == 1 && slut == sista_dagen_i_manad(start.year(), start.month())),
+        other => Err(Fel::regel(format!("Okänd momsperiodstyp: {other}"))),
+    }
+}
+
+/// Listar giltiga momsperioder för ett räkenskapsår utifrån företagets inställning (`manad`, `kvartal`, `ar`).
+pub async fn perioder_for_ar(
+    db: &Db,
+    foretag_id: i64,
+    ar: &Rakenskapsar,
+) -> Result<Vec<MomsperiodVal>> {
+    let foretag = hamta_foretag(db, foretag_id).await?;
+    let ar_start = ar.start_date()?;
+    let ar_slut = ar.slut_date()?;
+    let typ = if foretag.momsperiod.is_empty() {
+        "ar"
+    } else {
+        foretag.momsperiod.as_str()
+    };
+
+    let mut intervall: Vec<(NaiveDate, NaiveDate)> = Vec::new();
+    match typ {
+        "ar" => intervall.push((ar_start, ar_slut)),
+        "kvartal" => {
+            let mut cur_ar = ar_start.year();
+            let mut cur_q = ((ar_start.month() - 1) / 3) * 3 + 1;
+            loop {
+                let s = NaiveDate::from_ymd_opt(cur_ar, cur_q, 1).expect("giltigt kvartal");
+                if s > ar_slut {
+                    break;
+                }
+                let e = sista_dagen_i_manad(cur_ar, cur_q + 2);
+                intervall.push((s, e));
+                if cur_q == 10 {
+                    cur_ar += 1;
+                    cur_q = 1;
+                } else {
+                    cur_q += 3;
+                }
+            }
+        }
+        "manad" => {
+            let mut cur_ar = ar_start.year();
+            let mut cur_m = ar_start.month();
+            loop {
+                let s = NaiveDate::from_ymd_opt(cur_ar, cur_m, 1).expect("giltig månad");
+                if s > ar_slut {
+                    break;
+                }
+                let e = sista_dagen_i_manad(cur_ar, cur_m);
+                intervall.push((s, e));
+                if cur_m == 12 {
+                    cur_ar += 1;
+                    cur_m = 1;
+                } else {
+                    cur_m += 1;
+                }
+            }
+        }
+        other => return Err(Fel::regel(format!("Okänd momsperiodstyp: {other}"))),
+    }
+
+    let aktiva: Vec<Momsperiod> = sqlx::query_as(
+        "SELECT * FROM momsperiod WHERE foretag_id = ? AND aterkallad = 0",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let nu = idag();
+    let ut = intervall
+        .into_iter()
+        .map(|(s, e)| {
+            let s_str = s.format("%Y-%m-%d").to_string();
+            let e_str = e.format("%Y-%m-%d").to_string();
+            let redovisad_id = aktiva
+                .iter()
+                .find(|m| m.start == s_str && m.slut == e_str)
+                .map(|m| m.id);
+            MomsperiodVal {
+                start: s,
+                slut: e,
+                passerad: e < nu,
+                redovisad_id,
+            }
+        })
+        .collect();
+    Ok(ut)
 }
 
 /// Bygger verifikationen som tömmer momskonton (2610–2649) mot 2650 (och öresutjämning 3740).
@@ -225,6 +345,30 @@ async fn bokfor_period_tx(
             "Räkenskapsåret {} är avslutat",
             ar.etikett()
         )));
+    }
+    if !ar_giltig_period(&foretag.momsperiod, &ar, start, slut)? {
+        return Err(Fel::regel(format!(
+            "Datumen {start_s}–{slut_s} är inte en giltig momsperiod för företagets inställning ({}).",
+            if foretag.momsperiod.is_empty() { "ar" } else { &foretag.momsperiod }
+        )));
+    }
+    // Tidigare momsperioder inom räkenskapsåret måste vara redovisade först
+    let ar_start = ar.start_date()?;
+    if start > ar_start {
+        let fore_slut = (start - Duration::days(1)).format("%Y-%m-%d").to_string();
+        let fore_finns: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM momsperiod \
+             WHERE foretag_id = ? AND aterkallad = 0 AND slut = ? LIMIT 1",
+        )
+        .bind(ctx.id())
+        .bind(&fore_slut)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if fore_finns.is_none() {
+            return Err(Fel::regel(format!(
+                "Tidigare momsperiod (t.o.m. {fore_slut}) måste redovisas och låsas först."
+            )));
+        }
     }
 
     let rutor = tjanst::momsrutor_fran(tx, konton, ctx.id(), start, slut).await?;

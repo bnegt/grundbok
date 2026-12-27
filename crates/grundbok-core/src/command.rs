@@ -195,7 +195,10 @@ pub enum Command {
     },
     BokforAvskrivningEf {
         ar_id: i64,
-        belopp: Ore,
+        /// `huvud`, `alternativ` eller `full`. Måste anges, så att ingen metod väljs av misstag.
+        metod: String,
+        #[serde(default = "default_tolv")]
+        manader: i32,
     },
     BokforAvskrivningPlanenlig {
         ar_id: i64,
@@ -203,6 +206,9 @@ pub enum Command {
         med_overavskrivning: bool,
     },
     Arsavslut {
+        ar_id: i64,
+    },
+    BokforBokslutsfordringar {
         ar_id: i64,
     },
     BokforMomsperiod {
@@ -320,6 +326,9 @@ fn default_true() -> bool {
 fn default_version() -> String {
     "0.1.0".to_string()
 }
+fn default_tolv() -> i32 {
+    12
+}
 
 /// Metadata om ett kommando (för UI-upptäckt och OpenAPI-dokumentation).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +365,7 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::BokforBokslutsfordringar { .. } => "bokfor_bokslutsfordringar",
             Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
             Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
             Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
@@ -415,6 +425,7 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
@@ -748,9 +759,9 @@ pub async fn execute_med_filer(
                 inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
             )?
         }
-        Command::BokforAvskrivningEf { ar_id, belopp } => {
+        Command::BokforAvskrivningEf { ar_id, metod, manader } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, belopp).await?)?
+            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader).await?)?
         }
         Command::BokforAvskrivningPlanenlig { ar_id, med_overavskrivning } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
@@ -758,6 +769,13 @@ pub async fn execute_med_filer(
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::BokforBokslutsfordringar { ar_id } => {
+            if dry_run {
+                serde_json::to_value(bokslut::provkor_bokslutsfordringar(db, ctx, ar_id).await?)?
+            } else {
+                serde_json::to_value(bokslut::bokfor_bokslutsfordringar(db, ctx, ar_id).await?)?
+            }
         }
         Command::BokforMomsperiod { start, slut } => {
             if dry_run {

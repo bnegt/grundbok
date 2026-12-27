@@ -508,7 +508,18 @@ pub async fn kreditera(
         .fetch_one(&mut *tx)
         .await?;
 
-    if foretag.bokforingsmetod() == Metod::Faktura {
+    // Vid kontantmetoden ligger fakturan på 1510 om den togs upp som fordran vid ett bokslut
+    let (kvar_1510,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(r.ore), 0) FROM verifikationrad r \
+         JOIN koppling k ON k.verifikation_id = r.verifikation_id \
+         WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ?",
+    )
+    .bind(orig.id)
+    .bind(i64::from(kontoplan::KUNDFORDRAN))
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if foretag.bokforingsmetod() == Metod::Faktura || kvar_1510 > 0 {
         let summor = fakturasummor(&kredit_rader);
         let mut vrader = vec![NyRad {
             konto: kontoplan::KUNDFORDRAN,

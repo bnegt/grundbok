@@ -191,6 +191,15 @@ pub async fn betala_kundfaktura(
     let Some(nr) = f.nummer else {
         return Err(Fel::regel("Fakturan är inte utfärdad ännu"));
     };
+    if let Some(ref f_datum_str) = f.datum {
+        let f_datum = NaiveDate::parse_from_str(f_datum_str, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt fakturadatum"))?;
+        if datum < f_datum {
+            return Err(Fel::regel(format!(
+                "Betalningsdatum ({datum}) kan inte vara före fakturadatum ({f_datum_str})"
+            )));
+        }
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(&mut *tx)
@@ -206,107 +215,108 @@ pub async fn betala_kundfaktura(
         ore: belopp,
     }];
 
-    match foretag.bokforingsmetod() {
-        Metod::Faktura => {
-            let (bokf_1510,): (Option<i64>,) = sqlx::query_as(
-                "SELECT SUM(r.ore) FROM verifikationrad r \
-                 JOIN verifikation v ON v.id = r.verifikation_id \
-                 JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ?",
-            )
-            .bind(f.id)
-            .bind(i64::from(kontoplan::KUNDFORDRAN))
-            .fetch_one(&mut *tx)
-            .await?;
-            let kvar = Ore(bokf_1510.unwrap_or(0));
-            if kvar.raw() <= 0 {
-                return Err(Fel::konflikt("Fakturan är redan slutbetald"));
-            }
-            if !slutbetalning && belopp.raw() > kvar.raw() {
-                return Err(Fel::regel(
-                    "Beloppet överstiger kvarvarande fordran. Markera som slutbetalning vid växelkursskillnad.",
-                ));
-            }
-            let kredit_1510 = if slutbetalning { kvar } else { belopp };
+    let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         JOIN koppling k ON k.verifikation_id = v.id \
+         WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ?",
+    )
+    .bind(f.id)
+    .bind(i64::from(kontoplan::KUNDFORDRAN))
+    .fetch_one(&mut *tx)
+    .await?;
+    let kvar_1510 = Ore(bokf_1510.unwrap_or(0));
+
+    // Vid faktureringsmetoden – eller när en obetald kontantmetodsfaktura tagits upp på 1510 vid bokslut –
+    // regleras betalningen mot 1510.
+    if foretag.bokforingsmetod() == Metod::Faktura || antal_1510 > 0 {
+        let kvar = kvar_1510;
+        if kvar.raw() <= 0 {
+            return Err(Fel::konflikt("Fakturan är redan slutbetald"));
+        }
+        if !slutbetalning && belopp.raw() > kvar.raw() {
+            return Err(Fel::regel(
+                "Beloppet överstiger kvarvarande fordran. Markera som slutbetalning vid växelkursskillnad.",
+            ));
+        }
+        let kredit_1510 = if slutbetalning { kvar } else { belopp };
+        vrader.push(NyRad {
+            konto: kontoplan::KUNDFORDRAN,
+            ore: -kredit_1510,
+        });
+        let diff = belopp - kredit_1510;
+        validera_kursskillnad_kund(&kund.land, kvar, diff)?;
+        if diff.raw() > 0 {
             vrader.push(NyRad {
-                konto: kontoplan::KUNDFORDRAN,
-                ore: -kredit_1510,
+                konto: kontoplan::KURSVINST,
+                ore: -diff,
             });
-            let diff = belopp - kredit_1510;
-            validera_kursskillnad_kund(&kund.land, kvar, diff)?;
-            if diff.raw() > 0 {
+        } else if diff.raw() < 0 {
+            vrader.push(NyRad {
+                konto: kontoplan::KURSFORLUST,
+                ore: -diff,
+            });
+        }
+    } else {
+        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
+            "SELECT SUM(r.ore) FROM verifikationrad r \
+             JOIN koppling k ON k.verifikation_id = r.verifikation_id \
+             WHERE k.faktura_id = ? AND k.makulerad = 0 AND {REGLERAT}"
+        ))
+        .bind(f.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let kvar = summor.total - Ore(redan_betalt.unwrap_or(0));
+        if kvar.raw() <= 0 {
+            return Err(Fel::konflikt("Fakturan är redan slutbetald"));
+        }
+        if !slutbetalning && belopp.raw() > kvar.raw() {
+            return Err(Fel::regel(
+                "Beloppet överstiger kvarvarande fakturabelopp. Markera som slutbetalning vid växelkursskillnad.",
+            ));
+        }
+        let faktura_del = if slutbetalning { kvar } else { belopp };
+        let total_raw = i128::from(summor.total.raw()).max(1);
+        let mut fordelat = 0i64;
+        let antal_satser = summor.satser.len();
+        for (idx, (sats, netto, moms)) in summor.satser.iter().enumerate() {
+            let (fk, mk) = kontoplan::forsaljningskonton(*sats).unwrap_or((3004, 2611));
+            let del_moms = if moms.is_zero() {
+                0
+            } else {
+                avrunda_kvot(i128::from(moms.raw()) * i128::from(faktura_del.raw()), total_raw)
+            };
+            let del_netto = if idx + 1 == antal_satser {
+                faktura_del.raw() - fordelat - del_moms
+            } else {
+                avrunda_kvot(i128::from(netto.raw()) * i128::from(faktura_del.raw()), total_raw)
+            };
+            fordelat += del_netto + del_moms;
+            if del_netto != 0 {
                 vrader.push(NyRad {
-                    konto: kontoplan::KURSVINST,
-                    ore: -diff,
+                    konto: fk,
+                    ore: Ore(-del_netto),
                 });
-            } else if diff.raw() < 0 {
+            }
+            if del_moms != 0 {
                 vrader.push(NyRad {
-                    konto: kontoplan::KURSFORLUST,
-                    ore: -diff,
+                    konto: mk,
+                    ore: Ore(-del_moms),
                 });
             }
         }
-        Metod::Kontant => {
-            let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
-                "SELECT SUM(r.ore) FROM verifikationrad r \
-                 JOIN koppling k ON k.verifikation_id = r.verifikation_id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND {REGLERAT}"
-            ))
-            .bind(f.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let kvar = summor.total - Ore(redan_betalt.unwrap_or(0));
-            if kvar.raw() <= 0 {
-                return Err(Fel::konflikt("Fakturan är redan slutbetald"));
-            }
-            if !slutbetalning && belopp.raw() > kvar.raw() {
-                return Err(Fel::regel(
-                    "Beloppet överstiger kvarvarande fakturabelopp. Markera som slutbetalning vid växelkursskillnad.",
-                ));
-            }
-            let faktura_del = if slutbetalning { kvar } else { belopp };
-            let total_raw = i128::from(summor.total.raw()).max(1);
-            let mut fordelat = 0i64;
-            let antal_satser = summor.satser.len();
-            for (idx, (sats, netto, moms)) in summor.satser.iter().enumerate() {
-                let (fk, mk) = kontoplan::forsaljningskonton(*sats).unwrap_or((3004, 2611));
-                let del_moms = if moms.is_zero() {
-                    0
-                } else {
-                    avrunda_kvot(i128::from(moms.raw()) * i128::from(faktura_del.raw()), total_raw)
-                };
-                let del_netto = if idx + 1 == antal_satser {
-                    faktura_del.raw() - fordelat - del_moms
-                } else {
-                    avrunda_kvot(i128::from(netto.raw()) * i128::from(faktura_del.raw()), total_raw)
-                };
-                fordelat += del_netto + del_moms;
-                if del_netto != 0 {
-                    vrader.push(NyRad {
-                        konto: fk,
-                        ore: Ore(-del_netto),
-                    });
-                }
-                if del_moms != 0 {
-                    vrader.push(NyRad {
-                        konto: mk,
-                        ore: Ore(-del_moms),
-                    });
-                }
-            }
-            let diff = belopp - faktura_del;
-            validera_kursskillnad_kund(&kund.land, kvar, diff)?;
-            if diff.raw() > 0 {
-                vrader.push(NyRad {
-                    konto: kontoplan::KURSVINST,
-                    ore: -diff,
-                });
-            } else if diff.raw() < 0 {
-                vrader.push(NyRad {
-                    konto: kontoplan::KURSFORLUST,
-                    ore: -diff,
-                });
-            }
+        let diff = belopp - faktura_del;
+        validera_kursskillnad_kund(&kund.land, kvar, diff)?;
+        if diff.raw() > 0 {
+            vrader.push(NyRad {
+                konto: kontoplan::KURSVINST,
+                ore: -diff,
+            });
+        } else if diff.raw() < 0 {
+            vrader.push(NyRad {
+                konto: kontoplan::KURSFORLUST,
+                ore: -diff,
+            });
         }
     }
 
@@ -360,11 +370,6 @@ pub async fn bokfor_kundforlust(
     anledning: &str,
 ) -> Result<VerifikationMedRader> {
     let foretag = hamta_foretag(db, ctx.id()).await?;
-    if foretag.bokforingsmetod() != Metod::Faktura {
-        return Err(Fel::regel(
-            "Kundförlust bokförs bara i faktureringsmetoden (i kontantmetoden finns ingen bokförd kundfordran)",
-        ));
-    }
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_write().await?;
 
@@ -377,6 +382,15 @@ pub async fn bokfor_kundforlust(
     let Some(nr) = f.nummer else {
         return Err(Fel::regel("Fakturan är inte utfärdad ännu"));
     };
+    if let Some(ref f_datum_str) = f.datum {
+        let f_datum = NaiveDate::parse_from_str(f_datum_str, "%Y-%m-%d")
+            .map_err(|_| Fel::regel("Ogiltigt fakturadatum"))?;
+        if datum < f_datum {
+            return Err(Fel::regel(format!(
+                "Kundförlustdatum ({datum}) kan inte vara före fakturadatum ({f_datum_str})"
+            )));
+        }
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(&mut *tx)
@@ -396,6 +410,11 @@ pub async fn bokfor_kundforlust(
     .await?;
     let kvar = Ore(bokf_1510.unwrap_or(0));
     if kvar.raw() <= 0 {
+        if foretag.bokforingsmetod() == Metod::Kontant {
+            return Err(Fel::regel(
+                "Vid kontantmetoden bokförs kundförlust bara på en fordran som tagits upp vid bokslut",
+            ));
+        }
         return Err(Fel::konflikt("Fakturan har ingen kvarvarande kundfordran"));
     }
 
@@ -447,7 +466,7 @@ pub async fn bokfor_kundforlust(
             text,
             motpart: kund.namn,
             hanvisning: format!("Faktura {nr}"),
-            kalla: "manuell".to_string(),
+            kalla: "kundforlust".to_string(),
             rader: vrader,
             rattar_id: None,
             i_last_period: false,

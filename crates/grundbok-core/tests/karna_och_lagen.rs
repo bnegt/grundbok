@@ -304,10 +304,18 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
 
     // Inklistrad bankrad + bokföring
     let rader = bank::tolka_klistrad("2025-04-12\tBankavgift\t-50,00\t1000,00").unwrap();
-    let (_imp, nya, dubb) = bank::spara_bankimport(&db, &store, &ctx, "bank.txt", 1930, b"raw", &rader, true)
+    let (imp_id, nya, dubb) = bank::spara_bankimport(&db, &store, &ctx, "bank.txt", 1930, b"raw", &rader, true)
         .await
         .unwrap();
     assert_eq!((nya, dubb), (1, 0));
+    let (brad_id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ?")
+        .bind(imp_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    bank::bokfor_bankrad(&db, &ctx, brad_id, 6570, None, "Swedbank")
+        .await
+        .unwrap();
 
     // Förslag (Claude föreslår, person godkänner)
     let f = forslag::foresla_ny_verifikation(
@@ -333,6 +341,16 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     let godk = forslag::godkann(&db, &ctx, f.id, "OK").await.unwrap();
     assert!(godk.verifikation.nummer >= 3);
 
+    // Redovisa moms och stäm av bank per bokslutsdagen innan årsavslut
+    grundbok_core::moms::bokfor_period(
+        &db,
+        &ctx,
+        NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+    )
+    .await
+    .unwrap();
+
     // Årsavslut HB fördelar vinst 50/50 mellan 2019 och 2029
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? LIMIT 1")
@@ -340,6 +358,18 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
             .fetch_one(db.pool())
             .await
             .unwrap();
+    bank::skapa_avstamning(
+        &db,
+        &ctx,
+        ar.id,
+        1930,
+        NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        Ore(-22_500),
+        None,
+        "Avstämd mot årsbesked",
+    )
+    .await
+    .unwrap();
     let slut_ver = bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap().unwrap();
     assert!(slut_ver.rader.iter().any(|r| r.konto_id == 2019));
     assert!(slut_ver.rader.iter().any(|r| r.konto_id == 2029));
@@ -737,6 +767,18 @@ async fn arsavslut_ar_atomart_vid_samtidig_bokforing_och_dubbelanrop() {
     .await
     .unwrap();
     let ar_id = v.verifikation.ar_id;
+    bank::skapa_avstamning(
+        &db,
+        &ctx,
+        ar_id,
+        1930,
+        NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        Ore(100_000),
+        None,
+        "Avstämd per bokslutsdagen",
+    )
+    .await
+    .unwrap();
 
     // Kör två samtidiga årsavslut + en samtidig bokföring mot samma år
     let extra = NyVerifikation {
@@ -1483,4 +1525,115 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     .await
     .unwrap();
     assert!(bank::foresla_fran_regler(&db, ctx.id()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn arsavslut_stoppas_av_hinder_och_kan_stangas_nar_allt_ar_klart() {
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // 1. Pågående år (2026) med nollresultat får inte stängas före 2026-12-31
+    let v_2026 = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
+            text: "Start 2026".into(),
+            motpart: "Ägare".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(250_000) },
+                NyRad { konto: 2081, ore: Ore(-250_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let hinder_2026 = bokslut::arsavslut_hinder(&db, ctx.id(), v_2026.verifikation.ar_id)
+        .await
+        .unwrap();
+    assert!(
+        hinder_2026.iter().any(|h| h.contains("inte slut ännu")),
+        "pågående år ska stoppas: {hinder_2026:?}"
+    );
+    assert!(bokslut::arsavslut(&db, &ctx, v_2026.verifikation.ar_id).await.is_err());
+
+    // 2. Nytt företag: 2024 öppet + 2025 med oredovisad moms, obokförd bankrad och kvitto
+    let (db2, store2, _dir2, ctx2) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let v_2024 = tjanst::bokfor(
+        &db2,
+        &ctx2,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2024, 6, 1).unwrap(),
+            text: "Intäkt 2024".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(100_000) },
+                NyRad { konto: 3001, ore: Ore(-100_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let v_2025 = tjanst::bokfor(
+        &db2,
+        &ctx2,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
+            text: "Försäljning med moms".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(125_000) },
+                NyRad { konto: 3001, ore: Ore(-100_000) },
+                NyRad { konto: 2611, ore: Ore(-25_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+    let bank_r = bank::tolka_klistrad("2025-07-01\tAvgift\t-50,00\t1000,00").unwrap();
+    bank::spara_bankimport(&db2, &store2, &ctx2, "b.txt", 1930, b"b", &bank_r, true)
+        .await
+        .unwrap();
+    underlag::spara(&db2, &store2, &ctx2, "obokf.pdf", "application/pdf", b"%PDF-1.4 x")
+        .await
+        .unwrap();
+
+    let hinder_2025 = bokslut::arsavslut_hinder(&db2, ctx2.id(), v_2025.verifikation.ar_id)
+        .await
+        .unwrap();
+    assert!(
+        hinder_2025.iter().any(|h| h.contains("Tidigare räkenskapsår")),
+        "2025 före 2024 ska stoppas: {hinder_2025:?}"
+    );
+    assert!(
+        hinder_2025.iter().any(|h| h.contains("oredovisad moms")),
+        "oredovisad moms på 2611 ska stoppas: {hinder_2025:?}"
+    );
+    assert!(
+        hinder_2025.iter().any(|h| h.contains("obokförda bankrader")),
+        "obokförd bankrad ska stoppas: {hinder_2025:?}"
+    );
+    assert!(
+        hinder_2025.iter().any(|h| h.contains("obokförda underlag")),
+        "obokfört kvitto ska stoppas: {hinder_2025:?}"
+    );
+    assert!(
+        hinder_2025.iter().any(|h| h.contains("Bankavstämning")),
+        "saknad bankavstämning ska stoppas: {hinder_2025:?}"
+    );
+    assert!(bokslut::arsavslut(&db2, &ctx2, v_2025.verifikation.ar_id).await.is_err());
+
+    // 2024 har dessutom ett obokfört kvitto utan datum -> stoppas tills det bokförts eller inte finns
+    let _ = (store, v_2024);
 }

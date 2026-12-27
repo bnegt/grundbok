@@ -3,15 +3,16 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::FileStore;
-use crate::foretag::{hamta_foretag, Delagare, Rakenskapsar};
+use crate::foretag::{hamta_foretag, Delagare, Foretag, Rakenskapsar};
 use crate::kontoplan;
+use crate::reskontra;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader, INTERN};
-use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
+use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Ore, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Dokumentation {
@@ -67,6 +68,191 @@ pub fn fordela_hb(delagare: &[Delagare], belopp: Ore) -> BTreeMap<u8, Ore> {
     resultat
 }
 
+async fn arsavslut_hinder_fran(
+    conn: &mut SqliteConnection,
+    foretag: &Foretag,
+    ar: &Rakenskapsar,
+) -> Result<Vec<String>> {
+    let mut hinder = Vec::new();
+    let ar_slut = ar.slut_date()?;
+
+    // 1. Pågående år får inte stängas före bokslutsdagen
+    if ar_slut > idag() {
+        hinder.push(format!(
+            "Räkenskapsåret {} är inte slut ännu (slutar {}).",
+            ar.etikett(),
+            ar.slut
+        ));
+    }
+
+    // 2. Tidigare räkenskapsår måste vara stängda först
+    let tidigare: Option<Rakenskapsar> = sqlx::query_as(
+        "SELECT * FROM rakenskapsar WHERE foretag_id = ? AND start < ? AND stangt = 0 ORDER BY start LIMIT 1",
+    )
+    .bind(foretag.id)
+    .bind(&ar.start)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(tid) = tidigare {
+        hinder.push(format!(
+            "Tidigare räkenskapsår {} måste avslutas först.",
+            tid.etikett()
+        ));
+    }
+
+    // 3. Oredovisad moms på momskonton (2610–2649) för momsregistrerade företag
+    if foretag.momsregistrerad {
+        let oredovisad: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT r.konto_id, SUM(r.ore) as s \
+             FROM verifikationrad r \
+             JOIN verifikation v ON v.id = r.verifikation_id \
+             WHERE v.ar_id = ? AND r.konto_id BETWEEN 2610 AND 2649 \
+             GROUP BY r.konto_id HAVING s <> 0",
+        )
+        .bind(ar.id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if !oredovisad.is_empty() {
+            hinder.push(format!(
+                "Det finns oredovisad moms på momskonton (2610–2649) för {}. Bokför momsredovisningen först.",
+                ar.etikett()
+            ));
+        }
+    }
+
+    // 4. Obokförda bankrader under räkenskapsåret
+    let (obokforda_bank,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM banktransaktion t \
+         JOIN bankimport i ON i.id = t.imp_id \
+         WHERE i.foretag_id = ? AND t.status = 'ny' AND t.datum >= ? AND t.datum <= ?",
+    )
+    .bind(foretag.id)
+    .bind(&ar.start)
+    .bind(&ar.slut)
+    .fetch_one(&mut *conn)
+    .await?;
+    if obokforda_bank > 0 {
+        hinder.push(format!(
+            "Det finns {obokforda_bank} obokförda bankrader under {}.",
+            ar.etikett()
+        ));
+    }
+
+    // 5. Obokförda underlag/kvitton under räkenskapsåret
+    let (obokforda_underlag,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM underlag \
+         WHERE foretag_id = ? AND status IN ('ny', 'klar') \
+           AND (datum IS NULL OR (datum >= ? AND datum <= ?))",
+    )
+    .bind(foretag.id)
+    .bind(&ar.start)
+    .bind(&ar.slut)
+    .fetch_one(&mut *conn)
+    .await?;
+    if obokforda_underlag > 0 {
+        hinder.push(format!(
+            "Det finns {obokforda_underlag} obokförda underlag/kvitton under {}.",
+            ar.etikett()
+        ));
+    }
+
+    // 6. Aktiva inventarier utan bokförd avskrivning för året
+    let (aktiva_inv,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM inventarie \
+         WHERE foretag_id = ? AND avgang = '' AND anskaffad <= ?",
+    )
+    .bind(foretag.id)
+    .bind(&ar.slut)
+    .fetch_one(&mut *conn)
+    .await?;
+    if aktiva_inv > 0 {
+        let (har_avskr,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM verifikation WHERE ar_id = ? AND kalla = 'avskrivning'",
+        )
+        .bind(ar.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if har_avskr == 0 {
+            hinder.push(format!(
+                "Det finns aktiva inventarier men ingen avskrivning är bokförd för {}.",
+                ar.etikett()
+            ));
+        }
+    }
+
+    // 7. Bankavstämning per bokslutsdagen för använda bankkonton (1920–1949)
+    let bankkonton: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT r.konto_id FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND r.konto_id BETWEEN 1920 AND 1949 \
+         ORDER BY r.konto_id",
+    )
+    .bind(ar.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (konto_id,) in bankkonton {
+        let avst: Option<(i64, i64, String)> = sqlx::query_as(
+            "SELECT bank_ore, bokfort_ore, forklaring FROM avstamning \
+             WHERE foretag_id = ? AND ar_id = ? AND konto_id = ? AND datum = ? \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(foretag.id)
+        .bind(ar.id)
+        .bind(konto_id)
+        .bind(&ar.slut)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match avst {
+            None => {
+                hinder.push(format!(
+                    "Bankavstämning per bokslutsdagen ({}) saknas för konto {konto_id}.",
+                    ar.slut
+                ));
+            }
+            Some((bank_ore, bokfort_ore, forklaring))
+                if bank_ore != bokfort_ore && forklaring.trim().is_empty() =>
+            {
+                hinder.push(format!(
+                    "Bankavstämningen för konto {konto_id} per {} har en oförklarad avvikelse.",
+                    ar.slut
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(hinder)
+}
+
+/// Kontrollerar vad som hindrar årsavslut för ett räkenskapsår (används både av `arsavslut()` och API:t).
+pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Vec<String>> {
+    let foretag = hamta_foretag(db, foretag_id).await?;
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+            .bind(ar_id)
+            .bind(foretag_id)
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    let mut conn = db.pool().acquire().await?;
+    let mut hinder = arsavslut_hinder_fran(&mut conn, &foretag, &ar).await?;
+    drop(conn);
+
+    // 8. Reskontra mot 1510 och 2440 per bokslutsdagen
+    for avst in reskontra::avstamning(db, foretag_id, ar.slut_date()?).await? {
+        if !avst.skillnad.is_zero() {
+            hinder.push(format!(
+                "Reskontran för {} (konto {}) stämmer inte med huvudboken per {} (skiljer {} kr).",
+                avst.namn,
+                avst.konto,
+                ar.slut,
+                avst.skillnad.abs().kr()
+            ));
+        }
+    }
+    Ok(hinder)
+}
+
 /// Avslutar räkenskapsåret: bokför årets resultat mot 8999 → 2019 (EF), 2019/2029... (HB) eller 2099 (AB) och stänger året.
 pub async fn arsavslut(
     db: &Db,
@@ -75,6 +261,18 @@ pub async fn arsavslut(
 ) -> Result<Option<VerifikationMedRader>> {
     let foretag = hamta_foretag(db, ctx.id()).await?;
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let ar_for_reskontra: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+            .bind(ar_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if ar_for_reskontra.stangt {
+        return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
+    }
+    let reskontra_avst = reskontra::avstamning(db, ctx.id(), ar_for_reskontra.slut_date()?).await?;
+
     let mut tx = db.begin_write().await?;
 
     let ar: Rakenskapsar =
@@ -86,6 +284,25 @@ pub async fn arsavslut(
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
         return Err(Fel::konflikt("Räkenskapsåret är redan avslutat"));
+    }
+
+    let mut hinder = arsavslut_hinder_fran(&mut tx, &foretag, &ar).await?;
+    for avst in reskontra_avst {
+        if !avst.skillnad.is_zero() {
+            hinder.push(format!(
+                "Reskontran för {} (konto {}) stämmer inte med huvudboken per {} (skiljer {} kr).",
+                avst.namn,
+                avst.konto,
+                ar.slut,
+                avst.skillnad.abs().kr()
+            ));
+        }
+    }
+    if !hinder.is_empty() {
+        return Err(Fel::regel(format!(
+            "Årsavslut kan inte genomföras: {}",
+            hinder.join(" ")
+        )));
     }
 
     let res = tjanst::resultat_tx(&mut tx, ar.id).await?;

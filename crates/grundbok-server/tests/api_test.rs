@@ -898,3 +898,170 @@ async fn importera_granska_och_lista_bankrader_via_api() {
         serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(rader.len(), 2);
 }
+
+#[tokio::test]
+async fn andra_foretag_metod_momsperiod_kontoval_bankkonto_och_mall() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    let post_cmd = |cmd: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/commands"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(cmd.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Uppdatera företagsuppgifter
+    let (st, res) = post_cmd(serde_json::json!({
+        "command": "uppdatera_foretag",
+        "payload": {
+            "adress": "Nygatan 12",
+            "postnr": "41101",
+            "ort": "Göteborg",
+            "bankgiro": "5555-1234",
+            "betalningsvillkor": 15
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["adress"], "Nygatan 12");
+    assert_eq!(res["result"]["bankgiro"], "5555-1234");
+    assert_eq!(res["result"]["betalningsvillkor"], 15);
+
+    // 2. Byt bokföringsmetod och momsperiod medan året är tomt -> OK
+    let (st, res) = post_cmd(serde_json::json!({
+        "command": "byt_bokforingsmetod",
+        "payload": { "metod": "kontant" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["metod"], "kontant");
+
+    let (st, res) = post_cmd(serde_json::json!({
+        "command": "byt_momsperiod",
+        "payload": { "momsperiod": "kvartal" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(res["result"]["momsperiod"], "kvartal");
+
+    // 3. Lägg till eget konto och ändra kontonamn -> syns i GET /accounts
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "spara_kontoval",
+        "payload": { "konto": 1931, "namn": "Sparkonto Företag" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let acc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/accounts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let accs: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(acc_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(accs.iter().any(|a| a["nummer"] == 1931 && a["namn"] == "Sparkonto Företag"));
+
+    // 4. Lägg till bankkonto -> syns i GET /bank/accounts, ta bort -> borta
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "lagg_till_bankkonto",
+        "payload": { "konto": 1931, "kontonr": "9999-123456" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let bk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/accounts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bks: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(bk_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(bks.iter().any(|b| b["konto_id"] == 1931 && b["kontonr"] == "9999-123456"));
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "ta_bort_bankkonto",
+        "payload": { "konto": 1931 }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Uppdatera fakturamall -> syns i GET /template
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "uppdatera_mall",
+        "payload": { "farg": "#123456", "faktura_avslut": "Tack för förtroendet!", "visa_qr": false }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mall_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/template"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mall: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(mall_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(mall["farg"], "#123456");
+    assert_eq!(mall["faktura_avslut"], "Tack för förtroendet!");
+    assert_eq!(mall["visa_qr"], false);
+
+    // 6. Bokför en verifikation -> byte av bokföringsmetod måste nu nekas!
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2025-02-01",
+            "text": "Test",
+            "motpart": "Lev AB",
+            "rader": [
+                { "konto": 6110, "ore": 10000 },
+                { "konto": 1930, "ore": -10000 }
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = post_cmd(serde_json::json!({
+        "command": "byt_bokforingsmetod",
+        "payload": { "metod": "faktura" }
+    }))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

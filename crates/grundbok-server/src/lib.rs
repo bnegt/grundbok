@@ -23,7 +23,7 @@ use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
 use grundbok_core::command::{self, Command, CommandResponse};
 use grundbok_core::faktura::{Faktura, FakturaRad, Kund};
-use grundbok_core::foretag::{self, Foretag, Konto, NyttForetag, Rakenskapsar};
+use grundbok_core::foretag::{self, Bankkonto, Foretag, Konto, Mall, NyttForetag, Rakenskapsar};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier;
@@ -211,6 +211,8 @@ fn default_version() -> String {
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
+        lista_bankkonton_ep,
+        hamta_mall_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
         bokfor_ep,
@@ -430,6 +432,26 @@ async fn lista_konton_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let map = foretag::alla_konton(&state.db, ctx.id()).await?;
     Ok(Json(map.into_values().collect()))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/accounts", responses((status = 200)))]
+async fn lista_bankkonton_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<Bankkonto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(foretag::lista_bankkonton(&state.db, ctx.id()).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/template", responses((status = 200)))]
+async fn hamta_mall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Mall>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(foretag::hamta_mall(&state.db, ctx.id()).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/fiscal-years", responses((status = 200)))]
@@ -1291,6 +1313,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))
+        .route("/api/v1/companies/{company_id}/bank/accounts", get(lista_bankkonton_ep))
+        .route("/api/v1/companies/{company_id}/template", get(hamta_mall_ep))
         .route("/api/v1/companies/{company_id}/fiscal-years", get(lista_ar_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers",

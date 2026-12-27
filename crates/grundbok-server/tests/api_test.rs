@@ -101,6 +101,7 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers?dry_run=true"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -117,6 +118,7 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "req-abc-123")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -133,6 +135,7 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "req-abc-123")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -148,6 +151,7 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -182,6 +186,7 @@ async fn origin_guard_openapi_dry_run_och_idempotency() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "cmd-kund-1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd_body.to_string()))
@@ -250,6 +255,7 @@ async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{}/commands", f.id))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("x-actor-name", "app1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd.to_string()))
@@ -272,6 +278,7 @@ async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{}/events", f.id))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -311,6 +318,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/receipts"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
                 .body(Body::from(body))
                 .unwrap(),
@@ -344,6 +352,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd.to_string()))
                 .unwrap(),
@@ -362,6 +371,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/vouchers/{vid}/attachments"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -379,6 +389,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/receipts/{uid}/download"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -400,6 +411,7 @@ async fn ai_discover_och_valj_leverantor() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/ai/discover"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -428,6 +440,7 @@ async fn ai_discover_och_valj_leverantor() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd.to_string()))
                 .unwrap(),
@@ -498,6 +511,7 @@ async fn samtidiga_anrop_med_samma_idempotency_key_bokfor_bara_en_gang() {
                             .method("POST")
                             .uri(format!("/api/v1/companies/{fid}/vouchers"))
                             .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                            .header("x-actor-id", "1")
                             .header("idempotency-key", key)
                             .header(header::CONTENT_TYPE, "application/json")
                             .body(Body::from(body.to_string()))
@@ -564,6 +578,7 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "k")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body_1kr.to_string()))
@@ -581,6 +596,7 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "k")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body_999.to_string()))
@@ -598,6 +614,7 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header("idempotency-key", "k")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body_1kr.to_string()))
@@ -613,6 +630,7 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/vouchers"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -643,6 +661,7 @@ async fn bokfor_underlag_via_kommando_med_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/receipts"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
                 .body(Body::from(body))
                 .unwrap(),
@@ -674,6 +693,7 @@ async fn bokfor_underlag_via_kommando_med_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd.to_string()))
                 .unwrap(),
@@ -694,6 +714,7 @@ async fn bokfor_underlag_via_kommando_med_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(cmd.to_string()))
                 .unwrap(),
@@ -711,6 +732,7 @@ async fn bokfor_underlag_via_kommando_med_provkorning() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/vouchers/{ver_id}/attachments"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -748,6 +770,7 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(v_req.to_string()))
                 .unwrap(),
@@ -777,6 +800,7 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(ib_cmd.to_string()))
                 .unwrap(),
@@ -797,6 +821,7 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/commands"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(ib_cmd.to_string()))
                 .unwrap(),
@@ -811,6 +836,7 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/reports/balance-sheet?ar_id={ar_id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -840,6 +866,7 @@ async fn importera_granska_och_lista_bankrader_via_api() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/bank/import?dry_run=true"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(klistrad_req.to_string()))
                 .unwrap(),
@@ -870,6 +897,7 @@ async fn importera_granska_och_lista_bankrader_via_api() {
                 .method("POST")
                 .uri(format!("/api/v1/companies/{fid}/bank/import"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(csv_req.to_string()))
                 .unwrap(),
@@ -888,6 +916,7 @@ async fn importera_granska_och_lista_bankrader_via_api() {
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -897,4 +926,143 @@ async fn importera_granska_och_lista_bankrader_via_api() {
     let rader: Vec<serde_json::Value> =
         serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(rader.len(), 2);
+}
+
+#[tokio::test]
+async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid_aktiv = foretag::skapa_anvandare(&db, "anna", "Anna", "a@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let uid_inaktiv = foretag::skapa_anvandare(&db, "inaktiv", "Inaktiv", "i@example.se", "hemligt123")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE anvandare SET aktiv = 0 WHERE id = ?")
+        .bind(uid_inaktiv)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid_aktiv,
+        NyttForetag {
+            namn: "Actor Test AB".into(),
+            orgnr: "559000-0081".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let token = "gb_test_service_token_81".to_string();
+    let state = Arc::new(AppState {
+        db,
+        store,
+        moduler: ModulRegistry::new(),
+        events: EventBus::new(),
+        service_token_hash: hash_token(&token),
+        local_mode: true,
+    });
+    let app = build_router(state);
+
+    let body = serde_json::json!({
+        "datum": "2025-05-01",
+        "text": "Testköp",
+        "motpart": "Lev AB",
+        "rader": [
+            {"konto": 5410, "ore": 10000},
+            {"konto": 1930, "ore": -10000}
+        ]
+    });
+
+    // 1. Utan X-Actor-Id -> 400 Bad Request
+    let utan = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/vouchers", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(utan.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Ogiltigt (icke-numeriskt) X-Actor-Id -> 400 Bad Request
+    let ogiltigt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/vouchers", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "inte-ett-tal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ogiltigt.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Obefintligt X-Actor-Id (999) -> 400 Bad Request (inte 500)
+    let saknas = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/vouchers", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saknas.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Inaktiv användare -> 400 Bad Request
+    let inaktiv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/vouchers", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", uid_inaktiv.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inaktiv.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Giltig aktiv användare -> 201 Created med rätt skapad_av_id
+    let ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{}/vouchers", f.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", uid_aktiv.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::CREATED);
+    let ok_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(ok_body["verifikation"]["skapad_av_id"], uid_aktiv);
 }

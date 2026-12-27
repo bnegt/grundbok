@@ -51,6 +51,18 @@ pub enum Command {
         verifikation_id: i64,
         underlag_id: i64,
     },
+    BokforUnderlag {
+        underlag_id: i64,
+        datum: NaiveDate,
+        leverantor: String,
+        text: String,
+        kostnadskonto: u16,
+        total_ore: Ore,
+        #[serde(default)]
+        moms_ore: Ore,
+        #[serde(default)]
+        motkonto: Option<u16>,
+    },
     RattaVerifikation {
         verifikation_id: i64,
         datum: Option<NaiveDate>,
@@ -234,6 +246,7 @@ impl Command {
         match self {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
             Self::KopplaUnderlag { .. } => "koppla_underlag",
+            Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
@@ -280,6 +293,7 @@ impl Command {
         &[
             CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
             CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
+            CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
@@ -373,6 +387,59 @@ pub async fn execute(
         Command::KopplaUnderlag { verifikation_id, underlag_id } => {
             let kid = underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id).await?;
             json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
+        }
+        Command::BokforUnderlag {
+            underlag_id,
+            datum,
+            leverantor,
+            text,
+            kostnadskonto,
+            total_ore,
+            moms_ore,
+            motkonto,
+        } => {
+            if dry_run {
+                serde_json::to_value(
+                    underlag::provkor_bokfor_underlag(
+                        db,
+                        ctx,
+                        underlag_id,
+                        datum,
+                        &leverantor,
+                        &text,
+                        kostnadskonto,
+                        total_ore,
+                        moms_ore,
+                        motkonto,
+                    )
+                    .await?,
+                )?
+            } else {
+                let ver = underlag::bokfor_underlag(
+                    db,
+                    ctx,
+                    underlag_id,
+                    datum,
+                    &leverantor,
+                    &text,
+                    kostnadskonto,
+                    total_ore,
+                    moms_ore,
+                    motkonto,
+                )
+                .await?;
+                moduler
+                    .publicera(
+                        db,
+                        ctx,
+                        &DomanHandelse::VerifikationSkapad {
+                            verifikation_id: ver.verifikation.id,
+                            nr: ver.nr.clone(),
+                        },
+                    )
+                    .await;
+                serde_json::to_value(ver)?
+            }
         }
         Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
             if dry_run {

@@ -1028,7 +1028,7 @@ async fn reskontra_ep(
     };
     let dag = match q.dag {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
-        None => chrono::Utc::now().date_naive(),
+        None => grundbok_core::types::idag(),
     };
     let r = reskontra::reskontra(&state.db, ctx.id(), slag, dag).await?;
     Ok(Json(serde_json::to_value(r).map_err(Fel::Json)?))
@@ -1044,7 +1044,7 @@ async fn reskontra_avstamning_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let dag = match q.dag {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
-        None => chrono::Utc::now().date_naive(),
+        None => grundbok_core::types::idag(),
     };
     let a = reskontra::avstamning(&state.db, ctx.id(), dag).await?;
     Ok(Json(serde_json::to_value(a).map_err(Fel::Json)?))
@@ -1107,6 +1107,132 @@ async fn ai_discover_ep(
     Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
 }
 
+async fn lista_momsperioder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::moms::Momsperiod>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BankStatusQuery {
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BankImportReq {
+    /// `"csv"` eller `"klistrad"` (standard `"klistrad"`).
+    #[serde(default = "default_klistrad")]
+    pub format: String,
+    #[serde(default = "default_bank_filnamn")]
+    pub filnamn: String,
+    #[serde(default = "default_bankkonto")]
+    pub konto: u16,
+    pub innehall: String,
+    #[serde(default = "default_semicolon")]
+    pub delimiter: String,
+    #[serde(default)]
+    pub datum_col: usize,
+    #[serde(default = "default_text_col")]
+    pub text_col: usize,
+    #[serde(default = "default_belopp_col")]
+    pub belopp_col: usize,
+    pub saldo_col: Option<usize>,
+}
+
+fn default_klistrad() -> String {
+    "klistrad".to_string()
+}
+fn default_bank_filnamn() -> String {
+    "bankimport.txt".to_string()
+}
+fn default_bankkonto() -> u16 {
+    1930
+}
+fn default_semicolon() -> String {
+    ";".to_string()
+}
+fn default_text_col() -> usize {
+    1
+}
+fn default_belopp_col() -> usize {
+    2
+}
+
+async fn importera_bank_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<DryRunQuery>,
+    Json(req): Json<BankImportReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let min_ratt = if q.dry_run { "las" } else { "skriv" };
+    let ctx = authenticate(&state, &headers, company_id, min_ratt).await?;
+
+    let (rader, inklistrad) = match req.format.as_str() {
+        "csv" => {
+            let delim = req.delimiter.as_bytes().first().copied().unwrap_or(b';');
+            let r = grundbok_core::bank::tolka_csv(
+                req.innehall.as_bytes(),
+                delim,
+                req.datum_col,
+                req.text_col,
+                req.belopp_col,
+                req.saldo_col,
+            )?;
+            (r, false)
+        }
+        "klistrad" => (grundbok_core::bank::tolka_klistrad(&req.innehall)?, true),
+        other => {
+            return Err(ApiError(Fel::regel(format!(
+                "Okänt bankformat '{other}'. Använd 'csv' eller 'klistrad'."
+            ))));
+        }
+    };
+
+    if q.dry_run {
+        return Ok(Json(serde_json::json!({
+            "dry_run": true,
+            "antal": rader.len(),
+            "rader": rader,
+        })));
+    }
+
+    let (imp_id, nya, dubbletter) = grundbok_core::bank::spara_bankimport(
+        &state.db,
+        &state.store,
+        &ctx,
+        &req.filnamn,
+        req.konto,
+        req.innehall.as_bytes(),
+        &rader,
+        inklistrad,
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "dry_run": false,
+        "import_id": imp_id,
+        "nya": nya,
+        "dubbletter": dubbletter,
+        "rader": rader,
+    })))
+}
+
+async fn lista_bankrader_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<BankStatusQuery>,
+) -> ApiResult<Json<Vec<grundbok_core::bank::Banktransaktion>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(
+        grundbok_core::bank::lista_bankrader(&state.db, ctx.id(), q.status.as_deref()).await?,
+    ))
+}
+
 /// Realtidsström (Server-Sent Events) för ett företag.
 /// När APP1 bokför en verifikation eller kör ett kommando får APP2 händelsen direkt här.
 async fn events_sse_ep(
@@ -1167,7 +1293,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
+        .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
+        .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
         .route("/api/v1/companies/{company_id}/proposals", post(skapa_forslag_ep))
         .route(
             "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve",

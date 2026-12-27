@@ -1,6 +1,6 @@
 //! Hantering av kvitton, leverantörsfakturor och bilagor (`underlag`).
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -69,7 +69,7 @@ pub async fn spara(
         return Err(Fel::konflikt("Den här filen är redan uppladdad"));
     }
 
-    let nu = Utc::now().date_naive();
+    let nu = crate::types::idag();
     let safe_name = FileStore::sanitize_filename(filnamn);
     let rel_path = format!(
         "{}/underlag/{}/{:02}/{}_{}",
@@ -114,12 +114,9 @@ pub async fn spara(
     Ok(u)
 }
 
-/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
 #[allow(clippy::too_many_arguments)]
-pub async fn bokfor_underlag(
-    db: &Db,
-    ctx: &ForetagCtx,
-    underlag_id: i64,
+fn bygg_underlag_verifikation(
+    u: &Underlag,
     datum: NaiveDate,
     leverantor: &str,
     text: &str,
@@ -127,24 +124,13 @@ pub async fn bokfor_underlag(
     total_ore: Ore,
     moms_ore: Ore,
     motkonto: Option<u16>,
-) -> Result<VerifikationMedRader> {
+) -> Result<NyVerifikation> {
     if total_ore.raw() <= 0 {
         return Err(Fel::regel("Beloppet måste vara större än noll"));
     }
     if moms_ore.raw() < 0 || moms_ore.raw() >= total_ore.raw() {
         return Err(Fel::regel("Ogiltigt momsbelopp"));
     }
-
-    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
-    let mut tx = db.begin_write().await?;
-
-    let u: Underlag =
-        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
-            .bind(underlag_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
     if u.status == "bokford" {
         return Err(Fel::konflikt("Underlaget är redan bokfört"));
     }
@@ -166,22 +152,106 @@ pub async fn bokfor_underlag(
         ore: -total_ore,
     });
 
-    let ver = tjanst::bokfor_tx(
-        &mut tx,
-        &konton,
-        ctx,
-        &NyVerifikation {
-            datum,
-            text: text.to_string(),
-            motpart: leverantor.to_string(),
-            hanvisning: u.filnamn.clone(),
-            kalla: "kvitto".to_string(),
-            rader,
-            rattar_id: None,
-            i_last_period: false,
-        },
-    )
-    .await?;
+    Ok(NyVerifikation {
+        datum,
+        text: text.to_string(),
+        motpart: leverantor.to_string(),
+        hanvisning: u.filnamn.clone(),
+        kalla: "kvitto".to_string(),
+        rader,
+        rattar_id: None,
+        i_last_period: false,
+    })
+}
+
+/// En leverantörsskuld är bokförd men `obetald`, så statusen räcker inte för att hindra dubbel bokföring.
+async fn kontrollera_ej_kopplat(anslutning: &mut sqlx::SqliteConnection, underlag_id: i64) -> Result<()> {
+    let kopplat: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM koppling WHERE underlag_id = ? AND makulerad = 0 LIMIT 1")
+            .bind(underlag_id)
+            .fetch_optional(&mut *anslutning)
+            .await?;
+    if kopplat.is_some() {
+        return Err(Fel::konflikt("Underlaget är redan bokfört"));
+    }
+    Ok(())
+}
+
+/// Provkör bokföring av ett underlag utan att spara något i databasen.
+#[allow(clippy::too_many_arguments)]
+pub async fn provkor_bokfor_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    leverantor: &str,
+    text: &str,
+    kostnadskonto: u16,
+    total_ore: Ore,
+    moms_ore: Ore,
+    motkonto: Option<u16>,
+) -> Result<tjanst::ProvkorResultat> {
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(db.pool())
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let ny_ver = bygg_underlag_verifikation(
+        &u,
+        datum,
+        leverantor,
+        text,
+        kostnadskonto,
+        total_ore,
+        moms_ore,
+        motkonto,
+    )?;
+    {
+        let mut anslutning = db.pool().acquire().await?;
+        kontrollera_ej_kopplat(&mut anslutning, u.id).await?;
+    }
+    tjanst::provkor(db, ctx, &ny_ver).await
+}
+
+/// Bokför ett underlag och kopplar verifikationen till underlaget i `koppling`.
+#[allow(clippy::too_many_arguments)]
+pub async fn bokfor_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    datum: NaiveDate,
+    leverantor: &str,
+    text: &str,
+    kostnadskonto: u16,
+    total_ore: Ore,
+    moms_ore: Ore,
+    motkonto: Option<u16>,
+) -> Result<VerifikationMedRader> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let u: Underlag =
+        sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
+            .bind(underlag_id)
+            .bind(ctx.id())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fel::saknas("Underlaget finns inte"))?;
+    let ny_ver = bygg_underlag_verifikation(
+        &u,
+        datum,
+        leverantor,
+        text,
+        kostnadskonto,
+        total_ore,
+        moms_ore,
+        motkonto,
+    )?;
+
+    kontrollera_ej_kopplat(&mut tx, u.id).await?;
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
 
     sqlx::query(
         "INSERT INTO koppling (verifikation_id, underlag_id, skapad_av_id) VALUES (?, ?, ?)",
@@ -203,6 +273,7 @@ pub async fn bokfor_underlag(
     .bind(u.id)
     .execute(&mut *tx)
     .await?;
+    crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
     tx.commit().await?;
     Ok(ver)
 }

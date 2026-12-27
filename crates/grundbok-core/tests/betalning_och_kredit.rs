@@ -1,0 +1,358 @@
+//! Betalningar, kreditfakturor, momsperioder och bankimport: sådant som inte får bokföras fel eller två gånger.
+
+use chrono::NaiveDate;
+use grundbok_core::bank;
+use grundbok_core::betalning::{betala_kundfaktura, betala_leverantorsfaktura};
+use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
+use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::moms;
+use grundbok_core::reskontra;
+use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
+use grundbok_core::underlag;
+use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod, Ore};
+
+struct Miljo {
+    db: Db,
+    store: FileStore,
+    _dir: tempfile::TempDir,
+    ctx: ForetagCtx,
+}
+
+fn d(m: u32, dag: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2025, m, dag).unwrap()
+}
+
+async fn miljo(metod: Metod) -> Miljo {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna Test", "anna@example.se", "hemligt123")
+        .await
+        .unwrap();
+    let f = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "Testfirma AB".to_string(),
+            orgnr: "559123-4567".to_string(),
+            form: Bolagsform::Ab,
+            metod,
+            momsregistrerad: true,
+            momsperiod: Some("kvartal".to_string()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "anna", "test"));
+    Miljo { db, store, _dir: dir, ctx }
+}
+
+fn rad(apris_ore: i64, momssats: u8) -> NyFakturaRad {
+    NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore,
+        momssats,
+        extern_artikel_ref: String::new(),
+    }
+}
+
+async fn utfardad(m: &Miljo, rader: &[NyFakturaRad]) -> Faktura {
+    let kund = faktura::skapa_kund(&m.db, &m.ctx, "Kund AB", "", "", "").await.unwrap();
+    let u = faktura::skapa_utkast(&m.db, &m.ctx, kund.id, 30, rader).await.unwrap();
+    faktura::utfarda(&m.db, &m.ctx, u.id, d(4, 1)).await.unwrap()
+}
+
+async fn saldo(m: &Miljo, konto: i64) -> i64 {
+    let (s,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE konto_id = ?")
+            .bind(konto)
+            .fetch_one(m.db.pool())
+            .await
+            .unwrap();
+    s
+}
+
+async fn oppet(m: &Miljo, slag: &str) -> Vec<i64> {
+    reskontra::poster(&m.db, m.ctx.id(), slag, d(12, 31))
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.ore.raw())
+        .collect()
+}
+
+async fn bankrad(m: &Miljo, text: &str) -> i64 {
+    let rader = bank::tolka_klistrad(text).unwrap();
+    let (imp, _, _) =
+        bank::spara_bankimport(&m.db, &m.store, &m.ctx, "b.txt", 1930, text.as_bytes(), &rader, true)
+            .await
+            .unwrap();
+    let (id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ?")
+        .bind(imp)
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    id
+}
+
+async fn manuell(m: &Miljo, datum: NaiveDate, rader: &[(u16, i64)]) {
+    tjanst::bokfor(
+        &m.db,
+        &m.ctx,
+        &NyVerifikation {
+            datum,
+            text: "Test".into(),
+            motpart: "Motpart".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: rader.iter().map(|&(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect(),
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+// ── Kreditfakturor ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn faktura_kan_inte_krediteras_med_mer_an_sitt_belopp() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 5), Some(&[rad(60_000, 25)]), "").await.unwrap();
+    // 60 % är krediterat, så varken resten + mer eller hela beloppet går
+    assert!(faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 6), None, "").await.is_err());
+    assert!(faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 6), Some(&[rad(40_001, 25)]), "").await.is_err());
+    // Fel momssats får inte krediteras även om totalbeloppet ryms
+    assert!(faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 6), Some(&[rad(10_000, 12)]), "").await.is_err());
+    faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 7), Some(&[rad(40_000, 25)]), "").await.unwrap();
+    assert_eq!(saldo(&m, 1510).await, 0);
+    assert_eq!(saldo(&m, 2611).await, 0);
+    assert!(oppet(&m, "kund").await.is_empty());
+}
+
+#[tokio::test]
+async fn hel_kredit_av_faktura_med_rabattrad_nollar_fordran() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25), rad(-10_000, 25)]).await;
+    assert_eq!(saldo(&m, 1510).await, 112_500);
+    faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 5), None, "").await.unwrap();
+    assert_eq!(saldo(&m, 1510).await, 0);
+    assert_eq!(saldo(&m, 3001).await, 0);
+}
+
+#[tokio::test]
+async fn kreditfaktura_kan_inte_dateras_fore_originalet() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    assert!(faktura::kreditera(&m.db, &m.ctx, f.id, d(3, 31), None, "").await.is_err());
+}
+
+#[tokio::test]
+async fn kredit_minskar_fordran_vid_kontantmetoden() {
+    let m = miljo(Metod::Kontant).await;
+    let f = utfardad(&m, &[rad(100_000, 25), rad(100_000, 12)]).await;
+    faktura::kreditera(&m.db, &m.ctx, f.id, d(4, 5), Some(&[rad(100_000, 12)]), "").await.unwrap();
+    assert_eq!(oppet(&m, "kund").await, vec![125_000]);
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(237_000), None, None, false).await.is_err(),
+        "det krediterade beloppet ska inte gå att betala"
+    );
+    betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(125_000), None, None, false).await.unwrap();
+    assert_eq!(saldo(&m, 3001).await, -100_000);
+    assert_eq!(saldo(&m, 3002).await, 0, "den krediterade raden ska inte bli intäkt");
+    assert!(oppet(&m, "kund").await.is_empty());
+}
+
+// ── Betalningar ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn slutbetalning_med_kursforlust_stanger_fakturan_vid_kontantmetoden() {
+    let m = miljo(Metod::Kontant).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(124_000), None, None, true).await.unwrap();
+    assert!(oppet(&m, "kund").await.is_empty(), "slutbetald faktura ska inte vara öppen");
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 11), Ore(1_000), None, None, true).await.is_err(),
+        "samma intäkt får inte bokföras två gånger"
+    );
+    assert_eq!(saldo(&m, 3001).await, -100_000);
+}
+
+#[tokio::test]
+async fn betalning_fran_bankrad_maste_stamma_med_raden() {
+    let m = miljo(Metod::Faktura).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    let ut = bankrad(&m, "2025-04-20\tBankavgift\t-50,00\t950,00").await;
+    let inn = bankrad(&m, "2025-04-21\tInbetalning\t500,00\t1450,00").await;
+    let bet = |id, datum, ore, konto| betala_kundfaktura(&m.db, &m.ctx, f.id, datum, Ore(ore), konto, Some(id), false);
+    assert!(bet(ut, d(4, 20), 5_000, None).await.is_err(), "ett uttag är ingen inbetalning");
+    assert!(bet(inn, d(4, 21), 125_000, None).await.is_err(), "beloppet skiljer sig från bankraden");
+    assert!(bet(inn, d(4, 21), 50_000, Some(1940)).await.is_err(), "kontot skiljer sig från bankraden");
+    assert!(bet(inn, d(4, 22), 50_000, None).await.is_err(), "datumet skiljer sig från bankraden");
+    bet(inn, d(4, 21), 50_000, None).await.unwrap();
+    assert_eq!(saldo(&m, 1930).await, 50_000);
+}
+
+#[tokio::test]
+async fn betalning_maste_ga_mot_ett_bankkonto() {
+    let m = miljo(Metod::Kontant).await;
+    let f = utfardad(&m, &[rad(100_000, 25)]).await;
+    assert!(
+        betala_kundfaktura(&m.db, &m.ctx, f.id, d(4, 10), Ore(125_000), Some(2893), None, false).await.is_err()
+    );
+}
+
+async fn leverantorsfaktura(m: &Miljo, namn: &str, motkonto: Option<u16>) -> i64 {
+    let data = format!("%PDF-1.4 {namn}");
+    let u = underlag::spara(&m.db, &m.store, &m.ctx, namn, "application/pdf", data.as_bytes()).await.unwrap();
+    if motkonto.is_some() {
+        underlag::bokfor_underlag(
+            &m.db, &m.ctx, u.id, d(5, 5), "Lev AB", "Tjänst", 6540, Ore(125_000), Ore(25_000), motkonto,
+        )
+        .await
+        .unwrap();
+    }
+    u.id
+}
+
+#[tokio::test]
+async fn bokford_leverantorsskuld_ar_oppen_tills_den_betalas() {
+    let m = miljo(Metod::Faktura).await;
+    let id = leverantorsfaktura(&m, "lev.pdf", Some(2440)).await;
+    assert_eq!(oppet(&m, "lev").await, vec![125_000], "skulden ska synas i reskontran");
+    assert!(
+        underlag::bokfor_underlag(
+            &m.db, &m.ctx, id, d(5, 6), "Lev AB", "Tjänst", 6540, Ore(125_000), Ore(25_000), Some(2440),
+        )
+        .await
+        .is_err(),
+        "samma faktura får inte bokföras två gånger"
+    );
+    let v = betala_leverantorsfaktura(&m.db, &m.ctx, id, d(5, 20), Ore(125_000), None, None, false, None)
+        .await
+        .unwrap();
+    assert!(oppet(&m, "lev").await.is_empty());
+    // Rättas betalningen bort är skulden öppen igen
+    tjanst::ratta(&m.db, &m.ctx, v.verifikation.id, Some(d(5, 21)), None, None).await.unwrap();
+    assert_eq!(oppet(&m, "lev").await, vec![125_000]);
+}
+
+#[tokio::test]
+async fn delbetald_leverantorsfaktura_vid_kontantmetoden_visar_resten() {
+    let m = miljo(Metod::Kontant).await;
+    let id = leverantorsfaktura(&m, "lev.pdf", None).await;
+    sqlx::query("UPDATE underlag SET status = 'obetald', total_ore = 125000, moms_ore = 25000 WHERE id = ?")
+        .bind(id)
+        .execute(m.db.pool())
+        .await
+        .unwrap();
+    let bet = |datum, ore| {
+        betala_leverantorsfaktura(&m.db, &m.ctx, id, datum, Ore(ore), None, None, false, Some(6540))
+    };
+    bet(d(5, 10), 25_000).await.unwrap();
+    assert_eq!(oppet(&m, "lev").await, vec![100_000]);
+    assert!(bet(d(5, 11), 100_100).await.is_err(), "överbetalning får inte bli kursförlust av misstag");
+    bet(d(5, 11), 100_000).await.unwrap();
+    assert!(oppet(&m, "lev").await.is_empty());
+    assert_eq!(saldo(&m, 2641).await, 25_000);
+    assert!(bet(d(5, 12), 100).await.is_err());
+}
+
+// ── Momsperioder ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn momskonto_utan_ruta_stoppar_momsredovisningen() {
+    let m = miljo(Metod::Faktura).await;
+    manuell(&m, d(2, 1), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
+    sqlx::query("INSERT INTO konto (nummer, namn, momskod) VALUES (2618, 'Eget momskonto', '')")
+        .execute(m.db.pool())
+        .await
+        .unwrap();
+    let synligt = foretag::alla_konton(&m.db, m.ctx.id()).await.unwrap().contains_key(&2618);
+    assert!(synligt, "testet förutsätter att kontot går att bokföra på");
+    manuell(&m, d(2, 2), &[(1930, 50_000), (2618, -50_000)]).await;
+    let r = moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await;
+    assert!(r.is_err(), "500 kr moms får inte försvinna som öresutjämning");
+}
+
+#[tokio::test]
+async fn oresutjamning_i_momsredovisningen_fungerar() {
+    let m = miljo(Metod::Faktura).await;
+    manuell(&m, d(2, 1), &[(1930, 125_040), (3001, -100_010), (2611, -25_030)]).await;
+    let r = moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    assert_eq!(r.rutor["49"], 250);
+    assert_eq!(saldo(&m, 2611).await, 0);
+    assert_eq!(saldo(&m, 2650).await, -25_000);
+    assert_eq!(saldo(&m, 3740).await, -30);
+}
+
+#[tokio::test]
+async fn provkorning_av_momsperiod_nekar_som_bokforingen_och_lamnar_inget_spar() {
+    let m = miljo(Metod::Faktura).await;
+    manuell(&m, d(2, 1), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
+    let prov = moms::provkor_bokfor(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    let las = "SELECT COUNT(*) FROM rakenskapsar WHERE last_till IS NOT NULL";
+    let (n,): (i64,) = sqlx::query_as(las).fetch_one(m.db.pool()).await.unwrap();
+    assert_eq!(n, 0);
+    let r = moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    assert_eq!(prov.rutor, r.rutor);
+    assert_eq!(prov.verifikation.unwrap().omslutning, r.verifikation.unwrap().omslutning);
+    // Återkallande till ett datum som inte finns nekas lika i båda
+    let langt_bort = Some(NaiveDate::from_ymd_opt(2035, 1, 1).unwrap());
+    let a = moms::provkor_aterkalla(&m.db, &m.ctx, r.momsperiod.id, langt_bort).await.unwrap_err();
+    let b = moms::aterkalla_period(&m.db, &m.ctx, r.momsperiod.id, langt_bort).await.unwrap_err();
+    assert_eq!(a.to_string(), b.to_string());
+    moms::provkor_aterkalla(&m.db, &m.ctx, r.momsperiod.id, None).await.unwrap();
+    let (n,): (i64,) = sqlx::query_as(las).fetch_one(m.db.pool()).await.unwrap();
+    assert_eq!(n, 1, "provkört återkallande får inte låsa upp perioden");
+}
+
+// ── Bankimport ───────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn overlappande_bankfiler_ger_inga_dubbletter() {
+    let m = miljo(Metod::Faktura).await;
+    let importera = async |text: &str| {
+        let r = bank::tolka_klistrad(text).unwrap();
+        let (_, nya, dubb) =
+            bank::spara_bankimport(&m.db, &m.store, &m.ctx, "b.txt", 1930, text.as_bytes(), &r, true)
+                .await
+                .unwrap();
+        (nya, dubb)
+    };
+    let kaffe = "2025-04-11\tKaffe\t-30,00\n";
+    let a = format!("2025-04-10\tHyra\t-500,00\n{kaffe}{kaffe}");
+    assert_eq!(importera(&a).await, (3, 0), "två lika köp samma dag är två rader");
+    // Nästa fil börjar en dag senare, så samma rader ligger på andra platser
+    let b = format!("{kaffe}{kaffe}2025-04-12\tLön\t-900,00\n");
+    assert_eq!(importera(&b).await, (1, 2));
+}
+
+#[tokio::test]
+async fn momsperiod_over_ett_arsskifte_laser_och_oppnar_bada_aren() {
+    let m = miljo(Metod::Faktura).await;
+    // Brutet år maj–april: kvartalet april–juni berör två räkenskapsår
+    sqlx::query("UPDATE foretag SET ar_borjar = 5 WHERE id = ?")
+        .bind(m.ctx.id())
+        .execute(m.db.pool())
+        .await
+        .unwrap();
+    manuell(&m, d(4, 10), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
+    manuell(&m, d(5, 10), &[(1930, 125_000), (3001, -100_000), (2611, -25_000)]).await;
+    let las = async || -> Vec<(Option<String>,)> {
+        sqlx::query_as("SELECT last_till FROM rakenskapsar ORDER BY start")
+            .fetch_all(m.db.pool())
+            .await
+            .unwrap()
+    };
+    let r = moms::bokfor_period(&m.db, &m.ctx, d(4, 1), d(6, 30)).await.unwrap();
+    assert_eq!(r.rutor["49"], 500);
+    assert_eq!(las().await, vec![(Some("2025-04-30".into()),), (Some("2025-06-30".into()),)]);
+    moms::aterkalla_period(&m.db, &m.ctx, r.momsperiod.id, None).await.unwrap();
+    assert_eq!(las().await, vec![(None,), (None,)]);
+}

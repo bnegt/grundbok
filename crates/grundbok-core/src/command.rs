@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::ab;
 use crate::ai_providers;
 use crate::bank;
+use crate::betalning;
 use crate::bokslut;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
@@ -21,6 +22,7 @@ use crate::foretag::{self, Rakenskapsar};
 use crate::forslag;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
+use crate::moms;
 use crate::planenlig;
 use crate::sie;
 use crate::tjanst::{self, NyRad, NyVerifikation};
@@ -51,6 +53,18 @@ pub enum Command {
         verifikation_id: i64,
         underlag_id: i64,
     },
+    BokforUnderlag {
+        underlag_id: i64,
+        datum: NaiveDate,
+        leverantor: String,
+        text: String,
+        kostnadskonto: u16,
+        total_ore: Ore,
+        #[serde(default)]
+        moms_ore: Ore,
+        #[serde(default)]
+        motkonto: Option<u16>,
+    },
     RattaVerifikation {
         verifikation_id: i64,
         datum: Option<NaiveDate>,
@@ -73,6 +87,46 @@ pub enum Command {
     UtfardaFaktura {
         faktura_id: i64,
         datum: NaiveDate,
+    },
+    KrediteraFaktura {
+        faktura_id: i64,
+        datum: NaiveDate,
+        #[serde(default)]
+        rader: Option<Vec<NyFakturaRad>>,
+        #[serde(default)]
+        meddelande: String,
+    },
+    BetalaKundfaktura {
+        faktura_id: i64,
+        datum: NaiveDate,
+        belopp: Ore,
+        #[serde(default)]
+        bankkonto: Option<u16>,
+        #[serde(default)]
+        bankrad_id: Option<i64>,
+        #[serde(default)]
+        slutbetalning: bool,
+    },
+    BokforKundforlust {
+        faktura_id: i64,
+        datum: NaiveDate,
+        #[serde(default)]
+        belopp: Option<Ore>,
+        #[serde(default)]
+        anledning: String,
+    },
+    BetalaLeverantorsfaktura {
+        underlag_id: i64,
+        datum: NaiveDate,
+        belopp: Ore,
+        #[serde(default)]
+        bankkonto: Option<u16>,
+        #[serde(default)]
+        bankrad_id: Option<i64>,
+        #[serde(default)]
+        slutbetalning: bool,
+        #[serde(default)]
+        kostnadskonto: Option<u16>,
     },
     SkapaDokument {
         slag: String,
@@ -119,6 +173,19 @@ pub enum Command {
     },
     Arsavslut {
         ar_id: i64,
+    },
+    BokforMomsperiod {
+        start: NaiveDate,
+        slut: NaiveDate,
+    },
+    AterkallaMomsperiod {
+        momsperiod_id: i64,
+        #[serde(default)]
+        datum: Option<NaiveDate>,
+    },
+    SattIngaendeBalans {
+        ar_id: i64,
+        rader: Vec<NyRad>,
     },
     ImporteraSie4 {
         innehall: String,
@@ -234,10 +301,15 @@ impl Command {
         match self {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
             Self::KopplaUnderlag { .. } => "koppla_underlag",
+            Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
             Self::UtfardaFaktura { .. } => "utfarda_faktura",
+            Self::KrediteraFaktura { .. } => "kreditera_faktura",
+            Self::BetalaKundfaktura { .. } => "betala_kundfaktura",
+            Self::BokforKundforlust { .. } => "bokfor_kundforlust",
+            Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
@@ -245,6 +317,9 @@ impl Command {
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
             Self::BokforAvskrivningPlanenlig { .. } => "bokfor_avskrivning_planenlig",
             Self::Arsavslut { .. } => "arsavslut",
+            Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
+            Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
+            Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
             Self::ImporteraSie4 { .. } => "importera_sie4",
             Self::ForeslaVerifikation { .. } => "foresla_verifikation",
             Self::GodkannForslag { .. } => "godkann_forslag",
@@ -280,10 +355,15 @@ impl Command {
         &[
             CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
             CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
+            CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
+            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
+            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
@@ -291,6 +371,9 @@ impl Command {
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
+            CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
+            CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
             CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Importera verifikationer från SIE 4-fil" },
             CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
             CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Godkänn och bokför ett väntande förslag" },
@@ -380,6 +463,59 @@ pub async fn execute(
             let kid = underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id).await?;
             json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
         }
+        Command::BokforUnderlag {
+            underlag_id,
+            datum,
+            leverantor,
+            text,
+            kostnadskonto,
+            total_ore,
+            moms_ore,
+            motkonto,
+        } => {
+            if dry_run {
+                serde_json::to_value(
+                    underlag::provkor_bokfor_underlag(
+                        db,
+                        ctx,
+                        underlag_id,
+                        datum,
+                        &leverantor,
+                        &text,
+                        kostnadskonto,
+                        total_ore,
+                        moms_ore,
+                        motkonto,
+                    )
+                    .await?,
+                )?
+            } else {
+                let ver = underlag::bokfor_underlag(
+                    db,
+                    ctx,
+                    underlag_id,
+                    datum,
+                    &leverantor,
+                    &text,
+                    kostnadskonto,
+                    total_ore,
+                    moms_ore,
+                    motkonto,
+                )
+                .await?;
+                moduler
+                    .publicera(
+                        db,
+                        ctx,
+                        &DomanHandelse::VerifikationSkapad {
+                            verifikation_id: ver.verifikation.id,
+                            nr: ver.nr.clone(),
+                        },
+                    )
+                    .await;
+                serde_json::to_value(ver)?
+            }
+        }
         Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
             if dry_run {
                 return Err(Fel::regel("Provkörning stöds inte för ratta_verifikation ännu"));
@@ -421,6 +557,84 @@ pub async fn execute(
                 .await;
             serde_json::to_value(f)?
         }
+        Command::KrediteraFaktura { faktura_id, datum, rader, meddelande } => {
+            let f = faktura::kreditera(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande).await?;
+            let frader: Vec<FakturaRad> =
+                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+                    .bind(f.id)
+                    .fetch_all(db.pool())
+                    .await?;
+            moduler
+                .publicera(
+                    db,
+                    ctx,
+                    &DomanHandelse::FakturaUtfardad {
+                        faktura_id: f.id,
+                        nummer: f.nummer.unwrap_or(0),
+                        kredit: true,
+                        rader: frader
+                            .into_iter()
+                            .map(|r| HandelseArtikelRad {
+                                extern_artikel_ref: r.extern_artikel_ref,
+                                stock_location: r.stock_location,
+                                antal_tusendelar: r.antal_tusendelar,
+                            })
+                            .collect(),
+                    },
+                )
+                .await;
+            serde_json::to_value(f)?
+        }
+        Command::BetalaKundfaktura {
+            faktura_id,
+            datum,
+            belopp,
+            bankkonto,
+            bankrad_id,
+            slutbetalning,
+        } => serde_json::to_value(
+            betalning::betala_kundfaktura(
+                db,
+                ctx,
+                faktura_id,
+                datum,
+                belopp,
+                bankkonto,
+                bankrad_id,
+                slutbetalning,
+            )
+            .await?,
+        )?,
+        Command::BokforKundforlust {
+            faktura_id,
+            datum,
+            belopp,
+            anledning,
+        } => serde_json::to_value(
+            betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning).await?,
+        )?,
+        Command::BetalaLeverantorsfaktura {
+            underlag_id,
+            datum,
+            belopp,
+            bankkonto,
+            bankrad_id,
+            slutbetalning,
+            kostnadskonto,
+        } => serde_json::to_value(
+            betalning::betala_leverantorsfaktura(
+                db,
+                ctx,
+                underlag_id,
+                datum,
+                belopp,
+                bankkonto,
+                bankrad_id,
+                slutbetalning,
+                kostnadskonto,
+            )
+            .await?,
+        )?,
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
             let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
             moduler
@@ -469,6 +683,28 @@ pub async fn execute(
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+        }
+        Command::BokforMomsperiod { start, slut } => {
+            if dry_run {
+                serde_json::to_value(moms::provkor_bokfor(db, ctx, start, slut).await?)?
+            } else {
+                serde_json::to_value(moms::bokfor_period(db, ctx, start, slut).await?)?
+            }
+        }
+        Command::AterkallaMomsperiod { momsperiod_id, datum } => {
+            if dry_run {
+                serde_json::to_value(moms::provkor_aterkalla(db, ctx, momsperiod_id, datum).await?)?
+            } else {
+                serde_json::to_value(moms::aterkalla_period(db, ctx, momsperiod_id, datum).await?)?
+            }
+        }
+        Command::SattIngaendeBalans { ar_id, rader } => {
+            let poster: Vec<(u16, Ore)> = rader.into_iter().map(|r| (r.konto, r.ore)).collect();
+            if dry_run {
+                serde_json::to_value(foretag::provkor_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+            } else {
+                serde_json::to_value(foretag::satt_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+            }
         }
         Command::ImporteraSie4 { innehall } => {
             let antal = sie::importera(db, ctx, &innehall).await?;

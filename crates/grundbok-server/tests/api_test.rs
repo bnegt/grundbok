@@ -622,3 +622,279 @@ async fn idempotency_key_med_annat_innehall_ger_409() {
         serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(vers.len(), 1);
 }
+
+#[tokio::test]
+async fn bokfor_underlag_via_kommando_med_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Ladda upp kvitto via multipart
+    let boundary = "----grundboktest31";
+    let body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"kvitto31.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\r\n\
+         %PDF-1.4 kvitto31\r\n\
+         --{boundary}--\r\n"
+    );
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/receipts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let up_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(up.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let uid = up_body["id"].as_i64().unwrap();
+
+    // 2. Provkör bokfor_underlag (?dry_run=true) -> räknar ut netto 10 000 + moms 2 500 mot 1930
+    let cmd = serde_json::json!({
+        "command": "bokfor_underlag",
+        "payload": {
+            "underlag_id": uid,
+            "datum": "2025-05-01",
+            "leverantor": "Programvaru AB",
+            "text": "Licens",
+            "kostnadskonto": 5420,
+            "total_ore": 12500,
+            "moms_ore": 2500
+        }
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["result"]["omslutning"], 12500);
+
+    // 3. Bokför kvittot på riktigt
+    let save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CREATED);
+    let save_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(save.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let ver_id = save_body["result"]["verifikation"]["id"].as_i64().unwrap();
+
+    // 4. Verifiera att kvittot är kopplat till verifikationen
+    let bilagor = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/vouchers/{ver_id}/attachments"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bilagor.status(), StatusCode::OK);
+    let list: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(bilagor.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], uid);
+}
+
+#[tokio::test]
+async fn satt_ingaende_balans_via_kommando_och_provkorning() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // Skapa ett första räkenskapsår via en verifikation eller hämta befintligt?
+    // Testföretaget har ännu inget räkenskapsår, så vi bokför först en verifikation eller kollar fiscal-years.
+    let v_req = serde_json::json!({
+        "command": "bokfor_verifikation",
+        "payload": {
+            "datum": "2025-05-01",
+            "text": "Start",
+            "motpart": "Kund AB",
+            "rader": [
+                {"konto": 1930, "ore": 10000},
+                {"konto": 3001, "ore": -10000}
+            ]
+        }
+    });
+    let v_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_res.status(), StatusCode::CREATED);
+    let v_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(v_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let ar_id = v_body["result"]["verifikation"]["ar_id"].as_i64().unwrap();
+
+    // 1. Provkör ingående balans (?dry_run=true) -> sparar inget
+    let ib_cmd = serde_json::json!({
+        "command": "satt_ingaende_balans",
+        "payload": {
+            "ar_id": ar_id,
+            "rader": [
+                {"konto": 1930, "ore": 500000},
+                {"konto": 2010, "ore": -500000}
+            ]
+        }
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ib_cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["result"]["omslutning"], 500000);
+
+    // 2. Spara ingående balans på riktigt
+    let save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/commands"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ib_cmd.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CREATED);
+
+    // 3. Balansräkningen ska nu inkludera 500 000 + 10 000 = 510 000 på 1930
+    let bs = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/balance-sheet?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bs.status(), StatusCode::OK);
+    let bs_body = String::from_utf8(
+        axum::body::to_bytes(bs.into_body(), 1024 * 1024).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(bs_body.contains("510000"), "balansräkningen måste inkludera ingående balans: {bs_body}");
+}
+
+#[tokio::test]
+async fn importera_granska_och_lista_bankrader_via_api() {
+    let (app, fid, token, _dir) = test_app().await;
+
+    // 1. Granska inklistrad text före sparande (?dry_run=true) -> sparar inget
+    let klistrad_req = serde_json::json!({
+        "format": "klistrad",
+        "innehall": "2025-04-10\tBankavgift\t-50,00\t950,00\n2025-04-12\tInbetalning\t1000,00\t1950,00"
+    });
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import?dry_run=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(klistrad_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(dry.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    assert_eq!(dry_body["antal"], 2);
+
+    // 2. Importera CSV på riktigt
+    let csv_req = serde_json::json!({
+        "format": "csv",
+        "filnamn": "kontoutdrag.csv",
+        "konto": 1930,
+        "delimiter": ";",
+        "datum_col": 0,
+        "text_col": 1,
+        "belopp_col": 2,
+        "innehall": "Datum;Text;Belopp\n2025-04-10;Bankavgift;-50,00\n2025-04-12;Kundbetalning;1250,00\n"
+    });
+    let imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/bank/import"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(csv_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp.status(), StatusCode::OK);
+    let imp_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(imp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(imp_body["nya"], 2);
+    assert_eq!(imp_body["dubbletter"], 0);
+
+    // 3. Lista bankrader med status=ny
+    let list = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/bank/transactions?status=ny"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let rader: Vec<serde_json::Value> =
+        serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(rader.len(), 2);
+}

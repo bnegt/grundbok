@@ -320,6 +320,252 @@ pub async fn utfarda(
     Ok(utfardad)
 }
 
+/// Fakturans rader tillsammans med raderna på dess utfärdade kreditfakturor, alltså det som återstår av den.
+/// Med `dag` räknas bara kreditfakturor till och med det datumet.
+pub(crate) async fn rader_efter_kredit(
+    anslutning: &mut sqlx::SqliteConnection,
+    faktura_id: i64,
+    dag: Option<&str>,
+) -> Result<Vec<FakturaRad>> {
+    let rader = sqlx::query_as(
+        "SELECT r.* FROM fakturarad r JOIN faktura f ON f.id = r.faktura_id \
+         WHERE f.id = ?1 \
+            OR (f.krediterar_id = ?1 AND f.nummer IS NOT NULL AND (?2 IS NULL OR f.datum <= ?2)) \
+         ORDER BY r.id",
+    )
+    .bind(faktura_id)
+    .bind(dag)
+    .fetch_all(&mut *anslutning)
+    .await?;
+    Ok(rader)
+}
+
+/// Skapar och utfärdar en kreditfaktura kopplad till en utfärdad originalfaktura (hel eller partiell),
+/// bokför krediteringen mot 1510 vid faktureringsmetoden och kopplar verifikationen till båda fakturorna.
+pub async fn kreditera(
+    db: &Db,
+    ctx: &ForetagCtx,
+    original_id: i64,
+    datum: NaiveDate,
+    rader: Option<&[NyFakturaRad]>,
+    meddelande: &str,
+) -> Result<Faktura> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+
+    let foretag: crate::foretag::Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
+            .bind(ctx.id())
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let orig: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ? AND foretag_id = ?")
+        .bind(original_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Originalfakturan finns inte"))?;
+    let Some(orig_nr) = orig.nummer else {
+        return Err(Fel::regel("Originalfakturan är inte utfärdad ännu"));
+    };
+    if orig.krediterar_id.is_some() {
+        return Err(Fel::regel("En kreditfaktura kan inte krediteras"));
+    }
+    let datum_s = datum.format("%Y-%m-%d").to_string();
+    if orig.datum.as_deref().is_some_and(|d| datum_s.as_str() < d) {
+        return Err(Fel::regel("Kreditfakturan kan inte ha tidigare datum än fakturan den krediterar"));
+    }
+
+    let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+        .bind(orig.kund_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let orig_rader: Vec<FakturaRad> =
+        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+            .bind(orig.id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    let medd = if meddelande.trim().is_empty() {
+        format!("Krediterar faktura {orig_nr}")
+    } else {
+        meddelande.trim().to_string()
+    };
+
+    // Skapa kreditfakturan som utkast först så att rader kan läggas till innan numret låser den
+    let ins = sqlx::query(
+        "INSERT INTO faktura (foretag_id, kund_id, krediterar_id, betalningsvillkor, meddelande, momsfritt, momstext, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ctx.id())
+    .bind(orig.kund_id)
+    .bind(orig.id)
+    .bind(orig.betalningsvillkor)
+    .bind(&medd)
+    .bind(&orig.momsfritt)
+    .bind(&orig.momstext)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *tx)
+    .await?;
+    let kid = ins.last_insert_rowid();
+
+    match rader {
+        Some(custom) => {
+            if custom.is_empty() {
+                return Err(Fel::regel("Lägg till minst en kreditrad"));
+            }
+            for r in custom {
+                let apris = -r.apris_ore; // en rabattrad byter också tecken
+                sqlx::query(
+                    "INSERT INTO fakturarad (faktura_id, extern_artikel_ref, beskrivning, antal_tusendelar, enhet, apris_ore, momssats) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(kid)
+                .bind(&r.extern_artikel_ref)
+                .bind(r.beskrivning.trim())
+                .bind(r.antal_tusendelar)
+                .bind(r.enhet.trim())
+                .bind(apris)
+                .bind(i64::from(r.momssats))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        None => {
+            for r in &orig_rader {
+                let apris = -r.apris_ore; // en rabattrad byter också tecken
+                sqlx::query(
+                    "INSERT INTO fakturarad (faktura_id, extern_artikel_ref, article_number, stock_location, beskrivning, antal_tusendelar, enhet, apris_ore, momssats) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(kid)
+                .bind(&r.extern_artikel_ref)
+                .bind(&r.article_number)
+                .bind(&r.stock_location)
+                .bind(&r.beskrivning)
+                .bind(r.antal_tusendelar)
+                .bind(&r.enhet)
+                .bind(apris)
+                .bind(r.momssats)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
+    let kredit_rader: Vec<FakturaRad> =
+        sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+            .bind(kid)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    // Summan av alla kreditfakturor får aldrig överstiga originalet, räknat för varje momssats
+    let mut kvar: BTreeMap<u8, i64> = BTreeMap::new();
+    let mut fran_borjan: BTreeMap<u8, i64> = BTreeMap::new();
+    for r in &orig_rader {
+        *fran_borjan.entry(r.momssats as u8).or_insert(0) += r.netto().raw();
+    }
+    for r in rader_efter_kredit(&mut tx, orig.id, None).await?.iter().chain(&kredit_rader) {
+        *kvar.entry(r.momssats as u8).or_insert(0) += r.netto().raw();
+    }
+    for (sats, kvar) in kvar {
+        let ursprung = fran_borjan.get(&sats).copied().unwrap_or(0);
+        if !(ursprung.min(0)..=ursprung.max(0)).contains(&kvar) {
+            return Err(Fel::regel(format!(
+                "Krediteringen överstiger det som återstår av faktura {orig_nr} med {sats} % moms"
+            )));
+        }
+    }
+
+    let nummer = foretag.nasta_fakturanr;
+    sqlx::query("UPDATE foretag SET nasta_fakturanr = nasta_fakturanr + 1 WHERE id = ?")
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+
+    let forfallodatum = datum + Duration::days(orig.betalningsvillkor);
+    let kopia = serde_json::json!({
+        "foretag": { "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr },
+        "kund": { "namn": kund.namn, "orgnr": kund.orgnr, "adress": kund.adress, "ort": kund.ort },
+        "krediterar_nummer": orig_nr
+    });
+    let nu = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "UPDATE faktura SET nummer = ?, datum = ?, forfallodatum = ?, kopia = ?, utfardad = ? WHERE id = ?",
+    )
+    .bind(nummer)
+    .bind(datum.format("%Y-%m-%d").to_string())
+    .bind(forfallodatum.format("%Y-%m-%d").to_string())
+    .bind(kopia.to_string())
+    .bind(&nu)
+    .bind(kid)
+    .execute(&mut *tx)
+    .await?;
+
+    let utfardad: Faktura = sqlx::query_as("SELECT * FROM faktura WHERE id = ?")
+        .bind(kid)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    if foretag.bokforingsmetod() == Metod::Faktura {
+        let summor = fakturasummor(&kredit_rader);
+        let mut vrader = vec![NyRad {
+            konto: kontoplan::KUNDFORDRAN,
+            ore: summor.total, // negativt -> kredit 1510
+        }];
+        for (sats, netto, moms) in summor.satser {
+            let (fk, mk) = kontoplan::forsaljningskonton(sats).unwrap_or((3004, 2611));
+            vrader.push(NyRad {
+                konto: fk,
+                ore: -netto, // positivt -> debet intäkt
+            });
+            if !moms.is_zero() {
+                vrader.push(NyRad {
+                    konto: mk,
+                    ore: -moms, // positivt -> debet utgående moms
+                });
+            }
+        }
+        let ver = tjanst::bokfor_tx(
+            &mut tx,
+            &konton,
+            ctx,
+            &NyVerifikation {
+                datum,
+                text: format!("Kreditfaktura {nummer} (avser faktura {orig_nr}) till {}", kund.namn),
+                motpart: kund.namn.clone(),
+                hanvisning: format!("Kreditfaktura {nummer} / Faktura {orig_nr}"),
+                kalla: "utfardad".to_string(),
+                rader: vrader,
+                rattar_id: None,
+                i_last_period: false,
+            },
+        )
+        .await?;
+        // Koppla kreditverifikationen till både kreditfakturan och originalfakturan (så reskontran regleras)
+        sqlx::query(
+            "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
+        )
+        .bind(ver.verifikation.id)
+        .bind(utfardad.id)
+        .bind(ctx.actor.user_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO koppling (verifikation_id, faktura_id, skapad_av_id) VALUES (?, ?, ?)",
+        )
+        .bind(ver.verifikation.id)
+        .bind(orig.id)
+        .bind(ctx.actor.user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(utfardad)
+}
+
 /// Genererar UsingQR-payload (för bankgiro/plusgiro) eller Swish-QR (endast 123-nummer) som SVG.
 pub fn betal_qr_svg(payload: &str) -> Result<String> {
     let code = QrCode::new(payload.as_bytes())

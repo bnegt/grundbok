@@ -7,7 +7,8 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::faktura::{fakturasummor, Faktura, FakturaRad, Kund};
+use crate::betalning::REGLERAT;
+use crate::faktura::{fakturasummor, rader_efter_kredit, Faktura, Kund};
 use crate::foretag::Rakenskapsar;
 use crate::kontoplan;
 use crate::tjanst;
@@ -87,16 +88,15 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
                 .bind(f.kund_id)
                 .fetch_one(db.pool())
                 .await?;
-            let rader: Vec<FakturaRad> =
-                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
-                    .bind(f.id)
-                    .fetch_all(db.pool())
-                    .await?;
+            let rader = {
+                let mut anslutning = db.pool().acquire().await?;
+                rader_efter_kredit(&mut anslutning, f.id, Some(&dag_str)).await?
+            };
             let total = fakturasummor(&rader).total;
 
             // Bokfört saldo på 1510 för den här fakturan fram till och med `dag`
-            let (bokf_1510,): (Option<i64>,) = sqlx::query_as(
-                "SELECT SUM(r.ore) FROM verifikationrad r \
+            let (antal_1510, bokf_1510): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT COUNT(*), SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
                  WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
@@ -109,18 +109,18 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             let bokfort = Ore(bokf_1510.unwrap_or(0));
 
             // Betalt belopp via kopplade bank-/betalningsverifikationer fram till `dag`
-            let (betalt_bank,): (Option<i64>,) = sqlx::query_as(
+            let (betalt_bank,): (Option<i64>,) = sqlx::query_as(&format!(
                 "SELECT SUM(r.ore) FROM verifikationrad r \
                  JOIN verifikation v ON v.id = r.verifikation_id \
                  JOIN koppling k ON k.verifikation_id = v.id \
-                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
-            )
+                 WHERE k.faktura_id = ? AND k.makulerad = 0 AND {REGLERAT} AND v.datum <= ?"
+            ))
             .bind(f.id)
             .bind(&dag_str)
             .fetch_one(db.pool())
             .await?;
             let betalt = Ore(betalt_bank.unwrap_or(0));
-            let kvar = if !bokfort.is_zero() {
+            let kvar = if antal_1510 > 0 {
                 bokfort
             } else {
                 total - betalt
@@ -166,8 +166,22 @@ pub async fn poster(db: &Db, foretag_id: i64, slag: &str, dag: NaiveDate) -> Res
             .fetch_one(db.pool())
             .await?;
             let bokfort = Ore(-bokf_2440.unwrap_or(0));
+            let (betalt,): (Option<i64>,) = sqlx::query_as(&format!(
+                "SELECT SUM(-r.ore) FROM verifikationrad r \
+                 JOIN verifikation v ON v.id = r.verifikation_id \
+                 JOIN koppling k ON k.verifikation_id = v.id \
+                 WHERE k.underlag_id = ? AND k.makulerad = 0 AND {REGLERAT} AND v.datum <= ?"
+            ))
+            .bind(u.id)
+            .bind(&dag_str)
+            .fetch_one(db.pool())
+            .await?;
             let total = Ore(u.total_ore.unwrap_or(0));
-            let kvar = if !bokfort.is_zero() { bokfort } else { total };
+            let kvar = if !bokfort.is_zero() {
+                bokfort
+            } else {
+                total - Ore(betalt.unwrap_or(0))
+            };
             if !kvar.is_zero() || !bokfort.is_zero() {
                 let forfallo = u
                     .forfallodatum

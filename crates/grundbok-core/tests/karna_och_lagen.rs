@@ -991,3 +991,413 @@ async fn bankrad_aterstalls_eller_foljer_med_vid_rattelse() {
     assert_eq!(status2, "bokford");
     assert_eq!(ver_ref2, Some(ersatt.verifikation.id));
 }
+
+#[tokio::test]
+async fn momsperiod_bokfor_las_och_aterkalla_med_provkorning() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    // Försäljning 10 000 kr + 2 500 kr moms i Q1 2025
+    let v1 = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 2, 15).unwrap(),
+            text: "Försäljning Q1".into(),
+            motpart: "Kund AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 1930, ore: Ore(1_250_000) },
+                NyRad { konto: 3001, ore: Ore(-1_000_000) },
+                NyRad { konto: 2611, ore: Ore(-250_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let q1_start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let q1_slut = NaiveDate::from_ymd_opt(2025, 3, 31).unwrap();
+
+    // 1. Provkör momsperiod via Command (dry_run = true) -> sparar inget
+    let prov = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforMomsperiod {
+            start: q1_start,
+            slut: q1_slut,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prov.dry_run);
+    assert_eq!(prov.result["rutor"]["49"], 2500);
+    assert!(grundbok_core::moms::lista(&db, ctx.id()).await.unwrap().is_empty());
+
+    // 2. Bokför momsperiod via Command -> låser last_till = 2025-03-31 och tömmer 2611 mot 2650
+    let bokf = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::BokforMomsperiod {
+            start: q1_start,
+            slut: q1_slut,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let mp_id = bokf.result["momsperiod"]["id"].as_i64().unwrap();
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(ar.last_till.as_deref(), Some("2025-03-31"));
+
+    // Försök att bokföra i den låsta perioden måste nekas
+    let nekas = tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+            text: "Sent kvitto".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await;
+    assert!(nekas.is_err(), "bokföring i låst momsperiod ska nekas");
+
+    // 3. Provkör återkallande (dry_run = true) -> sparar inget
+    let prov_ater = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AterkallaMomsperiod {
+            momsperiod_id: mp_id,
+            datum: None,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prov_ater.dry_run);
+    assert!(prov_ater.result["ny_last_till"].is_null());
+
+    // 4. Återkalla momsperioden -> vändande verifikation skapas och last_till blir NULL
+    let ater = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::AterkallaMomsperiod {
+            momsperiod_id: mp_id,
+            datum: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ater.result["momsperiod"]["aterkallad"], 1);
+    assert!(ater.result["verifikation"].is_object());
+
+    let ar_efter: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(v1.verifikation.ar_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(ar_efter.last_till, None);
+
+    // Nu går det åter att bokföra i Q1
+    tjanst::bokfor(
+        &db,
+        &ctx,
+        &NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
+            text: "Sent kvitto efter återkallande".into(),
+            motpart: "Lev AB".into(),
+            hanvisning: "".into(),
+            kalla: "manuell".into(),
+            rader: vec![
+                NyRad { konto: 5410, ore: Ore(10_000) },
+                NyRad { konto: 1930, ore: Ore(-10_000) },
+            ],
+            rattar_id: None,
+            i_last_period: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn betalning_kundfaktura_leverantorsfaktura_valuta_och_kundforlust() {
+    // 1. Faktureringsmetoden: delbetalning + slutbetalning med kursvinst från bankrad + kundförlust
+    let (db, store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 100_000, // 1 000 kr + 250 kr moms = 1 250 kr
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let f1 = faktura::skapa_utkast(&db, &ctx, kund.id, 30, std::slice::from_ref(&rad))
+        .await
+        .unwrap();
+    let f1 = faktura::utfarda(&db, &ctx, f1.id, NaiveDate::from_ymd_opt(2025, 4, 1).unwrap())
+        .await
+        .unwrap();
+
+    // Delbetalning 500 kr
+    grundbok_core::betalning::betala_kundfaktura(
+        &db,
+        &ctx,
+        f1.id,
+        NaiveDate::from_ymd_opt(2025, 4, 10).unwrap(),
+        Ore(50_000),
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let oppna_efter_del =
+        grundbok_core::reskontra::poster(&db, ctx.id(), "kund", NaiveDate::from_ymd_opt(2025, 4, 15).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(oppna_efter_del.len(), 1);
+    assert_eq!(oppna_efter_del[0].ore, Ore(75_000));
+
+    // Slutbetalning från bankrad på 760 kr (10 kr kursvinst på 3960)
+    let bank_rader = bank::tolka_klistrad("2025-04-20\tInbetalning Kund AB\t760,00\t1760,00").unwrap();
+    let (imp_id, _, _) =
+        bank::spara_bankimport(&db, &store, &ctx, "inbet.txt", 1930, b"raw", &bank_rader, true)
+            .await
+            .unwrap();
+    let (brad_id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion WHERE imp_id = ?")
+        .bind(imp_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let slut_ver = grundbok_core::betalning::betala_kundfaktura(
+        &db,
+        &ctx,
+        f1.id,
+        NaiveDate::from_ymd_opt(2025, 4, 20).unwrap(),
+        Ore(76_000),
+        None,
+        Some(brad_id),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(slut_ver.rader.iter().any(|r| r.konto_id == 3960 && r.ore == -1_000));
+    let oppna_efter_slut =
+        grundbok_core::reskontra::poster(&db, ctx.id(), "kund", NaiveDate::from_ymd_opt(2025, 4, 30).unwrap())
+            .await
+            .unwrap();
+    assert!(oppna_efter_slut.is_empty(), "slutbetald faktura ska inte synas i reskontran");
+
+    // Faktura 2: kundförlust (6351 + 2611 mot 1510) -> försvinner från reskontran
+    let f2 = faktura::skapa_utkast(&db, &ctx, kund.id, 30, std::slice::from_ref(&rad))
+        .await
+        .unwrap();
+    let f2 = faktura::utfarda(&db, &ctx, f2.id, NaiveDate::from_ymd_opt(2025, 5, 1).unwrap())
+        .await
+        .unwrap();
+    let forl_ver = grundbok_core::betalning::bokfor_kundforlust(
+        &db,
+        &ctx,
+        f2.id,
+        NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(),
+        None,
+        "Konkurs",
+    )
+    .await
+    .unwrap();
+    assert!(forl_ver.rader.iter().any(|r| r.konto_id == 6351 && r.ore == 100_000));
+    assert!(forl_ver.rader.iter().any(|r| r.konto_id == 2611 && r.ore == 25_000));
+    assert!(forl_ver.rader.iter().any(|r| r.konto_id == 1510 && r.ore == -125_000));
+    assert!(
+        grundbok_core::reskontra::poster(&db, ctx.id(), "kund", NaiveDate::from_ymd_opt(2025, 6, 10).unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Leverantörsfaktura på 2440 med kursförlust (7960) vid betalning
+    let lev_u = underlag::spara(&db, &store, &ctx, "lev1.pdf", "application/pdf", b"%PDF-1.4 lev1")
+        .await
+        .unwrap();
+    underlag::bokfor_underlag(
+        &db,
+        &ctx,
+        lev_u.id,
+        NaiveDate::from_ymd_opt(2025, 5, 5).unwrap(),
+        "Lev AB",
+        "Konsulttjänst",
+        6540,
+        Ore(100_000),
+        Ore(20_000),
+        Some(2440),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE underlag SET status = 'obetald' WHERE id = ?")
+        .bind(lev_u.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let lev_bet = grundbok_core::betalning::betala_leverantorsfaktura(
+        &db,
+        &ctx,
+        lev_u.id,
+        NaiveDate::from_ymd_opt(2025, 5, 25).unwrap(),
+        Ore(101_500), // 15 kr kursförlust
+        None,
+        None,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(lev_bet.rader.iter().any(|r| r.konto_id == 2440 && r.ore == 100_000));
+    assert!(lev_bet.rader.iter().any(|r| r.konto_id == 7960 && r.ore == 1_500));
+    assert!(
+        grundbok_core::reskontra::poster(&db, ctx.id(), "lev", NaiveDate::from_ymd_opt(2025, 6, 1).unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Kontantmetoden: delbetalning + slutbetalning bokför intäkt (3001) + moms (2611)
+    let (db_k, _store_k, _dir_k, ctx_k) = setup(Bolagsform::Enskild, Metod::Kontant).await;
+    let kund_k = faktura::skapa_kund(&db_k, &ctx_k, "Kontantkund AB", "Gatan 2", "Lund", "")
+        .await
+        .unwrap();
+    let fk = faktura::skapa_utkast(&db_k, &ctx_k, kund_k.id, 30, &[rad])
+        .await
+        .unwrap();
+    let fk = faktura::utfarda(&db_k, &ctx_k, fk.id, NaiveDate::from_ymd_opt(2025, 4, 1).unwrap())
+        .await
+        .unwrap();
+    let bk_del = grundbok_core::betalning::betala_kundfaktura(
+        &db_k,
+        &ctx_k,
+        fk.id,
+        NaiveDate::from_ymd_opt(2025, 4, 15).unwrap(),
+        Ore(62_500),
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(bk_del.rader.iter().any(|r| r.konto_id == 3001 && r.ore == -50_000));
+    assert!(bk_del.rader.iter().any(|r| r.konto_id == 2611 && r.ore == -12_500));
+    grundbok_core::betalning::betala_kundfaktura(
+        &db_k,
+        &ctx_k,
+        fk.id,
+        NaiveDate::from_ymd_opt(2025, 4, 25).unwrap(),
+        Ore(62_500),
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        grundbok_core::reskontra::poster(&db_k, ctx_k.id(), "kund", NaiveDate::from_ymd_opt(2025, 4, 30).unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn kreditfaktura_skapas_bokfors_och_nollar_kundfordran() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Utveckling".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 100_000,
+            momssats: 25,
+            extern_artikel_ref: "ART-1".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let orig = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2025, 4, 1).unwrap())
+        .await
+        .unwrap();
+
+    // Skapa och utfärda kreditfaktura via Command
+    let res = grundbok_core::command::execute(
+        &db,
+        &moduler,
+        &ctx,
+        grundbok_core::command::Command::KrediteraFaktura {
+            faktura_id: orig.id,
+            datum: NaiveDate::from_ymd_opt(2025, 4, 5).unwrap(),
+            rader: None,
+            meddelande: "Felaktigt debiterad".to_string(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.result["krediterar_id"], orig.id);
+    assert_eq!(res.result["nummer"], 2);
+
+    // Saldo på 1510 ska nu vara 0 (original +125 000 + kredit -125 000)
+    let (saldo_1510,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE konto_id = 1510",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(saldo_1510, 0);
+
+    // Att kreditera kreditfakturan måste nekas
+    let kred_id = res.result["id"].as_i64().unwrap();
+    assert!(
+        faktura::kreditera(
+            &db,
+            &ctx,
+            kred_id,
+            NaiveDate::from_ymd_opt(2025, 4, 6).unwrap(),
+            None,
+            "",
+        )
+        .await
+        .is_err()
+    );
+}

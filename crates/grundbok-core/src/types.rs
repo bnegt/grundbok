@@ -4,8 +4,9 @@
 
 use std::fmt;
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use chrono::NaiveDate;
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -344,6 +345,52 @@ pub fn till_datum(s: &str) -> Result<NaiveDate> {
         .map_err(|_| Fel::regel(format!("Ogiltigt datum (ange ÅÅÅÅ-MM-DD): {s}")))
 }
 
+static TEST_KLOCKA_UTC_SECS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+fn sista_sondagen(ar: i32, manad: u32) -> NaiveDate {
+    let sista = NaiveDate::from_ymd_opt(ar, manad, 31).expect("mars och oktober har 31 dagar");
+    let dagar_sen_sondag = sista.weekday().num_days_from_sunday();
+    sista - chrono::Duration::days(i64::from(dagar_sen_sondag))
+}
+
+/// Returnerar `true` om en UTC-tidpunkt infaller under svensk sommartid (CEST, UTC+2).
+/// EU-regeln: sista söndagen i mars kl. 01:00 UTC till sista söndagen i oktober kl. 01:00 UTC.
+fn ar_svensk_sommartid(utc: DateTime<Utc>) -> bool {
+    let ar = utc.year();
+    let start = sista_sondagen(ar, 3)
+        .and_hms_opt(1, 0, 0)
+        .expect("giltig tid")
+        .and_utc();
+    let slut = sista_sondagen(ar, 10)
+        .and_hms_opt(1, 0, 0)
+        .expect("giltig tid")
+        .and_utc();
+    utc >= start && utc < slut
+}
+
+/// Konverterar en UTC-tidpunkt till svenskt lokaldatum (`Europe/Stockholm`, CET/CEST).
+pub fn svenskt_datum(utc: DateTime<Utc>) -> NaiveDate {
+    let offset_secs = if ar_svensk_sommartid(utc) { 7200 } else { 3600 };
+    (utc + chrono::Duration::seconds(offset_secs)).date_naive()
+}
+
+/// Styr klockan (i UTC) för tester. Skicka `None` för att återgå till systemklockan.
+pub fn satt_test_tid(utc: Option<DateTime<Utc>>) {
+    let val = utc.map_or(i64::MIN, |t| t.timestamp());
+    TEST_KLOCKA_UTC_SECS.store(val, Ordering::SeqCst);
+}
+
+/// Returnerar dagens datum i svensk tid (`Europe/Stockholm`).
+pub fn idag() -> NaiveDate {
+    let override_secs = TEST_KLOCKA_UTC_SECS.load(Ordering::SeqCst);
+    let nu = if override_secs == i64::MIN {
+        Utc::now()
+    } else {
+        DateTime::from_timestamp(override_secs, 0).unwrap_or_else(Utc::now)
+    };
+    svenskt_datum(nu)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +410,40 @@ mod tests {
         assert_eq!(avrunda_kvot(5, 2), 3);
         assert_eq!(avrunda_kvot(-5, 2), -3);
         assert_eq!(avrunda_kvot(4, 2), 2);
+    }
+
+    #[test]
+    fn svenskt_datum_hanterar_midnatt_vinter_sommar_och_arsskifte() {
+        // Vintertid (CET = UTC+1): 23:30 UTC är 00:30 nästa dag i Stockholm
+        let vinter = NaiveDate::from_ymd_opt(2025, 1, 15)
+            .unwrap()
+            .and_hms_opt(23, 30, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(svenskt_datum(vinter), NaiveDate::from_ymd_opt(2025, 1, 16).unwrap());
+
+        // Nyårsafton 23:30 UTC -> 1 januari nästa år i Stockholm
+        let nyar = NaiveDate::from_ymd_opt(2025, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 30, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(svenskt_datum(nyar), NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+
+        // Sommartid (CEST = UTC+2): 22:30 UTC är 00:30 nästa dag i Stockholm
+        let sommar = NaiveDate::from_ymd_opt(2025, 7, 15)
+            .unwrap()
+            .and_hms_opt(22, 30, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(svenskt_datum(sommar), NaiveDate::from_ymd_opt(2025, 7, 16).unwrap());
+
+        // Före sommartidsomställning (22:30 UTC i februari -> 23:30 samma dag i Stockholm)
+        let fore_sommar = NaiveDate::from_ymd_opt(2025, 2, 15)
+            .unwrap()
+            .and_hms_opt(22, 30, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(svenskt_datum(fore_sommar), NaiveDate::from_ymd_opt(2025, 2, 15).unwrap());
     }
 }

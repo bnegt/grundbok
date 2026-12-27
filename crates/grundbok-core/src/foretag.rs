@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
 
@@ -320,7 +320,7 @@ pub async fn ar_for_tx(
     .fetch_optional(&mut **tx)
     .await?;
 
-    let idag = Utc::now().date_naive();
+    let idag = crate::types::idag();
     match senaste {
         None => {
             if datum.year() < idag.year() - 7 || datum.year() > idag.year() {
@@ -358,13 +358,28 @@ pub async fn ar_for_tx(
     Ok(ar)
 }
 
-/// Sätter ingående balans för ett första räkenskapsår.
-pub async fn satt_ingaende_balans(
-    db: &Db,
-    ctx: &ForetagCtx,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngaendeBalansRad {
+    pub konto: u16,
+    pub kontonamn: String,
+    pub ore: Ore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngaendeBalansResultat {
+    pub ar_id: i64,
+    pub ar_etikett: String,
+    pub omslutning: Ore,
+    pub rader: Vec<IngaendeBalansRad>,
+}
+
+async fn validera_ingaende_balans(
+    tx: &mut Transaction<'_, Sqlite>,
+    konton: &BTreeMap<u16, Konto>,
+    foretag_id: i64,
     ar_id: i64,
     poster: &[(u16, Ore)],
-) -> Result<()> {
+) -> Result<(Rakenskapsar, Vec<IngaendeBalansRad>, Ore)> {
     let summa: Ore = poster.iter().map(|(_, o)| *o).sum();
     if !summa.is_zero() {
         return Err(Fel::regel(format!(
@@ -372,30 +387,105 @@ pub async fn satt_ingaende_balans(
             summa.abs().kr()
         )));
     }
-    let mut tx = db.begin_write().await?;
     let ar: Rakenskapsar =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
             .bind(ar_id)
-            .bind(ctx.id())
-            .fetch_optional(&mut *tx)
+            .bind(foretag_id)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
     if ar.stangt {
         return Err(Fel::regel("Räkenskapsåret är avslutat"));
     }
+    let tidigare: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM rakenskapsar WHERE foretag_id = ? AND start < ? LIMIT 1",
+    )
+    .bind(foretag_id)
+    .bind(&ar.start)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if tidigare.is_some() {
+        return Err(Fel::regel(
+            "Ingående balans kan bara anges manuellt på företagets första räkenskapsår",
+        ));
+    }
+
+    let mut sedda = std::collections::BTreeSet::new();
+    let mut rader = Vec::new();
+    let mut omslutning = Ore::ZERO;
+    for &(konto, ore) in poster {
+        if ore.is_zero() {
+            continue;
+        }
+        if konto >= 3000 {
+            return Err(Fel::regel(format!(
+                "Konto {konto} är ett resultatkonto; ingående balans får bara innehålla balanskonton (1000–2999)"
+            )));
+        }
+        if !sedda.insert(konto) {
+            return Err(Fel::regel(format!(
+                "Konto {konto} förekommer flera gånger i den ingående balansen"
+            )));
+        }
+        let Some(k) = konton.get(&konto) else {
+            return Err(Fel::regel(format!(
+                "Konto {konto} finns inte i kontoplanen"
+            )));
+        };
+        if ore.raw() > 0 {
+            omslutning += ore;
+        }
+        rader.push(IngaendeBalansRad {
+            konto,
+            kontonamn: k.namn.clone(),
+            ore,
+        });
+    }
+    Ok((ar, rader, omslutning))
+}
+
+/// Provkör ingående balans för företagets första räkenskapsår utan att spara något.
+pub async fn provkor_ingaende_balans(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+    poster: &[(u16, Ore)],
+) -> Result<IngaendeBalansResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let (ar, rader, omslutning) =
+        validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
+    tx.rollback().await?;
+    Ok(IngaendeBalansResultat {
+        ar_id: ar.id,
+        ar_etikett: ar.etikett(),
+        omslutning,
+        rader,
+    })
+}
+
+/// Sätter ingående balans för ett första räkenskapsår.
+pub async fn satt_ingaende_balans(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+    poster: &[(u16, Ore)],
+) -> Result<IngaendeBalansResultat> {
+    let konton = alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_write().await?;
+    let (ar, rader, omslutning) =
+        validera_ingaende_balans(&mut tx, &konton, ctx.id(), ar_id, poster).await?;
     sqlx::query("DELETE FROM ingaendebalans WHERE ar_id = ?")
         .bind(ar_id)
         .execute(&mut *tx)
         .await?;
-    for &(konto, ore) in poster {
-        if !ore.is_zero() {
-            sqlx::query("INSERT INTO ingaendebalans (ar_id, konto_id, ore) VALUES (?, ?, ?)")
-                .bind(ar_id)
-                .bind(i64::from(konto))
-                .bind(ore.raw())
-                .execute(&mut *tx)
-                .await?;
-        }
+    for r in &rader {
+        sqlx::query("INSERT INTO ingaendebalans (ar_id, konto_id, ore) VALUES (?, ?, ?)")
+            .bind(ar_id)
+            .bind(i64::from(r.konto))
+            .bind(r.ore.raw())
+            .execute(&mut *tx)
+            .await?;
     }
     Db::logga_handelse(
         &mut tx,
@@ -404,7 +494,12 @@ pub async fn satt_ingaende_balans(
     )
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(IngaendeBalansResultat {
+        ar_id: ar.id,
+        ar_etikett: ar.etikett(),
+        omslutning,
+        rader,
+    })
 }
 
 /// Lägger till en delägare i ett handelsbolag (plats 1–4).

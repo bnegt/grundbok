@@ -460,3 +460,55 @@ async fn misslyckad_rattelse_rullar_tillbaka_allt() {
         .unwrap();
     assert_eq!(nasta, 2, "Nummerserien får inte få någon lucka efter tillbakarullad rättelse");
 }
+
+#[tokio::test]
+async fn utfarda_faktura_i_last_period_rullar_tillbaka_nummer() {
+    let (db, _store, _dir, ctx) = setup(Bolagsform::Ab, Metod::Faktura).await;
+
+    // Skapa räkenskapsår 2026 låst till 2026-06-30
+    sqlx::query(
+        "INSERT INTO rakenskapsar (foretag_id, start, slut, last_till, metod) VALUES (?, '2026-01-01', '2026-12-31', '2026-06-30', 'faktura')",
+    )
+    .bind(ctx.id())
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund AB", "Gatan 1", "Stockholm", "556000-0001")
+        .await
+        .unwrap();
+    let utkast = faktura::skapa_utkast(
+        &db,
+        &ctx,
+        kund.id,
+        30,
+        &[NyFakturaRad {
+            beskrivning: "Tjänst".into(),
+            antal_tusendelar: 1000,
+            enhet: "st".into(),
+            apris_ore: 10_000,
+            momssats: 25,
+            extern_artikel_ref: "".into(),
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Utfärda i låst period -> måste ge fel OCH rulla tillbaka både fakturanummer och faktura.nummer
+    let res = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2026, 3, 20).unwrap()).await;
+    assert!(res.is_err());
+
+    let (nr,): (Option<i64>,) = sqlx::query_as("SELECT nummer FROM faktura WHERE id = ?")
+        .bind(utkast.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nr, None, "Misslyckat utfärdande får inte lämna fakturan numrerad och låst");
+
+    let (nasta,): (i64,) = sqlx::query_as("SELECT nasta_fakturanr FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(nasta, 1, "nasta_fakturanr får inte räknas upp vid misslyckat utfärdande");
+}

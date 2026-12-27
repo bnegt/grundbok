@@ -1,0 +1,44 @@
+import { provkor, utfor } from "./api.js";
+import { el, formular, kr } from "./dom.js";
+
+/** Kontorader med debet och kredit. Raderna är { konto, kontonamn, ore }. */
+export function kontotabell(rubrik, rader) {
+  const summa = (tecken) => rader.reduce((s, r) => s + Math.max(0, tecken * r.ore), 0);
+  const tal = (ore) => el("td", { class: "tal" }, ore > 0 ? kr(ore) : "");
+  return el("div", { class: "rulla" }, el("table", {},
+    rubrik && el("caption", {}, rubrik),
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Konto"), el("th", { scope: "col", class: "tal" }, "Debet"),
+      el("th", { scope: "col", class: "tal" }, "Kredit"))),
+    el("tbody", {}, rader.map((r) => el("tr", {}, el("th", { scope: "row" }, `${r.konto} ${r.kontonamn}`),
+      tal(r.ore), tal(-r.ore)))),
+    el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, "Summa"), tal(summa(1)), tal(summa(-1))))));
+}
+
+/**
+ * Formulär i två steg: servern provkör, användaren ser resultatet och bokför sedan exakt samma uppgifter.
+ * Ger `uppgifter` inget tillbaka finns det inget att bokföra.
+ */
+export function medGranskning({ foretag, kommando, faltlista, uppgifter, visa, klar }) {
+  const granskning = el("section", { hidden: true, "aria-label": "Granska" });
+  const form = formular("Granska", faltlista, async (data) => {
+    const payload = await uppgifter(data);
+    if (!payload) return;
+    const resultat = await provkor(foretag.id, kommando, payload);
+    const nyckel = crypto.randomUUID();
+    const bokfor = formular("Bokför", [], async () => klar(await utfor(foretag.id, kommando, payload, nyckel)));
+    granskning.replaceChildren(el("h2", {}, "Så här bokförs det"), ...visa(resultat), bokfor,
+      el("button", { type: "button", class: "lank", onclick: () => {
+        granskning.hidden = true;
+        form.hidden = false;
+      } }, "Ändra"));
+    form.hidden = true;
+    granskning.hidden = false;
+    bokfor.querySelector("button").focus();
+  });
+  return [form, granskning];
+}
+
+export const forhandsvisning = (rubrik, p) => [
+  el("p", {}, [rubrik, p.datum, p.text, p.motpart].filter(Boolean).join(" · ")),
+  kontotabell(null, p.rader),
+];

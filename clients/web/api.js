@@ -12,8 +12,10 @@ async function anropa(metod, adress, innehall, huvuden = {}) {
   try {
     svar = await fetch(`/api/v1${adress}`, {
       method: metod,
-      headers: innehall === undefined ? huvuden : { "Content-Type": "application/json", ...huvuden },
-      body: innehall === undefined ? undefined : JSON.stringify(innehall),
+      // Vid filer sätter webbläsaren själv typen
+      headers: innehall === undefined || innehall instanceof FormData
+        ? huvuden : { "Content-Type": "application/json", ...huvuden },
+      body: innehall === undefined || innehall instanceof FormData ? innehall : JSON.stringify(innehall),
     });
   } catch {
     throw new ApiFel(0, "Grundbok svarar inte. Kontrollera att programmet är igång.");
@@ -38,4 +40,10 @@ export async function provkor(foretagId, command, payload) {
 export async function utfor(foretagId, command, payload, nyckel = crypto.randomUUID()) {
   const svar = await anropa("POST", `/companies/${foretagId}/commands`, { command, payload }, { "Idempotency-Key": nyckel });
   return svar.result;
+}
+
+export function laddaUpp(foretagId, fil) {
+  const data = new FormData();
+  data.append("fil", fil);
+  return anropa("POST", `/companies/${foretagId}/receipts`, data);
 }

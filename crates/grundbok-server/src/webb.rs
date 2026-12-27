@@ -354,13 +354,16 @@ const FILER: &[(&str, &str, &str)] = &[
     ("api.js", JS, include_str!("../../../clients/web/api.js")),
     ("oversikt.js", JS, include_str!("../../../clients/web/oversikt.js")),
     ("verifikationer.js", JS, include_str!("../../../clients/web/verifikationer.js")),
+    ("underlag.js", JS, include_str!("../../../clients/web/underlag.js")),
+    ("rapporter.js", JS, include_str!("../../../clients/web/rapporter.js")),
+    ("granskning.js", JS, include_str!("../../../clients/web/granskning.js")),
     ("dom.js", JS, include_str!("../../../clients/web/dom.js")),
     ("style.css", "text/css; charset=utf-8", include_str!("../../../clients/web/style.css")),
     ("ikon.svg", "image/svg+xml", include_str!("../../../clients/web/ikon.svg")),
 ];
 
 /// Sidan får bara ladda egna filer och prata med den egna servern, och ingen annan sida får bädda in den.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; \
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; \
 form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn fil(typ: &'static str, innehall: &'static str) -> Response {

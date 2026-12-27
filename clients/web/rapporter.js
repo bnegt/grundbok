@@ -1,0 +1,148 @@
+import { hamta } from "./api.js";
+import { el, kr } from "./dom.js";
+import { forhandsvisning, medGranskning } from "./granskning.js";
+import { arsval, hamtaAr } from "./oversikt.js";
+
+const RAPPORTER = {
+  resultat: ["Resultaträkning", resultat],
+  balans: ["Balansräkning", balans],
+  huvudbok: ["Huvudbok", huvudbok],
+  moms: ["Moms", moms],
+};
+
+// Skatteverkets rutor i momsdeklarationen
+const RUTOR = {
+  "05": "Momspliktig försäljning",
+  10: "Utgående moms 25 %",
+  11: "Utgående moms 12 %",
+  12: "Utgående moms 6 %",
+  20: "Inköp av varor från annat EU-land",
+  21: "Inköp av tjänster från annat EU-land",
+  22: "Inköp av tjänster från land utanför EU",
+  23: "Inköp av varor i Sverige som köparen är betalningsskyldig för",
+  24: "Övriga inköp av tjänster i Sverige som köparen är betalningsskyldig för",
+  30: "Utgående moms 25 % på inköp i ruta 20–24",
+  31: "Utgående moms 12 % på inköp i ruta 20–24",
+  32: "Utgående moms 6 % på inköp i ruta 20–24",
+  35: "Försäljning av varor till annat EU-land",
+  36: "Försäljning av varor utanför EU",
+  39: "Försäljning av tjänster till annat EU-land",
+  40: "Övrig försäljning av tjänster som tillhandahållits utomlands",
+  41: "Försäljning när köparen är betalningsskyldig i Sverige",
+  42: "Övrig försäljning med mera",
+  48: "Ingående moms att dra av",
+  49: "Moms att betala eller få tillbaka",
+};
+
+export async function rapporter(sida) {
+  const { foretag, fraga, adress, gaTill } = sida;
+  const vald = Object.hasOwn(RAPPORTER, sida.del ?? "") ? sida.del : "resultat";
+  const [rubrik, bygg] = RAPPORTER[vald];
+  const { ar, valt } = await hamtaAr(foretag, fraga);
+  if (!valt) return [el("h1", {}, "Rapporter"), el("p", {}, "Inget är bokfört än.")];
+  const till = (rapport, val = {}) => `${adress}/${rapport}?${new URLSearchParams({ ar: valt.id, ...val })}`;
+  return [
+    el("div", { class: "rubrikrad" }, el("h1", {}, rubrik), arsval(ar, valt, (id) => gaTill(`${adress}/${vald}?ar=${id}`))),
+    el("nav", { class: "flikar", "aria-label": "Rapporter" },
+      Object.entries(RAPPORTER).map(([namn, [text]]) => el("a", { href: till(namn), "aria-current": namn === vald && "page" }, text)),
+      el("a", { href: `/api/v1/companies/${foretag.id}/reports/sie4?ar_id=${valt.id}`, download: `grundbok-${valt.start}-${valt.slut}.se` },
+        "Ladda ner SIE")),
+    ...await bygg({ ...sida, ar: valt, till }),
+  ];
+}
+
+const belopp = (ore) => el("td", { class: "tal" }, kr(ore));
+
+function grupp(rubrik, rader, summatext, summa, till) {
+  return el("tbody", {},
+    el("tr", { class: "grupp" }, el("th", { scope: "colgroup", colspan: 2 }, rubrik)),
+    rader.map((r) => el("tr", {}, el("th", { scope: "row" },
+      el("a", { href: till("huvudbok", { konto: r.konto }) }, `${r.konto} ${r.namn}`)), belopp(r.ore))),
+    el("tr", { class: "summa" }, el("th", { scope: "row" }, summatext), belopp(summa)));
+}
+
+const slutrad = (text, ore) => el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, text), belopp(ore)));
+
+async function resultat({ foretag, ar, till }) {
+  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}`);
+  return [el("div", { class: "rulla" }, el("table", {},
+    grupp("Intäkter", r.intakter, "Summa intäkter", r.summa_intakter, till),
+    grupp("Kostnader", r.kostnader, "Summa kostnader", r.summa_kostnader, till),
+    slutrad("Resultat", r.resultat)))];
+}
+
+async function balans({ foretag, ar, till }) {
+  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}`);
+  return [el("div", { class: "rulla" }, el("table", {},
+    grupp("Tillgångar", b.tillgangar, "Summa tillgångar", b.summa_tillgangar, till),
+    grupp("Eget kapital och skulder", b.eget_kapital_och_skulder, "Summa eget kapital och skulder", b.summa_ek_skulder, till),
+    b.beraknat_resultat !== 0 && slutrad("Årets resultat, inte bokfört på eget kapital än", b.beraknat_resultat)))];
+}
+
+async function huvudbok({ foretag, ar, fraga, till, gaTill }) {
+  const konto = /^\d{4}$/.test(fraga.get("konto") ?? "") ? fraga.get("konto") : "";
+  const konton = await hamta(`/companies/${foretag.id}/reports/general-ledger?ar_id=${ar.id}${konto && `&konto=${konto}`}`);
+  const sokfalt = el("input", { type: "search", inputmode: "numeric", maxlength: 4, value: konto, "aria-label": "Konto",
+    placeholder: "Kontonummer, tomt för alla" });
+  return [
+    el("form", { class: "filter", role: "search", onsubmit: (e) => {
+      e.preventDefault();
+      const k = sokfalt.value.trim();
+      gaTill(till("huvudbok", k && { konto: k }));
+    } }, sokfalt, el("button", { type: "submit" }, "Visa")),
+    konton.length === 0 && el("p", {}, konto ? `Inget är bokfört på konto ${konto} det här året.` : "Inget är bokfört det här året."),
+    ...konton.map((k) => el("div", { class: "rulla" }, el("table", {},
+      el("caption", { class: "konto" }, `${k.konto} ${k.namn}`),
+      el("thead", {}, el("tr", {}, ["Datum", "Nr", "Text", "Belopp", "Saldo"].map((t) =>
+        el("th", { scope: "col", class: (t === "Belopp" || t === "Saldo") && "tal" }, t)))),
+      el("tbody", {},
+        el("tr", {}, el("td", { colspan: 4 }, "Ingående saldo"), belopp(k.ingaende)),
+        k.poster.map((r) => el("tr", {}, el("td", { class: "datum" }, r.datum),
+          el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${r.verifikation_id}` }, r.nr)),
+          el("td", {}, r.text), belopp(r.ore), belopp(r.saldo)))),
+      el("tfoot", {}, el("tr", {}, el("th", { scope: "row", colspan: 4 }, "Utgående saldo"), belopp(k.utgaende)))))),
+  ];
+}
+
+/** Rutorna i hela kronor, som i momsdeklarationen. Rutor utan belopp utelämnas, utom ruta 49. */
+function rutor(varden) {
+  const rader = Object.entries(RUTOR).sort(([a], [b]) => a.localeCompare(b)).filter(([nr]) => varden[nr] || nr === "49");
+  return el("div", { class: "rulla" }, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Ruta"), el("th", { scope: "col" }, ""), el("th", { scope: "col", class: "tal" }, "Kronor"))),
+    el("tbody", {}, rader.map(([nr, text]) => el("tr", { class: nr === "49" && "summa" }, el("th", { scope: "row" }, nr), el("td", {}, text),
+      el("td", { class: "tal" }, (varden[nr] ?? 0).toLocaleString("sv-SE")))))));
+}
+
+async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
+  const [foretaget, perioder, redovisade] = await Promise.all([hamta(`/companies/${foretag.id}`),
+    hamta(`/companies/${foretag.id}/vat-periods/available?ar_id=${ar.id}`), hamta(`/companies/${foretag.id}/vat-periods`)]);
+  if (perioder.length === 0) {
+    return [el("p", {}, foretaget.momsregistrerad ? "Det finns ingen momsperiod det här året." : "Företaget är inte momsregistrerat.")];
+  }
+  // Den första perioden som inte är redovisad, annars den sista
+  const vald = perioder.find((p) => p.start === fraga.get("period")) ?? perioder.find((p) => !p.redovisad_id) ?? perioder.at(-1);
+  const redovisad = redovisade.find((p) => p.id === vald.redovisad_id);
+  const varden = redovisad ? JSON.parse(redovisad.rutor)
+    : await hamta(`/companies/${foretag.id}/reports/vat?${new URLSearchParams({ fran: vald.start, tom: vald.slut })}`);
+  const period = { start: vald.start, slut: vald.slut };
+  return [
+    el("p", {}, el("select", { "aria-label": "Period", onchange: (e) => gaTill(till("moms", { period: e.target.value })) },
+      perioder.map((p) => el("option", { value: p.start, selected: p === vald },
+        `${p.start} – ${p.slut}${p.redovisad_id ? " (redovisad)" : ""}`)))),
+    rutor(varden),
+    redovisad && el("p", {}, "Perioden är redovisad och låst. ", redovisad.verifikation_id
+      && el("a", { href: `#/${foretag.id}/verifikationer/${redovisad.verifikation_id}` }, "Visa verifikationen")),
+    !redovisad && !vald.passerad && el("p", {}, "Perioden är inte slut än, så siffrorna kan ändras."),
+    ...(!redovisad && vald.passerad && farSkriva ? [
+      el("p", {}, "När du har kontrollerat rutorna bokför du momsen. Då låses perioden. Deklarationen lämnar du själv hos Skatteverket."),
+      ...medGranskning({
+        foretag,
+        kommando: "bokfor_momsperiod",
+        faltlista: [],
+        uppgifter: () => period,
+        visa: (p) => p.verifikation ? forhandsvisning(null, p.verifikation) : [el("p", {}, "Det finns ingen moms att bokföra. Perioden låses.")],
+        klar: () => gaTill(till("moms", { period: vald.start })),
+      }),
+    ] : []),
+  ];
+}

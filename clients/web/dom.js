@@ -24,6 +24,9 @@ export function tillOre(text) {
   return Number(delar[1]) * 100 + Number((delar[2] ?? "").padEnd(2, "0"));
 }
 
+/** Ören som text i ett inmatningsfält. Tomt om beloppet saknas. */
+export const beloppsfalt = (ore) => (ore === null || ore === undefined ? "" : kr(ore));
+
 /** Dagens datum på den här datorn, som ÅÅÅÅ-MM-DD. */
 export function idag() {
   const d = new Date();

@@ -14,6 +14,7 @@ const BARA_GRUNDBOK: &[&str] = &[
     "pagaende_handelse",
     "egen_anstalld",
     "egen_loneutbetalning",
+    "konteringsmall",
 ];
 /// Kolumner som bara finns i Grundbok och får sitt standardvärde.
 const NYA_KOLUMNER: &[(&str, &str)] = &[

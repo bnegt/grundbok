@@ -583,25 +583,28 @@ async fn aterkalla_period_tx(
     })
 }
 
-/// Formaterar ett svenskt organisations- eller personnummer för Skatteverkets eSKDUpload (`NNNNNN-NNNN` eller `NNNNNNNN-NNNN`).
+/// Organisations- eller personnumret så som Skatteverket vill ha det: tio siffror, `NNNNNN-NNNN`.
+/// Ett personnummer med sekel kortas.
 fn normalisera_eskd_orgnr(orgnr: &str) -> Result<String> {
     let siffror: String = orgnr.chars().filter(char::is_ascii_digit).collect();
-    match siffror.len() {
-        10 => Ok(format!("{}-{}", &siffror[..6], &siffror[6..])),
-        12 => Ok(format!("{}-{}", &siffror[..8], &siffror[8..])),
-        0 => Err(Fel::regel(
-            "Organisationsnummer saknas. Ange företagets organisationsnummer under Företaget innan du laddar ner momsfilen.",
-        )),
-        _ => Err(Fel::regel(format!(
-            "Ogiltigt organisationsnummer '{orgnr}' (ange 10 eller 12 siffror)"
-        ))),
-    }
+    let tio = match siffror.len() {
+        10 => &siffror[..],
+        12 => &siffror[2..],
+        0 => {
+            return Err(Fel::regel(
+                "Organisationsnummer saknas. Ange det under Företaget innan du laddar ner momsfilen.",
+            ))
+        }
+        _ => return Err(Fel::regel(format!("Ogiltigt organisationsnummer '{orgnr}' (ange 10 eller 12 siffror)"))),
+    };
+    Ok(format!("{}-{}", &tio[..6], &tio[6..]))
 }
 
 /// Skapar en XML-fil i Skatteverkets format **eSKDUpload Version 6.0** för en redovisad momsperiod (#320).
 ///
-/// Källa: Skatteverkets tekniska beskrivning för filöverföring av momsdeklaration
-/// (`eSKDUpload_6p0.dtd`, `https://www1.skatteverket.se/demoeskd/eSKDUpload_6p0.dtd`).
+/// Källa: "Lämna momsdeklaration via fil i e-tjänsten", läst 2026-12-28:
+/// <https://www.skatteverket.se/foretag/moms/deklareramoms/lamnamomsdeklarationviafilietjansten.4.2fb39afe18dabf1e4d223cc.html>.
+/// Taggarna står i den ordning som sidans radnummer anger. Exemplen på sidan har ingen DOCTYPE.
 /// Perioden anges som `ÅÅÅÅMM` utifrån redovisningsperiodens slutmånad (gäller månad, kvartal och helår).
 /// Beloppen anges i hela svenska kronor; rutor med 0 utelämnas utom ruta 49 (`<MomsBetala>`).
 pub fn skapa_eskd_xml(orgnr: &str, period: &Momsperiod) -> Result<String> {
@@ -629,7 +632,7 @@ pub fn skapa_eskd_xml(orgnr: &str, period: &Momsperiod) -> Result<String> {
         )));
     }
 
-    // Mappning mellan Skatteverkets rutnummer och XML-element i eSKDUpload_6p0.dtd (i DTD-ordning).
+    // Mappning mellan Skatteverkets rutnummer och XML-element (i radordning).
     const RUT_TAGGAR: &[(&str, &str)] = &[
         ("05", "ForsMomsEjAnnan"),
         ("10", "MomsUtgHog"),
@@ -638,7 +641,7 @@ pub fn skapa_eskd_xml(orgnr: &str, period: &Momsperiod) -> Result<String> {
         ("20", "InkopVaruAnnatEg"),
         ("21", "InkopTjanstAnnatEg"),
         ("22", "InkopTjanstUtomEg"),
-        ("23", "InkopVaraSverige"),
+        ("23", "InkopVaruSverige"),
         ("24", "InkopTjanstSverige"),
         ("30", "MomsInkopUtgHog"),
         ("31", "MomsInkopUtgMedel"),
@@ -647,14 +650,13 @@ pub fn skapa_eskd_xml(orgnr: &str, period: &Momsperiod) -> Result<String> {
         ("36", "ForsVaruUtomEg"),
         ("39", "ForsTjSkskAnnatEg"),
         ("40", "ForsTjOvrUtomEg"),
-        ("41", "ForsKopareSkattskyldigSverige"),
+        ("41", "ForsKopareSkskSverige"),
         ("42", "ForsOvrigt"),
-        ("48", "MomsIngaende"),
+        ("48", "MomsIngAvdr"),
     ];
 
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n");
-    xml.push_str("<!DOCTYPE eSKDUpload PUBLIC \"-//Skatteverket, Sweden//DTD Skatteverket eSKDUpload-DTD Version 6.0//SV\" \"https://www1.skatteverket.se/demoeskd/eSKDUpload_6p0.dtd\">\n");
     xml.push_str("<eSKDUpload Version=\"6.0\">\n");
     xml.push_str(&format!("  <OrgNr>{norm_orgnr}</OrgNr>\n"));
     xml.push_str("  <Moms>\n");
@@ -711,7 +713,7 @@ mod eskd_tests {
         assert!(xml.contains("<ForsMomsEjAnnan>200000</ForsMomsEjAnnan>"));
         assert!(xml.contains("<MomsUtgHog>50000</MomsUtgHog>"));
         assert!(xml.contains("<MomsUtgMedel>1200</MomsUtgMedel>"));
-        assert!(xml.contains("<MomsIngaende>15000</MomsIngaende>"));
+        assert!(xml.contains("<MomsIngAvdr>15000</MomsIngAvdr>"));
         assert!(xml.contains("<MomsBetala>36200</MomsBetala>"));
         assert!(!xml.contains("<MomsUtgLag>")); // 0 utelämnas
 
@@ -721,12 +723,39 @@ mod eskd_tests {
         assert!(xml_man.contains("<Period>202601</Period>"));
         assert!(xml_man.contains("<MomsBetala>-5000</MomsBetala>"));
 
-        // Helår (2026-01-01 – 2026-12-31) -> Period 202612, 12-siffrigt personnummer för enskild firma
+        // Helår -> Period 202612. Personnumret kortas till tio siffror
         let p_ar = test_period("2026-01-01", "2026-12-31", serde_json::json!({ "49": 0 }));
         let xml_ar = skapa_eskd_xml("19800101-1234", &p_ar).unwrap();
-        assert!(xml_ar.contains("<OrgNr>19800101-1234</OrgNr>"));
+        assert!(xml_ar.contains("<OrgNr>800101-1234</OrgNr>"));
         assert!(xml_ar.contains("<Period>202612</Period>"));
         assert!(xml_ar.contains("<MomsBetala>0</MomsBetala>"));
+    }
+
+    /// Alla rutor som Grundbok räknar ut ska med, med Skatteverkets taggar i radnummerordning.
+    #[test]
+    fn alla_rutor_har_ratt_tagg_och_ordning() {
+        let rutor: BTreeMap<&str, i64> = kontoplan::RUTOR.iter().map(|&(ruta, _)| (ruta, 100)).collect();
+        let mut rutor = serde_json::json!(rutor);
+        rutor["49"] = serde_json::json!(500);
+        let xml = skapa_eskd_xml("556000-0175", &test_period("2026-01-01", "2026-03-31", rutor)).unwrap();
+        let taggar: Vec<&str> = xml
+            .lines()
+            .skip_while(|r| !r.contains("<Period>"))
+            .skip(1)
+            .filter_map(|r| r.trim().strip_prefix('<')?.split('>').next())
+            .filter(|t| !t.starts_with('/'))
+            .collect();
+        assert_eq!(
+            taggar,
+            [
+                "ForsMomsEjAnnan", "MomsUtgHog", "MomsUtgMedel", "MomsUtgLag", "InkopVaruAnnatEg", "InkopTjanstAnnatEg",
+                "InkopTjanstUtomEg", "InkopVaruSverige", "InkopTjanstSverige", "MomsInkopUtgHog", "MomsInkopUtgMedel",
+                "MomsInkopUtgLag", "ForsVaruAnnatEg", "ForsVaruUtomEg", "ForsTjSkskAnnatEg", "ForsTjOvrUtomEg",
+                "ForsKopareSkskSverige", "ForsOvrigt", "MomsIngAvdr", "MomsBetala"
+            ]
+        );
+        assert_eq!(taggar.len(), kontoplan::RUTOR.len());
+        assert!(!xml.contains("DOCTYPE"));
     }
 
     #[test]

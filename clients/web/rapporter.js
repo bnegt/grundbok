@@ -124,9 +124,44 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
   // Den första perioden som inte är redovisad, annars den sista
   const vald = perioder.find((p) => p.start === fraga.get("period")) ?? perioder.find((p) => !p.redovisad_id) ?? perioder.at(-1);
   const redovisad = redovisade.find((p) => p.id === vald.redovisad_id);
+  const senasteRedovisad = redovisade.filter((p) => !p.aterkallad).reduce((b, p) => (!b || p.slut > b.slut ? p : b), null);
+  const arSenaste = redovisad && senasteRedovisad && redovisad.id === senasteRedovisad.id;
   const varden = redovisad ? JSON.parse(redovisad.rutor)
     : await hamta(`/companies/${foretag.id}/reports/vat?${new URLSearchParams({ fran: vald.start, tom: vald.slut })}`);
   const period = { start: vald.start, slut: vald.slut };
+
+  let aterkallaDel = [];
+  if (redovisad) {
+    if (ar.stangt) {
+      aterkallaDel = [el("p", {}, "Räkenskapsåret är stängt, så momsperioden går inte att återkalla.")];
+    } else if (!arSenaste) {
+      aterkallaDel = [el("p", {},
+        `Äldre momsperioder kan inte återkallas direkt. Återkalla den senaste redovisade perioden (${senasteRedovisad.start} – ${senasteRedovisad.slut}) först.`)];
+    } else if (farSkriva) {
+      aterkallaDel = [
+        el("details", {},
+          el("summary", {}, "Återkalla momsperiod"),
+          el("p", {},
+            "Återkallelse låser upp den senaste momsperioden med en vändande verifikation. ",
+            "Har du redan lämnat in momsdeklarationen måste du själv skicka in en rättad deklaration hos Skatteverket."),
+          ...medGranskning({
+            foretag,
+            kommando: "aterkalla_momsperiod",
+            rubrik: "Så här återkallas momsperioden",
+            knapp: "Återkalla momsperiod",
+            faltlista: [],
+            uppgifter: () => ({ momsperiod_id: redovisad.id }),
+            visa: (p) => [
+              el("p", { class: "fel" }, "Kom ihåg: om momsdeklarationen redan har lämnats in måste den rättas hos Skatteverket."),
+              ...(p.verifikation ? forhandsvisning("Vändande verifikation", p.verifikation)
+                : [el("p", {}, "Ingen ny verifikation behövs. Perioden låses upp.")]),
+            ],
+            klar: () => gaTill(till("moms", { period: vald.start })),
+          })),
+      ];
+    }
+  }
+
   return [
     el("p", {}, el("select", { "aria-label": "Period", onchange: (e) => gaTill(till("moms", { period: e.target.value })) },
       perioder.map((p) => el("option", { value: p.start, selected: p === vald },
@@ -140,13 +175,14 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
           class: "knapp",
           href: `/api/v1/companies/${foretag.id}/vat-periods/${redovisad.id}/eskd`,
           download: `momsdeklaration-${vald.start}-${vald.slut}.xml`,
-        }, "Ladda ner eSKD-fil till Skatteverket"),
+        }, "Ladda ner fil till Skatteverket"),
         " ",
-        "Filen måste lämnas in och skrivas under i Skatteverkets e-tjänst.")
+        "Filen är inte en inlämnad deklaration. Ladda upp den i Skatteverkets e-tjänst för momsdeklaration, kontrollera rutorna och skriv under där.")
       : el("p", { class: "fel" },
         "Organisationsnummer saknas. Fyll i det under ",
         el("a", { href: `#/${foretag.id}/foretag` }, "Företaget"),
         " innan du laddar ner momsfilen.")),
+    ...aterkallaDel,
     !redovisad && !vald.passerad && el("p", {}, "Perioden är inte slut än, så siffrorna kan ändras."),
     ...(!redovisad && vald.passerad && farSkriva ? [
       el("p", {}, "När du har kontrollerat rutorna bokför du momsen. Då låses perioden. Deklarationen lämnar du själv hos Skatteverket."),

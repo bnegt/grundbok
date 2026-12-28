@@ -1,7 +1,8 @@
-import { hamta, laddaUpp, utfor } from "./api.js";
+import { hamta, laddaUpp, skicka, utfor } from "./api.js";
 import { hamtaBankkonton } from "./bank.js";
 import { el, falt, formular, idag, kr, lista, tidpunkt, tillOre } from "./dom.js";
 import { forhandsvisning, kontotabell, medGranskning } from "./granskning.js";
+import { konteringsmallar } from "./konteringsmallar.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 
 const PER_SIDA = 100;
@@ -9,6 +10,7 @@ const PER_SIDA = 100;
 export function verifikationer(sida) {
   if (sida.del === "ny") return nyVerifikation(sida);
   if (sida.del === "uttag") return egetUttag(sida);
+  if (sida.del === "mallar") return konteringsmallar(sida);
   if (sida.del) return visaVerifikation(sida);
   return listan(sida);
 }
@@ -16,6 +18,7 @@ export function verifikationer(sida) {
 async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
   const [{ ar, valt }, foretaget] = await Promise.all([hamtaAr(foretag, fraga), hamta(`/companies/${foretag.id}`)]);
   const knappar = farSkriva && el("div", { class: "knappar" },
+    el("a", { class: "knapp", href: `${adress}/mallar` }, "Mallar"),
     foretaget.form !== "ab" && el("a", { class: "knapp", href: `${adress}/uttag` }, "Eget uttag"),
     el("a", { class: "knapp", href: `${adress}/ny` }, "Ny verifikation"));
   if (!valt) return [el("h1", {}, "Verifikationer"), el("p", {}, "Inget är bokfört än."), knappar];
@@ -116,6 +119,22 @@ async function visaVerifikation(sida) {
       }));
   }
 
+  const sparaSomMall = farSkriva && el("details", {},
+    el("summary", {}, "Spara som mall"),
+    formular("Spara som mall", [
+      falt("Namn på mallen", "namn", { required: true, value: ver.text }),
+      el("div", { class: "val" }, el("label", {},
+        el("input", { type: "checkbox", name: "som_andelar", checked: true }),
+        "Skala raderna procentuellt efter totalbelopp när mallen används")),
+    ], async (data) => {
+      await utfor(foretag.id, "spara_verifikation_som_mall", {
+        verifikation_id: ver.id,
+        namn: data.get("namn"),
+        som_andelar: data.has("som_andelar"),
+      });
+      gaTill(`${adress}/mallar`);
+    }));
+
   return [
     el("p", {}, el("a", { href: `${adress}?ar=${ver.ar_id}` }, "Alla verifikationer")),
     el("div", { class: "rubrikrad" }, el("h1", {}, `${v.nr} ${ver.text}`),
@@ -145,6 +164,7 @@ async function visaVerifikation(sida) {
           return el("li", {}, filLank, markera);
         })))),
     laggTillUnderlag,
+    sparaSomMall,
     kontotabell(null, medKonto(v.rader)),
   ];
 }
@@ -201,7 +221,12 @@ function radredigerare(konton, rader) {
       kropp.lastElementChild.querySelector("input").focus();
     } }, "Lägg till rad"),
     status);
-  return { ruta, las };
+  const fyll = (nyaRader) => {
+    kropp.replaceChildren();
+    (nyaRader?.length ? nyaRader : [null, null]).forEach(lagg);
+    rakna();
+  };
+  return { ruta, las, fyll };
 }
 
 async function egetUttag({ foretag, adress, farSkriva, gaTill }) {
@@ -256,17 +281,65 @@ async function egetUttag({ foretag, adress, farSkriva, gaTill }) {
 
 async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
   if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
-  const { ruta, las } = radredigerare(await hamta(`/companies/${foretag.id}/accounts`));
+  const [konton, mallar] = await Promise.all([
+    hamta(`/companies/${foretag.id}/accounts`),
+    hamta(`/companies/${foretag.id}/voucher-templates`),
+  ]);
+  const { ruta, las, fyll } = radredigerare(konton);
+  const textFalt = falt("Text", "text", { required: true, autofocus: true }, "Vad det gäller");
+  const motpartFalt = falt("Motpart", "motpart", { required: true }, "Den du köpt av eller sålt till");
+
+  const mallVal = [
+    ["", "– Välj mall –"],
+    ...mallar.egna.map((m) => [`egen:${m.id}`, `${m.namn} (egen)`]),
+    ...mallar.fardiga.map((f) => [`fardig:${f.kod}`, f.namn]),
+  ];
+  const mallSel = el("select", { "aria-label": "Använd mall" },
+    mallVal.map(([v, t]) => el("option", { value: v }, t)));
+  const beloppInp = el("input", { inputmode: "decimal", placeholder: "Totalbelopp (kr)", "aria-label": "Totalbelopp (kr)" });
+  const mallFel = el("p", { class: "fel", role: "alert" });
+  const mallRuta = el("section", { class: "plugin-kort" },
+    el("h2", {}, "Använd mall"),
+    el("div", { class: "faltrad" },
+      mallSel,
+      beloppInp,
+      el("button", {
+        type: "button",
+        onclick: async () => {
+          mallFel.textContent = "";
+          const val = mallSel.value;
+          if (!val) {
+            mallFel.textContent = "Välj en mall först";
+            return;
+          }
+          const body = {
+            ...(val.startsWith("egen:") ? { mall_id: Number(val.slice(5)) } : { fardig_kod: val.slice(7) }),
+            ...(beloppInp.value.trim() ? { total_ore: tillOre(beloppInp.value.trim()) } : {}),
+          };
+          try {
+            const svar = await skicka(`/companies/${foretag.id}/voucher-templates/preview`, body);
+            if (svar.text) textFalt.querySelector("input").value = svar.text;
+            if (svar.motpart) motpartFalt.querySelector("input").value = svar.motpart;
+            fyll(svar.rader);
+          } catch (e) {
+            mallFel.textContent = e.message;
+          }
+        },
+      }, "Fyll i rader")),
+    el("p", {}, el("a", { href: `${adress}/mallar` }, "Hantera egna konteringsmallar")),
+    mallFel);
+
   return [
     el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
     el("h1", {}, "Ny verifikation"),
+    mallRuta,
     ...medGranskning({
       foretag,
       kommando: "bokfor_verifikation",
       faltlista: [el("div", { class: "faltrad" },
         falt("Datum", "datum", { type: "date", required: true, value: idag() }),
-        falt("Text", "text", { required: true, autofocus: true }, "Vad det gäller"),
-        falt("Motpart", "motpart", { required: true }, "Den du köpt av eller sålt till"),
+        textFalt,
+        motpartFalt,
         falt("Hänvisning", "hanvisning", {}, "Till exempel ett fakturanummer")), ruta],
       uppgifter: (data) => ({ ...Object.fromEntries(data), rader: las() }),
       visa: (p) => forhandsvisning(null, p),

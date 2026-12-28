@@ -2864,6 +2864,60 @@ async fn skapa_plugin_session_ep(
     }))
 }
 
+#[derive(Deserialize)]
+struct KonteringsmallPreviewReq {
+    #[serde(default)]
+    mall_id: Option<i64>,
+    #[serde(default)]
+    fardig_kod: Option<String>,
+    #[serde(default)]
+    rader: Vec<grundbok_core::konteringsmall::MallRad>,
+    #[serde(default)]
+    total_ore: Option<i64>,
+}
+
+async fn lista_konteringsmallar_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let form = Bolagsform::parse(&foretag.form)?;
+    let egna = grundbok_core::konteringsmall::lista(&state.db, ctx.id()).await?;
+    let fardiga = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad);
+    Ok(Json(serde_json::json!({ "egna": egna, "fardiga": fardiga })))
+}
+
+async fn forhandsvisa_konteringsmall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<KonteringsmallPreviewReq>,
+) -> ApiResult<Json<grundbok_core::konteringsmall::MallForhandsvisning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let (text, motpart, rader) = if let Some(id) = req.mall_id {
+        let m = grundbok_core::konteringsmall::hamta(&state.db, ctx.id(), id).await?;
+        (m.text, m.motpart, m.rader)
+    } else if let Some(kod) = req.fardig_kod.as_deref() {
+        let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+        let form = Bolagsform::parse(&foretag.form)?;
+        let m = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad)
+            .into_iter()
+            .find(|f| f.kod == kod)
+            .ok_or_else(|| Fel::saknas("Den färdiga konteringsmallen finns inte"))?;
+        (m.text, m.motpart, m.rader)
+    } else {
+        (String::new(), String::new(), req.rader)
+    };
+    let beraknade = grundbok_core::konteringsmall::berakna_rader(&state.db, ctx.id(), &rader, req.total_ore).await?;
+    Ok(Json(grundbok_core::konteringsmall::MallForhandsvisning {
+        text,
+        motpart,
+        rader: beraknade,
+    }))
+}
+
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/webhooks", request_body = SkapaWebhookReq, responses((status = 201)))]
 async fn skapa_webhook_ep(
     State(state): State<Arc<AppState>>,
@@ -3419,6 +3473,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/vouchers",
             get(lista_verifikationer_ep).post(bokfor_ep),
         )
+        .route("/api/v1/companies/{company_id}/voucher-templates", get(lista_konteringsmallar_ep))
+        .route("/api/v1/companies/{company_id}/voucher-templates/preview", post(forhandsvisa_konteringsmall_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers/{voucher_id}",
             get(hamta_verifikation_ep),

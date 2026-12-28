@@ -360,3 +360,42 @@ async fn insattningar_utan_underlag_visar_intakter_och_skatt_men_inte_ranta_elle
     let ins2 = bankforslag::insattningar_utan_underlag(&m.db, m.ctx.id()).await.unwrap();
     assert_eq!(ins2.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Skattekonto", "Momsåterbäring"]);
 }
+
+#[tokio::test]
+async fn egna_uttag_matchas_mot_privata_kop_och_kan_markeras_privat() {
+    let m = miljo().await;
+    // Privata köp på 2018: 400 kr (matchar 1-1), 200 kr + 300 kr (matchar samlat uttag 500 kr), samt ett rättat köp 700 kr
+    m.boka(d(3, 1), &[(6110, 32_000), (2641, 8_000), (2018, -40_000)]).await;
+    m.boka(d(3, 2), &[(6110, 16_000), (2641, 4_000), (2018, -20_000)]).await;
+    m.boka(d(3, 3), &[(6110, 24_000), (2641, 6_000), (2018, -30_000)]).await;
+    let rattat_kop = m.boka(d(3, 4), &[(5611, 56_000), (2641, 14_000), (2018, -70_000)]).await;
+    tjanst::ratta(&m.db, &m.ctx, rattat_kop, None, None, None).await.unwrap();
+
+    let r = m
+        .bank(
+            1930,
+            &[
+                ("2025-03-03", "Ersättning 400", "-400,00"),
+                ("2025-03-04", "Andra 400 (saknar köp)", "-400,00"),
+                ("2025-03-05", "Samlat 500", "-500,00"),
+                ("2025-03-06", "Diesel", "-700,00"),
+                ("2025-03-07", "Rättat uttag", "-900,00"),
+            ],
+        )
+        .await;
+    for &rad in &r[..4] {
+        bank::bokfor_bankrad(&m.db, &m.ctx, rad, 2013, None, "Ägaren").await.unwrap();
+    }
+    let v_rattat = bank::bokfor_bankrad(&m.db, &m.ctx, r[4], 2013, None, "Ägaren").await.unwrap().verifikation.id;
+    tjanst::ratta(&m.db, &m.ctx, v_rattat, None, None, None).await.unwrap();
+
+    // Första 400 matchar 400-köpet, 500 matchar 200+300, rättat uttag ignoreras.
+    // Kvar: "Diesel" (700-köpet var rättat) och "Andra 400" (400-köpet användes bara en gång).
+    let uttag = bankforslag::egna_uttag_utan_kop(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(uttag.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(), ["Diesel", "Andra 400 (saknar köp)"]);
+
+    // Markera "Diesel" som rent privat -> försvinner ur listan
+    bank::markera_privat_uttag(&m.db, &m.ctx, r[3], true).await.unwrap();
+    let kvar = bankforslag::egna_uttag_utan_kop(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(kvar.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(), ["Andra 400 (saknar köp)"]);
+}

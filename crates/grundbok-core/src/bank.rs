@@ -462,6 +462,30 @@ pub async fn ignorera_bankrad(
     Ok(uppd)
 }
 
+/// Markerar (eller avmarkerar) en bokförd bankrad som rent privat uttag, så att den inte visas i listan över
+/// egna uttag som saknar ett motsvarande privat betalt köp. Ändrar inget i bokföringen.
+pub async fn markera_privat_uttag(db: &Db, ctx: &ForetagCtx, bankrad_id: i64, privat: bool) -> Result<()> {
+    let mut tx = db.begin_handelse(ctx, "markera_privat_uttag").await?;
+    let (finns,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+         WHERE t.id = ? AND i.foretag_id = ?)",
+    )
+    .bind(bankrad_id)
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !finns {
+        return Err(Fel::saknas("Bankraden finns inte"));
+    }
+    sqlx::query("UPDATE banktransaktion SET privat_uttag = ? WHERE id = ?")
+        .bind(i64::from(privat))
+        .bind(bankrad_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Tar tillbaka en överhoppad bankrad (`ignorerad` -> `ny`).
 pub async fn aterstall_bankrad(
     db: &Db,

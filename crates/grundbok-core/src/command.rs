@@ -275,6 +275,10 @@ pub enum Command {
     AterstallBankrad {
         bankrad_id: i64,
     },
+    MarkeraPrivatUttag {
+        bankrad_id: i64,
+        privat: bool,
+    },
     AngraBankimport {
         import_id: i64,
     },
@@ -651,6 +655,7 @@ impl Command {
             Self::KopplaBankrad { .. } => "koppla_bankrad",
             Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
             Self::AterstallBankrad { .. } => "aterstall_bankrad",
+            Self::MarkeraPrivatUttag { .. } => "markera_privat_uttag",
             Self::AngraBankimport { .. } => "angra_bankimport",
             Self::SkapaBankregel { .. } => "skapa_bankregel",
             Self::AndraBankregel { .. } => "andra_bankregel",
@@ -771,6 +776,7 @@ impl Command {
             CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
             CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
             CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
+            CommandSpec { command: "markera_privat_uttag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Markera eller avmarkera ett eget uttag från banken som rent privat (påverkar inte bokföringen)" },
             CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
             CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
             CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en befintlig standardregel för bankrader" },
@@ -1234,6 +1240,10 @@ async fn kor(
         }
         Command::AterstallBankrad { bankrad_id } => {
             serde_json::to_value(Box::pin(bank::aterstall_bankrad(db, ctx, bankrad_id)).await?)?
+        }
+        Command::MarkeraPrivatUttag { bankrad_id, privat } => {
+            Box::pin(bank::markera_privat_uttag(db, ctx, bankrad_id, privat)).await?;
+            json!({ "bankrad_id": bankrad_id, "privat_uttag": privat })
         }
         Command::AngraBankimport { import_id } => {
             let antal = Box::pin(bank::angra_bankimport(db, ctx, import_id)).await?;

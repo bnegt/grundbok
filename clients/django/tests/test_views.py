@@ -30,6 +30,17 @@ BALANCE = {
 LEDGER = [{"konto": 1930, "namn": "Bank", "ingaende": 100, "utgaende": -150, "poster": [
     {"verifikation_id": 1, "nr": "2025/26-A1", "datum": "2025-08-01", "text": "Köp", "motpart": "Butiken", "ore": -250, "saldo": -150}]}]
 
+VOUCHERS = [{"id": 4000 + i, "nr": f"2025/26-A{i}", "datum": "2025-08-01", "text": "Köp <b>", "motpart": "Butiken",
+             "omslutning": 123456, "antal_underlag": i % 2} for i in range(61, 0, -1)]
+VOUCHER = {
+    "verifikation": {"id": 4001, "ar_id": 1002, "datum": "2025-08-01", "text": "Köp", "motpart": "Butiken", "hanvisning": ""},
+    "nr": "2025/26-A1", "omslutning": 250, "rattar": None,
+    "rattas_av": [{"id": 4002, "nr": "2025/26-A2", "datum": "2025-08-02", "text": "Rättelse"}],
+    "rader": [{"konto_id": 5410, "kontonamn": "Inventarier", "ore": 250}, {"konto_id": 1930, "kontonamn": "Bank", "ore": -250}],
+    "underlag": [{"id": 3001, "filnamn": "kvitto å.pdf", "mime": "application/pdf"},
+                 {"id": 3002, "filnamn": "sida.html", "mime": "text/html"}],
+}
+
 
 def access(request):
     return Access(company_id=7)
@@ -58,7 +69,12 @@ class Views(SimpleTestCase):
             "/reports/income-statement": INCOME,
             "/reports/balance-sheet": BALANCE,
             "/reports/general-ledger": LEDGER,
+            "/vouchers": VOUCHERS,
+            "/vouchers/4001": VOUCHER,
+            "/receipts/3001/download": b"%PDF-1.4",
+            "/receipts/3002/download": b"<script>",
         })
+        self.answers["/vouchers/4009"] = GrundbokError(404, "Finns inte")
         self.calls = []
 
         def request(client, method, path, *args, **kwargs):
@@ -99,9 +115,44 @@ class Views(SimpleTestCase):
 
     def test_general_ledger_for_one_account(self):
         r = self.client.get("/bok/general-ledger/?year=1001&account=1930")
-        self.assertContains(r, "2025/26-A1")
+        self.assertContains(r, '<a href="/bok/vouchers/1/">2025/26-A1</a>')
         self.assertContains(r, "-1,50")
         self.assertEqual(self.calls[-1][1], f"{API}/reports/general-ledger?ar_id=1001&konto=1930")
+
+    def test_voucher_list_has_search_and_pages(self):
+        r = self.client.get("/bok/vouchers/", {"q": "köp & sälj", "page": 2})
+        query = "?ar_id=1002&q=k%C3%B6p+%26+s%C3%A4lj&limit=61&offset=60"
+        self.assertEqual(self.calls[-1][1], f"{API}/vouchers{query}")
+        self.assertEqual(len(r.context["vouchers"]), 60)
+        self.assertContains(r, '<a href="/bok/vouchers/4061/">2025/26-A61</a>')
+        self.assertContains(r, "1\u00a0234,56")
+        self.assertContains(r, "Köp &lt;b&gt;")
+        for page in (1, 3):
+            self.assertContains(r, f"?year=1002&amp;q=k%C3%B6p%20%26%20s%C3%A4lj&amp;page={page}")
+        self.answers["/vouchers"] = []
+        self.assertContains(self.client.get("/bok/vouchers/?q=x"), "Ingen verifikation passar")
+        self.assertNotContains(self.client.get("/bok/vouchers/"), "page=")
+
+    def test_voucher_detail(self):
+        r = self.client.get("/bok/vouchers/4001/")
+        self.assertContains(r, "Verifikation 2025/26-A1")
+        self.assertContains(r, 'Rättad av <a href="/bok/vouchers/4002/">2025/26-A2</a>')
+        self.assertContains(r, "?year=1002&amp;account=5410")
+        self.assertContains(r, 'href="/bok/vouchers/4001/files/3001/"')
+        self.assertContains(r, '<td class="amount">2,50</td>', count=4)
+        self.assertEqual(self.client.get("/bok/vouchers/4009/").status_code, 404)
+
+    def test_files_belong_to_the_voucher_and_cannot_run(self):
+        r = self.client.get("/bok/vouchers/4001/files/3001/")
+        self.assertEqual((r.content, r["Content-Type"]), (b"%PDF-1.4", "application/pdf"))
+        self.assertEqual(r["Content-Disposition"], "inline; filename*=utf-8''kvitto%20%C3%A5.pdf")
+        r = self.client.get("/bok/vouchers/4001/files/3002/")
+        self.assertEqual(r["Content-Type"], "application/octet-stream")
+        self.assertEqual(r["Content-Disposition"], 'attachment; filename="sida.html"')
+        self.assertEqual(r["X-Content-Type-Options"], "nosniff")
+        self.calls.clear()
+        self.assertEqual(self.client.get("/bok/vouchers/4001/files/3003/").status_code, 404)
+        self.assertEqual(self.calls, [("GET", f"{API}/vouchers/4001")])
 
     def test_other_years_and_bad_numbers_give_404(self):
         for q in ("year=99", "year=x", "year=-1", "year=²", "account=99999", "account=1930%26ar_id%3D5"):
@@ -110,7 +161,7 @@ class Views(SimpleTestCase):
 
     def test_no_years_yet(self):
         self.answers["/fiscal-years"] = []
-        for page in ("income-statement", "balance-sheet", "general-ledger"):
+        for page in ("vouchers", "income-statement", "balance-sheet", "general-ledger"):
             self.assertContains(self.client.get(f"/bok/{page}/"), "Inget är bokfört än")
 
     def test_errors_give_a_page_without_details(self):
@@ -124,7 +175,8 @@ class Views(SimpleTestCase):
     def test_access_is_denied_before_grundbok_is_asked(self):
         for name in (None, "tests.test_views.denied", "tests.test_views.denied_member"):
             with config(ACCESS=name):
-                self.assertEqual(self.client.get("/bok/").status_code, 403, name)
+                for page in ("", "vouchers/", "vouchers/4001/", "vouchers/4001/files/3001/"):
+                    self.assertEqual(self.client.get(f"/bok/{page}").status_code, 403, (name, page))
         with config(ACCESS="tests.test_views.denied_anonymous"):
             r = self.client.get("/bok/balance-sheet/?year=1001")
             self.assertEqual(r.status_code, 302)

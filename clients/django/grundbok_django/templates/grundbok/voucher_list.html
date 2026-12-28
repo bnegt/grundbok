@@ -1,0 +1,18 @@
+{% extends "grundbok/base.html" %}{% load grundbok %}
+{% block content %}{% include "grundbok/_header.html" %}
+{% if year %}<form method="get" role="search">
+<input type="hidden" name="year" value="{{ year.id|stringformat:'d' }}">
+<label for="gb-q">Sök</label>
+<input id="gb-q" type="search" name="q" value="{{ query }}" placeholder="Text, motpart, nummer eller belopp">
+<button>Sök</button>
+</form>
+{% if vouchers %}<table>
+<thead><tr><th scope="col">Nr</th><th scope="col">Datum</th><th scope="col">Text</th><th scope="col">Underlag</th><th scope="col" class="amount">Belopp</th></tr></thead>
+<tbody>{% for v in vouchers %}
+<tr><td><a href="{% url 'grundbok:voucher_detail' v.id %}">{{ v.nr }}</a></td><td>{{ v.datum }}</td><td>{{ v.text }}{% if v.motpart %}<br><small>{{ v.motpart }}</small>{% endif %}</td><td>{% if v.antal_underlag %}{{ v.antal_underlag }}{% endif %}</td><td class="amount">{{ v.omslutning|kr }}</td></tr>{% endfor %}
+</tbody>
+</table>{% else %}<p>{% if query %}Ingen verifikation passar sökningen.{% else %}Inget är bokfört här.{% endif %}</p>{% endif %}
+{% if previous_page or next_page %}<nav aria-label="Sidor">
+{% if previous_page %}<a href="?year={{ year.id|stringformat:'d' }}&amp;q={{ query|urlencode }}&amp;page={{ previous_page|stringformat:'d' }}">Nyare</a>{% endif %}
+{% if next_page %}<a href="?year={{ year.id|stringformat:'d' }}&amp;q={{ query|urlencode }}&amp;page={{ next_page|stringformat:'d' }}">Äldre</a>{% endif %}
+</nav>{% endif %}{% endif %}{% endblock %}

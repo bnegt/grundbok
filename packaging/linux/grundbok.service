@@ -5,7 +5,10 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-StateDirectory=grundbok
+# Nyckeln som skyddar sparade AI-nycklar ligger utanför datakatalogen, så att en kopia av den inte räcker
+StateDirectory=grundbok grundbok-nyckel
+StateDirectoryMode=0700
+Environment=GRUNDBOK_NYCKELFIL=/var/lib/grundbok-nyckel/ai.key
 EnvironmentFile=-/etc/grundbok/grundbok.env
 ExecStart=/usr/local/bin/grundbok-server --bind 127.0.0.1:8100 --data-dir /var/lib/grundbok
 Restart=on-failure

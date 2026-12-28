@@ -196,6 +196,15 @@ impl Miljo {
         self.kor(&c, "kreditera_faktura", json!({ "faktura_id": fakturor[1], "datum": "2025-06-11" })).await;
         self.kor(&c, "bokfor_kundforlust", json!({ "faktura_id": fakturor[2], "datum": "2025-06-11" })).await;
         self.kor(&c, "skapa_dokument", json!({ "slag": "offert", "kund_id": kund, "datum": "2025-06-10", "rader": rad })).await;
+        let utkast = json!({ "slag": "offert", "kund_id": kund, "rader": rad, "markning": "Port 3" });
+        let offert = self.kor(&c, "skapa_dokument_utkast", utkast).await["id"].clone();
+        self.kor(&c, "uppdatera_dokument_utkast", json!({ "dokument_id": offert, "vikt": "3 kg", "rader": rad })).await;
+        self.kor(&c, "utfarda_dokument", json!({ "dokument_id": offert, "datum": "2025-06-10" })).await;
+        self.kor(&c, "svara_pa_offert", json!({ "dokument_id": offert, "svar": "ja" })).await;
+        let kopia = self.kor(&c, "kopiera_dokument", json!({ "dokument_id": offert })).await["id"].clone();
+        self.kor(&c, "ta_bort_dokument_utkast", json!({ "dokument_id": kopia })).await;
+        self.kor(&c, "gor_foljesedel", json!({ "dokument_id": offert })).await;
+        self.kor(&c, "gor_faktura_av_dokument", json!({ "dokument_id": offert })).await;
 
         let skuld = self.tal("SELECT id FROM underlag WHERE status = 'obetald'").await;
         self.kor(&c, "betala_leverantorsfaktura", json!({ "underlag_id": skuld, "datum": "2025-06-12", "belopp": 312_500 })).await;
@@ -423,7 +432,7 @@ async fn offert_till_faktura_loggas_pa_bada() {
     let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
     let offert = m.kor(&c, "skapa_dokument", json!({ "slag": "offert", "kund_id": 1, "datum": "2025-06-10", "rader": rad })).await;
     let fore = m.loggrader().await;
-    let f = dokument::till_faktura(&m.db, &c, offert["id"].as_i64().unwrap(), 30).await.unwrap();
+    let f = dokument::till_faktura(&m.db, &c, offert["id"].as_i64().unwrap(), Some(30)).await.unwrap();
     // Utkastet, dess rad och offerten
     assert_eq!(m.loggrader().await, fore + 3);
     assert!(m.senaste().await.contains(&format!("[null,{}]", f.id)), "{}", m.senaste().await);

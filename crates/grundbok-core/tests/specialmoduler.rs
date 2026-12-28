@@ -295,7 +295,7 @@ async fn reskontra_oversikt_dokument_pdf_ai_och_webhooks() {
     .unwrap();
     assert_eq!(offert.nummer, Some(1));
 
-    let utkast = dokument::till_faktura(&db, &ctx, offert.id, 30).await.unwrap();
+    let utkast = dokument::till_faktura(&db, &ctx, offert.id, Some(30)).await.unwrap();
     let utf = faktura::utfarda(&db, &ctx, utkast.id, NaiveDate::from_ymd_opt(2025, 5, 2).unwrap())
         .await
         .unwrap();

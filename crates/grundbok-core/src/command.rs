@@ -214,6 +214,44 @@ pub enum Command {
         #[serde(default = "default_villkor")]
         giltig_dagar: i64,
         rader: Vec<NyFakturaRad>,
+        #[serde(flatten)]
+        texter: dokument::Dokumenttexter,
+    },
+    /// Offert eller följesedel som kan ändras tills den får sitt nummer
+    SkapaDokumentUtkast {
+        #[serde(flatten)]
+        dokument: dokument::NyttDokument,
+    },
+    UppdateraDokumentUtkast {
+        dokument_id: i64,
+        #[serde(flatten)]
+        andring: dokument::UppdateraDokument,
+    },
+    TaBortDokumentUtkast {
+        dokument_id: i64,
+    },
+    /// Ge utkastet sitt nummer
+    UtfardaDokument {
+        dokument_id: i64,
+        datum: Option<NaiveDate>,
+    },
+    SvaraPaOffert {
+        dokument_id: i64,
+        /// `ja`, `nej` eller `oppen`
+        svar: String,
+    },
+    KopieraDokument {
+        dokument_id: i64,
+    },
+    /// Gör ett utkast till följesedel av en offert (`dokument_id`) eller en faktura (`faktura_id`)
+    GorFoljesedel {
+        dokument_id: Option<i64>,
+        faktura_id: Option<i64>,
+    },
+    /// Gör ett fakturautkast av en offert eller följesedel
+    GorFakturaAvDokument {
+        dokument_id: i64,
+        betalningsvillkor: Option<i64>,
     },
     BokforBankrad {
         bankrad_id: i64,
@@ -549,6 +587,14 @@ impl Command {
             Self::BokforKundforlust { .. } => "bokfor_kundforlust",
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
+            Self::SkapaDokumentUtkast { .. } => "skapa_dokument_utkast",
+            Self::UppdateraDokumentUtkast { .. } => "uppdatera_dokument_utkast",
+            Self::TaBortDokumentUtkast { .. } => "ta_bort_dokument_utkast",
+            Self::UtfardaDokument { .. } => "utfarda_dokument",
+            Self::SvaraPaOffert { .. } => "svara_pa_offert",
+            Self::KopieraDokument { .. } => "kopiera_dokument",
+            Self::GorFoljesedel { .. } => "gor_foljesedel",
+            Self::GorFakturaAvDokument { .. } => "gor_faktura_av_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
             Self::KopplaBankrad { .. } => "koppla_bankrad",
             Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
@@ -652,6 +698,14 @@ impl Command {
             CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa och numrera offert eller följesedel" },
+            CommandSpec { command: "skapa_dokument_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa ett utkast till offert eller följesedel" },
+            CommandSpec { command: "uppdatera_dokument_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra ett utkast till offert eller följesedel" },
+            CommandSpec { command: "ta_bort_dokument_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett utkast till offert eller följesedel" },
+            CommandSpec { command: "utfarda_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ge ett utkast till offert eller följesedel sitt nummer" },
+            CommandSpec { command: "svara_pa_offert", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara kundens svar på en offert (ja/nej/oppen)" },
+            CommandSpec { command: "kopiera_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Gör ett nytt utkast av en offert eller följesedel" },
+            CommandSpec { command: "gor_foljesedel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Gör ett utkast till följesedel av en offert eller faktura" },
+            CommandSpec { command: "gor_faktura_av_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Gör ett fakturautkast av en offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
             CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
             CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
@@ -1045,28 +1099,53 @@ async fn kor(
             .await?;
             verifikationssvar(db, ctx, ver, datum, dry_run).await?
         }
-        Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
-            let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
-            moduler
-                .publicera(
-                    db,
-                    ctx,
-                    &DomanHandelse::DokumentUtfardat {
-                        dokument_id: dok.id,
-                        slag: dok.slag.clone(),
-                        nummer: dok.nummer.unwrap_or(0),
-                        rader: rader
-                            .into_iter()
-                            .map(|r| HandelseArtikelRad {
-                                extern_artikel_ref: r.extern_artikel_ref,
-                                stock_location: String::new(),
-                                antal_tusendelar: r.antal_tusendelar,
-                            })
-                            .collect(),
-                    },
-                )
-                .await;
+        Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader, texter } => {
+            let ny = dokument::NyttDokument { slag, kund_id, datum: Some(datum), giltig_till: None, rader, texter };
+            let dok = dokument::skapa_numrerat(db, ctx, &ny, datum, giltig_dagar).await?;
+            let rader = ny.rader.into_iter().map(|r| HandelseArtikelRad {
+                extern_artikel_ref: r.extern_artikel_ref,
+                stock_location: String::new(),
+                antal_tusendelar: r.antal_tusendelar,
+            });
+            publicera_dokument(db, moduler, ctx, &dok, rader.collect()).await;
             serde_json::to_value(dok)?
+        }
+        Command::SkapaDokumentUtkast { dokument } => {
+            serde_json::to_value(dokument::skapa_utkast(db, ctx, &dokument).await?)?
+        }
+        Command::UppdateraDokumentUtkast { dokument_id, andring } => {
+            serde_json::to_value(dokument::uppdatera_utkast(db, ctx, dokument_id, &andring).await?)?
+        }
+        Command::TaBortDokumentUtkast { dokument_id } => {
+            dokument::ta_bort_utkast(db, ctx, dokument_id).await?;
+            json!({ "borttaget_dokument_id": dokument_id })
+        }
+        Command::UtfardaDokument { dokument_id, datum } => {
+            let (dok, rader) = dokument::utfarda(db, ctx, dokument_id, datum).await?;
+            let rader = rader.into_iter().map(|r| HandelseArtikelRad {
+                extern_artikel_ref: r.extern_artikel_ref,
+                stock_location: r.stock_location,
+                antal_tusendelar: r.antal_tusendelar,
+            });
+            publicera_dokument(db, moduler, ctx, &dok, rader.collect()).await;
+            serde_json::to_value(dok)?
+        }
+        Command::SvaraPaOffert { dokument_id, svar } => {
+            serde_json::to_value(dokument::svara_pa_offert(db, ctx, dokument_id, &svar).await?)?
+        }
+        Command::KopieraDokument { dokument_id } => {
+            serde_json::to_value(dokument::kopiera(db, ctx, dokument_id).await?)?
+        }
+        Command::GorFoljesedel { dokument_id, faktura_id } => {
+            let kalla = match (dokument_id, faktura_id) {
+                (Some(id), None) => dokument::Kalla::Offert(id),
+                (None, Some(id)) => dokument::Kalla::Faktura(id),
+                _ => return Err(Fel::regel("Ange antingen dokument_id eller faktura_id")),
+            };
+            serde_json::to_value(dokument::gor_foljesedel(db, ctx, kalla).await?)?
+        }
+        Command::GorFakturaAvDokument { dokument_id, betalningsvillkor } => {
+            serde_json::to_value(dokument::till_faktura(db, ctx, dokument_id, betalningsvillkor).await?)?
         }
         Command::BokforBankrad { bankrad_id, motkonto, text, motpart } => {
             let ver = bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?;
@@ -1377,4 +1456,20 @@ async fn fakturasvar(
     };
     moduler.publicera(db, ctx, &handelse).await;
     Ok(serde_json::to_value(u.faktura)?)
+}
+
+async fn publicera_dokument(
+    db: &Db,
+    moduler: &ModulRegistry,
+    ctx: &ForetagCtx,
+    dok: &dokument::Dokument,
+    rader: Vec<HandelseArtikelRad>,
+) {
+    let handelse = DomanHandelse::DokumentUtfardat {
+        dokument_id: dok.id,
+        slag: dok.slag.clone(),
+        nummer: dok.nummer.unwrap_or(0),
+        rader,
+    };
+    moduler.publicera(db, ctx, &handelse).await;
 }

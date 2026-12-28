@@ -55,7 +55,7 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
 - Under **Kunder** lägger du till och ändrar kunder. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
-- Banken görs genom API:et tills den sidan finns.
+- Under **Bank** klistrar du in rader från internetbanken. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Rader som redan finns läggs inte in igen. Bankfiler, regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
 - Glömt lösenord går inte att återställa i webbläsaren än.

@@ -16,6 +16,7 @@ export function kontotabell(rubrik, rader) {
 
 /**
  * Formulär i två steg: servern provkör, användaren ser resultatet och bokför sedan exakt samma uppgifter.
+ * Utan `kommando` ger `uppgifter` både kommandot och uppgifterna: [kommando, payload].
  * Ger `uppgifter` inget tillbaka finns det inget att bokföra.
  */
 export function medGranskning({
@@ -23,11 +24,12 @@ export function medGranskning({
 }) {
   const granskning = el("section", { hidden: true, "aria-label": "Granska" });
   const form = formular("Granska", faltlista, async (data) => {
-    const payload = await uppgifter(data);
-    if (!payload) return;
-    const resultat = await provkor(foretag.id, kommando, payload);
+    const svar = await uppgifter(data);
+    if (!svar) return;
+    const [namn, payload] = kommando ? [kommando, svar] : svar;
+    const resultat = await provkor(foretag.id, namn, payload);
     const nyckel = crypto.randomUUID();
-    const bokfor = formular(knapp, [], async () => klar(await utfor(foretag.id, kommando, payload, nyckel)));
+    const bokfor = formular(knapp, [], async () => klar(await utfor(foretag.id, namn, payload, nyckel)));
     granskning.replaceChildren(el("h2", {}, rubrik), ...visa(resultat), bokfor,
       el("button", { type: "button", class: "lank", onclick: () => {
         granskning.hidden = true;

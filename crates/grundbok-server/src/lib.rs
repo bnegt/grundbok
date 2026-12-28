@@ -56,7 +56,7 @@ use grundbok_core::paket;
 use grundbok_core::pdf;
 use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
-use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, ResultatRapport};
+use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, Period, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
@@ -226,6 +226,25 @@ pub struct ArQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SieQuery {
+    pub ar_id: Option<i64>,
+    /// Bara saldon, utan verifikationer (SIE typ 1)
+    #[serde(default)]
+    pub bara_saldon: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RapportQuery {
+    pub ar_id: Option<i64>,
+    /// Bara en del av året. Utan datum gäller hela året.
+    pub fran: Option<NaiveDate>,
+    pub tom: Option<NaiveDate>,
+    /// Ta med förra räkenskapsåret
+    #[serde(default)]
+    pub jamfor: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AvskrivningQuery {
     pub ar_id: Option<i64>,
     /// Månader som en enskild firma har drivits under sitt första år. Räkenskapsårets längd om inget anges.
@@ -309,8 +328,11 @@ fn default_version() -> String {
         bokfor_ep,
         ratta_ep,
         resultat_ep,
+        resultat_pdf_ep,
         balans_ep,
+        balans_pdf_ep,
         huvudbok_ep,
+        huvudbok_pdf_ep,
         grundbok_ep,
         grundbok_pdf_ep,
         moms_ep,
@@ -333,6 +355,7 @@ fn default_version() -> String {
         hamta_arsbokslut_ep,
         sparat_arsbokslut_pdf_ep,
         ink2_ep,
+        ink2_blankett_ep,
         ink4_ep,
         ab_agarskuld_ep,
         avskrivning_ep,
@@ -974,6 +997,8 @@ struct HuvudbokQuery {
     ar_id: Option<i64>,
     #[serde(alias = "account")]
     konto: Option<u16>,
+    fran: Option<NaiveDate>,
+    tom: Option<NaiveDate>,
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/vouchers", responses((status = 200)))]
@@ -1420,11 +1445,12 @@ async fn resultat_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<RapportQuery>,
 ) -> ApiResult<Json<ResultatRapport>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(rapporter::resultatrapport(&state.db, &ar).await?))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::resultatrapport_period(&state.db, &ar, period, q.jamfor).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/balance-sheet", responses((status = 200)))]
@@ -1432,11 +1458,12 @@ async fn balans_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<RapportQuery>,
 ) -> ApiResult<Json<BalansRapport>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(rapporter::balansrapport(&state.db, &ar).await?))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::balansrapport_period(&state.db, &ar, period, q.jamfor).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/general-ledger", responses((status = 200)))]
@@ -1448,7 +1475,57 @@ async fn huvudbok_ep(
 ) -> ApiResult<Json<Vec<HuvudbokKonto>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto).await?))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto, period).await?))
+}
+
+fn pdf_svar(bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response()
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/income-statement/pdf", responses((status = 200)))]
+async fn resultat_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<RapportQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let rapport = rapporter::resultatrapport_period(&state.db, &ar, period, q.jamfor).await?;
+    Ok(pdf_svar(pdf::resultatrapport_pdf(&foretag, &rapport, period, grundbok_core::types::idag())?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/balance-sheet/pdf", responses((status = 200)))]
+async fn balans_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<RapportQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let rapport = rapporter::balansrapport_period(&state.db, &ar, period, q.jamfor).await?;
+    Ok(pdf_svar(pdf::balansrapport_pdf(&foretag, &rapport, period, grundbok_core::types::idag())?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/general-ledger/pdf", responses((status = 200)))]
+async fn huvudbok_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<HuvudbokQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let konton = rapporter::huvudbok(&state.db, &ar, q.konto, period).await?;
+    Ok(pdf_svar(pdf::huvudbok_pdf(&foretag, &konton, period, grundbok_core::types::idag())?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal", responses((status = 200)))]
@@ -1496,11 +1573,15 @@ async fn sie4_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<SieQuery>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let bytes = sie::exportera_pc8(&state.db, &ctx, &ar).await?;
+    let bytes = if q.bara_saldon {
+        sie::exportera_saldon_pc8(&state.db, &ctx, &ar).await?
+    } else {
+        sie::exportera_pc8(&state.db, &ctx, &ar).await?
+    };
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=IBM437")], bytes).into_response())
 }
 
@@ -1793,6 +1874,19 @@ async fn ink2_ep(
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let ink = ink2::berakna(&state.db, &ar).await?;
     Ok(Json(serde_json::to_value(ink).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink2/form", responses((status = 200)))]
+async fn ink2_blankett_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let blankett = grundbok_core::ink2_blankett::berakna(&state.db, &ar).await?;
+    Ok(Json(serde_json::to_value(blankett).map_err(Fel::Json)?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/ab/owner-debt", responses((status = 200)))]
@@ -2878,6 +2972,84 @@ async fn skapa_plugin_session_ep(
     }))
 }
 
+#[derive(Deserialize)]
+struct KonteringsmallPreviewReq {
+    #[serde(default)]
+    mall_id: Option<i64>,
+    #[serde(default)]
+    fardig_kod: Option<String>,
+    #[serde(default)]
+    rader: Vec<grundbok_core::konteringsmall::MallRad>,
+    #[serde(default)]
+    total_ore: Option<i64>,
+}
+
+async fn lista_konteringsmallar_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let form = Bolagsform::parse(&foretag.form)?;
+    let egna = grundbok_core::konteringsmall::lista(&state.db, ctx.id()).await?;
+    let fardiga = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad);
+    Ok(Json(serde_json::json!({ "egna": egna, "fardiga": fardiga })))
+}
+
+async fn forhandsvisa_konteringsmall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<KonteringsmallPreviewReq>,
+) -> ApiResult<Json<grundbok_core::konteringsmall::MallForhandsvisning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let (text, motpart, rader) = if let Some(id) = req.mall_id {
+        let m = grundbok_core::konteringsmall::hamta(&state.db, ctx.id(), id).await?;
+        (m.text, m.motpart, m.rader)
+    } else if let Some(kod) = req.fardig_kod.as_deref() {
+        let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+        let form = Bolagsform::parse(&foretag.form)?;
+        let m = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad)
+            .into_iter()
+            .find(|f| f.kod == kod)
+            .ok_or_else(|| Fel::saknas("Den färdiga konteringsmallen finns inte"))?;
+        (m.text, m.motpart, m.rader)
+    } else {
+        (String::new(), String::new(), req.rader)
+    };
+    let beraknade = grundbok_core::konteringsmall::berakna_rader(&state.db, ctx.id(), &rader, req.total_ore).await?;
+    Ok(Json(grundbok_core::konteringsmall::MallForhandsvisning {
+        text,
+        motpart,
+        rader: beraknade,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SieAvkodaReq {
+    #[serde(default)]
+    base64: String,
+}
+
+async fn granska_sie4_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<SieAvkodaReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "skriv").await?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.base64.trim())
+        .map_err(|_| Fel::regel("Ogiltig base64-kodad SIE-fil"))?;
+    let innehall = grundbok_core::sie::avkoda_sie_bytes(&bytes);
+    let granskning = grundbok_core::sie::granska_import(&state.db, &ctx, &innehall).await?;
+    Ok(Json(serde_json::json!({
+        "innehall": innehall,
+        "granskning": granskning,
+    })))
+}
+
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/webhooks", request_body = SkapaWebhookReq, responses((status = 201)))]
 async fn skapa_webhook_ep(
     State(state): State<Arc<AppState>>,
@@ -3030,6 +3202,37 @@ async fn lista_momsperioder_ep(
 ) -> ApiResult<Json<Vec<grundbok_core::moms::Momsperiod>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
+}
+
+async fn momsperiod_eskd_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, period_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let period: grundbok_core::moms::Momsperiod = sqlx::query_as(
+        "SELECT * FROM momsperiod WHERE id = ? AND foretag_id = ? AND aterkallad = 0",
+    )
+    .bind(period_id)
+    .bind(ctx.id())
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(Fel::Databas)?
+    .ok_or_else(|| Fel::saknas("Redovisad momsperiod finns inte"))?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let xml = grundbok_core::moms::skapa_eskd_xml(&foretag.orgnr, &period)?;
+    let filnamn = format!("momsdeklaration-{}-{}.xml", period.start, period.slut);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=ISO-8859-1".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filnamn}\""),
+            ),
+        ],
+        xml,
+    )
+        .into_response())
 }
 
 async fn giltiga_momsperioder_ep(
@@ -3402,6 +3605,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/vouchers",
             get(lista_verifikationer_ep).post(bokfor_ep),
         )
+        .route("/api/v1/companies/{company_id}/voucher-templates", get(lista_konteringsmallar_ep))
+        .route("/api/v1/companies/{company_id}/voucher-templates/preview", post(forhandsvisa_konteringsmall_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers/{voucher_id}",
             get(hamta_verifikation_ep),
@@ -3423,14 +3628,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(ladda_ner_underlag_ep),
         )
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
+        .route("/api/v1/companies/{company_id}/reports/income-statement/pdf", get(resultat_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
+        .route("/api/v1/companies/{company_id}/reports/balance-sheet/pdf", get(balans_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/general-ledger", get(huvudbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/general-ledger/pdf", get(huvudbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/journal", get(grundbok_ep))
         .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods/{period_id}/eskd", get(momsperiod_eskd_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
+        .route("/api/v1/companies/{company_id}/reports/sie4/preview", post(granska_sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
         .route("/api/v1/companies/{company_id}/bank/missing-receipts", get(bankkop_utan_kvitto_ep))
@@ -3511,6 +3721,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(sparat_arsbokslut_pdf_ep),
         )
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
+        .route("/api/v1/companies/{company_id}/closing/ink2/form", get(ink2_blankett_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
         .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))
         .route("/api/v1/companies/{company_id}/depreciation", get(avskrivning_ep))

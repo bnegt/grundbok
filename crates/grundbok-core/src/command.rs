@@ -476,6 +476,16 @@ pub enum Command {
         ar_id: i64,
         justeringar: std::collections::BTreeMap<String, Option<i64>>,
     },
+    /// Uppgifter i INK2 som inte går att räkna ur bokföringen, per ruta eller fråga. `null` tar bort uppgiften.
+    AbSparaInk2Uppgifter {
+        ar_id: i64,
+        uppgifter: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+    },
+    /// Det i årsredovisningen (K2) som inte går att räkna ur bokföringen. Ersätter det som är sparat.
+    AbSparaK2Uppgifter {
+        ar_id: i64,
+        uppgifter: Box<crate::k2_ab::K2Uppgifter>,
+    },
     AbSparaGenomgang {
         ar_id: i64,
         /// Alla punkter i `closing/review`
@@ -650,6 +660,32 @@ pub enum Command {
     StangAvPlugin {
         namn: String,
     },
+    SkapaKonteringsmall {
+        namn: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        motpart: String,
+        rader: Vec<crate::konteringsmall::MallRad>,
+    },
+    UppdateraKonteringsmall {
+        mall_id: i64,
+        namn: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        motpart: String,
+        rader: Vec<crate::konteringsmall::MallRad>,
+    },
+    TaBortKonteringsmall {
+        mall_id: i64,
+    },
+    SparaVerifikationSomMall {
+        verifikation_id: i64,
+        namn: String,
+        #[serde(default)]
+        som_andelar: bool,
+    },
 }
 
 fn default_manuell() -> String {
@@ -754,6 +790,8 @@ impl Command {
             Self::AbBokforBolagsskatt { .. } => "ab_bokfor_bolagsskatt",
             Self::AbTaBortBolagsskatt { .. } => "ab_ta_bort_bolagsskatt",
             Self::AbSparaSkattejusteringar { .. } => "ab_spara_skattejusteringar",
+            Self::AbSparaInk2Uppgifter { .. } => "ab_spara_ink2_uppgifter",
+            Self::AbSparaK2Uppgifter { .. } => "ab_spara_k2_uppgifter",
             Self::AbSparaGenomgang { .. } => "ab_spara_genomgang",
             Self::SparaEgenAnstalld { .. } => "spara_egen_anstalld",
             Self::BokforEgenLon { .. } => "bokfor_egen_lon",
@@ -771,6 +809,10 @@ impl Command {
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::AktiveraPlugin { .. } => "aktivera_plugin",
             Self::StangAvPlugin { .. } => "stang_av_plugin",
+            Self::SkapaKonteringsmall { .. } => "skapa_konteringsmall",
+            Self::UppdateraKonteringsmall { .. } => "uppdatera_konteringsmall",
+            Self::TaBortKonteringsmall { .. } => "ta_bort_konteringsmall",
+            Self::SparaVerifikationSomMall { .. } => "spara_verifikation_som_mall",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
             Self::AngraHandelse { .. } => "angra_handelse",
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
@@ -880,7 +922,7 @@ impl Command {
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Momsperioden är redan vänd i bokföringen. Bokför den igen i stället."), beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Kommando, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
-            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("De importerade verifikationerna är bokförda. Rätta dem en och en."), beskrivning: "Importera verifikationer från SIE 4-fil" },
+            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("De importerade verifikationerna är bokförda. Rätta dem en och en."), beskrivning: "Importera verifikationer från SIE 4-fil" },
             CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, angra: Angra::Aterstall, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
             CommandSpec { command: "foresla_bokforing", kravd_ratt: "forslag", stoder_dry_run: true, angra: Angra::Nej("Den som lämnade förslaget kan ta tillbaka det med ta_tillbaka_forslag."), beskrivning: "Lämna ett kommando som förslag: bokfor_verifikation, bokfor_underlag, spara_underlag_uppgifter, komplettera_kvitto, bokfor_bankrad, koppla_bankrad, betala_kundfaktura, betala_leverantorsfaktura eller ratta_verifikation" },
             CommandSpec { command: "ta_tillbaka_forslag", kravd_ratt: "forslag", stoder_dry_run: false, angra: Angra::Nej("Lämna ett nytt förslag i stället."), beskrivning: "Ta tillbaka ett eget väntande förslag" },
@@ -889,6 +931,8 @@ impl Command {
             CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
             CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
             CommandSpec { command: "ab_spara_skattejusteringar", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara skattemässiga justeringar och tidigare underskott (INK2S)" },
+            CommandSpec { command: "ab_spara_ink2_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara uppgifter i INK2 som inte går att räkna ur bokföringen, till exempel fastighetsavgift. Går även när året är avslutat" },
+            CommandSpec { command: "ab_spara_k2_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara texter, noter, resultatdisposition och underskrifter till årsredovisningen (K2). Ersätter det som är sparat" },
             CommandSpec { command: "ab_spara_genomgang", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara att bokslutet är genomgånget, med vem och när" },
             CommandSpec { command: "spara_egen_anstalld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Lön och födelsedatum döljs i loggen. Ändra uppgifterna direkt under Lön."), beskrivning: "Spara uppgifter för den enda anställda i ett aktiebolag" },
             CommandSpec { command: "bokfor_egen_lon", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför månadens egen lön och arbetsgivaravgifter i ett aktiebolag" },
@@ -906,6 +950,10 @@ impl Command {
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera extern modul för UI-upptäckt" },
             CommandSpec { command: "aktivera_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Aktivera ett installerat plugin för företaget med godkända rättigheter" },
             CommandSpec { command: "stang_av_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Stäng av ett aktiverat plugin för företaget" },
+            CommandSpec { command: "skapa_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa en konteringsmall för återkommande verifikationer" },
+            CommandSpec { command: "uppdatera_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en sparad konteringsmall" },
+            CommandSpec { command: "ta_bort_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en sparad konteringsmall" },
+            CommandSpec { command: "spara_verifikation_som_mall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara en befintlig verifikation som konteringsmall" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
             CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
             CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
@@ -1514,8 +1562,12 @@ async fn kor(
             }
         }
         Command::ImporteraSie4 { innehall } => {
-            let antal = Box::pin(sie::importera(db, ctx, &innehall)).await?;
-            json!({ "importerade": antal })
+            if dry_run {
+                serde_json::to_value(Box::pin(sie::granska_import(db, ctx, &innehall)).await?)?
+            } else {
+                let antal = Box::pin(sie::importera(db, ctx, &innehall)).await?;
+                json!({ "importerade": antal })
+            }
         }
         Command::ForeslaVerifikation { motivering, datum, text, motpart, hanvisning, kalla, rader } => {
             let indata = NyVerifikation {
@@ -1571,6 +1623,12 @@ async fn kor(
         }
         Command::AbSparaSkattejusteringar { ar_id, justeringar } => {
             serde_json::to_value(Box::pin(ab_bokslut::spara_justeringar(db, ctx, ar_id, &justeringar)).await?)?
+        }
+        Command::AbSparaInk2Uppgifter { ar_id, uppgifter } => {
+            serde_json::to_value(Box::pin(crate::ink2_blankett::spara(db, ctx, ar_id, &uppgifter)).await?)?
+        }
+        Command::AbSparaK2Uppgifter { ar_id, uppgifter } => {
+            serde_json::to_value(Box::pin(crate::k2_ab::spara(db, ctx, ar_id, &uppgifter)).await?)?
         }
         Command::AbSparaGenomgang { ar_id, klara } => {
             serde_json::to_value(Box::pin(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara)).await?)?
@@ -1717,6 +1775,25 @@ async fn kor(
         }
         Command::StangAvPlugin { namn } => {
             serde_json::to_value(Box::pin(modul::stang_av_plugin(db, ctx, &namn)).await?)?
+        }
+        Command::SkapaKonteringsmall { namn, text, motpart, rader } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::skapa(db, ctx, &namn, &text, &motpart, &rader)).await?,
+            )?
+        }
+        Command::UppdateraKonteringsmall { mall_id, namn, text, motpart, rader } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::uppdatera(db, ctx, mall_id, &namn, &text, &motpart, &rader)).await?,
+            )?
+        }
+        Command::TaBortKonteringsmall { mall_id } => {
+            Box::pin(crate::konteringsmall::ta_bort(db, ctx, mall_id)).await?;
+            json!({ "borttagen": mall_id })
+        }
+        Command::SparaVerifikationSomMall { verifikation_id, namn, som_andelar } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::spara_verifikation_som_mall(db, ctx, verifikation_id, &namn, som_andelar)).await?,
+            )?
         }
     };
 

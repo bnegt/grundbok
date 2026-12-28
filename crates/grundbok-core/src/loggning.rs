@@ -121,6 +121,7 @@ pub const TABELLER: &[LoggTabell] = &[
     LoggTabell::ny("forslag", "Forslag", Fritt, "COALESCE(NULLIF({r}.motivering, ''), {r}.slag)"),
     LoggTabell::ny("ingaendebalans", "IngaendeBalans", Regler, "'Ingående balans ' || {r}.konto_id"),
     LoggTabell::ny("inventarie", "Inventarie", Regler, "{r}.namn"),
+    LoggTabell::ny("konteringsmall", "Konteringsmall", Fritt, "{r}.namn"),
     LoggTabell::ny("kontoval", "Konto", Regler, "{r}.konto_id || ' ' || {r}.namn"),
     LoggTabell::ny("koppling", "Koppling", Bokfort, "'Verifikation #' || {r}.verifikation_id"),
     LoggTabell::ny("kund", "Kund", Fritt, "{r}.namn"),

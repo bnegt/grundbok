@@ -9,9 +9,14 @@
 //! - På Windows skyddas nyckelfilen med operativsystemets DPAPI (`CryptProtectData`).
 //! - På Linux/macOS sparas nyckelfilen under `$XDG_CONFIG_HOME/grundbok/ai.key`
 //!   (annars `~/.config/grundbok/ai.key`) med rättigheterna `0600` (katalog `0700`).
+//!
+//! Filen läses först när en sparad nyckel ska användas och skapas först när en nyckel ska sparas.
+//! Den som inte har sparat någon AI-nyckel påverkas alltså inte av att filen inte går att skapa.
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -37,10 +42,15 @@ pub enum Dekryptering {
     Olaslig,
 }
 
+type Nyckel = [u8; NYCKEL_LANGD];
+
 /// Hanterar kryptering och dekryptering av sparade AI-nycklar med en 256-bitars huvudnyckel.
 #[derive(Clone)]
 pub struct Nyckelskydd {
-    nyckel: [u8; NYCKEL_LANGD],
+    /// Huvudnyckelns fil. `None` om ingen lämplig plats finns.
+    fil: Option<PathBuf>,
+    /// Tom tills nyckeln har behövts. Låset gör att den bara skapas en gång.
+    nyckel: Arc<Mutex<Option<Nyckel>>>,
 }
 
 impl fmt::Debug for Nyckelskydd {
@@ -52,54 +62,51 @@ impl fmt::Debug for Nyckelskydd {
 impl Nyckelskydd {
     /// Skapar en tillfällig slumpad huvudnyckel i minnet (för in-memory-databaser i tester).
     pub fn slumpad() -> Self {
-        let mut nyckel = [0u8; NYCKEL_LANGD];
-        rand::rngs::OsRng.fill_bytes(&mut nyckel);
-        Self { nyckel }
+        Self::fran_nyckel(slumpa())
     }
 
     /// Skapar ett nyckelskydd med en given 32-byte-nyckel (för tester).
-    pub fn fran_nyckel(nyckel: [u8; NYCKEL_LANGD]) -> Self {
-        Self { nyckel }
+    pub fn fran_nyckel(nyckel: Nyckel) -> Self {
+        Self { fil: None, nyckel: Arc::new(Mutex::new(Some(nyckel))) }
     }
 
-    /// Laddar eller skapar huvudnyckeln på standardplatsen utanför datakatalogen.
-    pub fn ladda_eller_skapa() -> Result<Self> {
-        let sokvag = standard_nyckelfil();
-        Self::fran_fil(&sokvag)
+    /// Huvudnyckeln på standardplatsen utanför datakatalogen. Filen rörs inte förrän den behövs.
+    pub fn standard() -> Self {
+        Self { fil: standard_nyckelfil(), nyckel: Arc::default() }
     }
 
-    /// Laddar huvudnyckeln från en specifik fil, eller skapar en ny om filen saknas.
-    pub fn fran_fil(sokvag: &Path) -> Result<Self> {
-        if sokvag.exists() {
-            let ra = std::fs::read(sokvag)?;
-            return Self::avkoda_nyckelfil(&ra);
+    /// Huvudnyckeln i en viss fil. Filen rörs inte förrän den behövs.
+    pub fn fran_fil(sokvag: impl Into<PathBuf>) -> Self {
+        Self { fil: Some(sokvag.into()), nyckel: Arc::default() }
+    }
+
+    /// Läser huvudnyckeln. Saknas filen skapas den om `skapa` är satt.
+    fn huvudnyckel(&self, skapa: bool) -> Result<Nyckel> {
+        let mut nyckel = self.nyckel.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = *nyckel {
+            return Ok(n);
         }
-        let skydd = Self::slumpad();
-        match spara_nyckelfil(sokvag, &skydd.nyckel) {
-            Ok(()) => Ok(skydd),
-            Err(Fel::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // En annan process hann skapa nyckelfilen samtidigt
-                let ra = std::fs::read(sokvag)?;
-                Self::avkoda_nyckelfil(&ra)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn avkoda_nyckelfil(ra: &[u8]) -> Result<Self> {
-        #[cfg(windows)]
-        let klart = dpapi_avskydda(ra)?;
-        #[cfg(not(windows))]
-        let klart = ra.to_vec();
-
-        if klart.len() != NYCKEL_LANGD {
+        let Some(fil) = &self.fil else {
             return Err(Fel::regel(
-                "Krypteringsnyckeln för AI-nycklar har fel längd och kan inte läsas",
+                "Det finns ingen plats för krypteringsnyckeln till AI-nycklar. \
+                 Ange en fil med miljövariabeln GRUNDBOK_NYCKELFIL.",
             ));
-        }
-        let mut nyckel = [0u8; NYCKEL_LANGD];
-        nyckel.copy_from_slice(&klart);
-        Ok(Self { nyckel })
+        };
+        let n = las_eller_skapa(fil, skapa).map_err(|e| {
+            Fel::regel(format!(
+                "Krypteringsnyckeln för AI-nycklar går inte att {} i {}: {e}. \
+                 Kontrollera filen, eller ange en annan med miljövariabeln GRUNDBOK_NYCKELFIL.",
+                if skapa { "läsa eller skapa" } else { "läsa" },
+                fil.display()
+            ))
+        })?;
+        *nyckel = Some(n);
+        Ok(n)
+    }
+
+    /// Ser till att det går att kryptera. Skapar huvudnyckeln om den saknas.
+    pub fn forbered(&self) -> Result<()> {
+        self.huvudnyckel(true).map(|_| ())
     }
 
     /// Returnerar `true` om värdet redan är krypterat.
@@ -117,7 +124,7 @@ impl Nyckelskydd {
         if ren.is_empty() {
             return Ok(String::new());
         }
-        let cipher = XChaCha20Poly1305::new((&self.nyckel).into());
+        let cipher = XChaCha20Poly1305::new((&self.huvudnyckel(true)?).into());
         let mut nonce_bytes = [0u8; NONCE_LANGD];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
@@ -155,7 +162,14 @@ impl Nyckelskydd {
             return Dekryptering::Olaslig;
         }
         let (nonce_bytes, chiffertext) = buf.split_at(NONCE_LANGD);
-        let cipher = XChaCha20Poly1305::new((&self.nyckel).into());
+        let huvudnyckel = match self.huvudnyckel(false) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("{e}");
+                return Dekryptering::Olaslig;
+            }
+        };
+        let cipher = XChaCha20Poly1305::new((&huvudnyckel).into());
         let nonce = XNonce::from_slice(nonce_bytes);
         let aad = Self::aad(foretag_id, leverantor);
         match cipher.decrypt(
@@ -174,18 +188,50 @@ impl Nyckelskydd {
     }
 }
 
-fn standard_nyckelfil() -> PathBuf {
+fn slumpa() -> Nyckel {
+    let mut nyckel = [0u8; NYCKEL_LANGD];
+    rand::rngs::OsRng.fill_bytes(&mut nyckel);
+    nyckel
+}
+
+fn las_eller_skapa(sokvag: &Path, skapa: bool) -> Result<Nyckel> {
+    match std::fs::read(sokvag) {
+        Ok(ra) => return avkoda_nyckelfil(&ra),
+        Err(e) if skapa && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let nyckel = slumpa();
+    match spara_nyckelfil(sokvag, &nyckel) {
+        Ok(()) => Ok(nyckel),
+        Err(Fel::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // En annan process hann skapa nyckelfilen samtidigt
+            avkoda_nyckelfil(&std::fs::read(sokvag)?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn avkoda_nyckelfil(ra: &[u8]) -> Result<Nyckel> {
+    #[cfg(windows)]
+    let klart = dpapi_avskydda(ra)?;
+    #[cfg(windows)]
+    let ra = klart.as_slice();
+
+    Nyckel::try_from(ra).map_err(|_| Fel::regel("filen har fel längd"))
+}
+
+fn standard_nyckelfil() -> Option<PathBuf> {
     if let Ok(egen) = std::env::var("GRUNDBOK_NYCKELFIL") {
         let ren = egen.trim();
         if !ren.is_empty() {
-            return PathBuf::from(ren);
+            return Some(PathBuf::from(ren));
         }
     }
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join("Grundbok").join("ai.key");
+                return Some(PathBuf::from(appdata).join("Grundbok").join("ai.key"));
             }
         }
     }
@@ -193,17 +239,16 @@ fn standard_nyckelfil() -> PathBuf {
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("grundbok").join("ai.key");
+                return Some(PathBuf::from(xdg).join("grundbok").join("ai.key"));
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             if !home.trim().is_empty() {
-                return PathBuf::from(home).join(".config").join("grundbok").join("ai.key");
+                return Some(PathBuf::from(home).join(".config").join("grundbok").join("ai.key"));
             }
         }
     }
-    tracing::warn!("Hittade ingen användarkonfigurationskatalog för AI-nyckelfilen; använder temporär katalog");
-    std::env::temp_dir().join("grundbok-ai.key")
+    None
 }
 
 fn spara_nyckelfil(sokvag: &Path, nyckel: &[u8; NYCKEL_LANGD]) -> Result<()> {
@@ -222,22 +267,13 @@ fn spara_nyckelfil(sokvag: &Path, nyckel: &[u8; NYCKEL_LANGD]) -> Result<()> {
     #[cfg(not(windows))]
     let att_skriva = nyckel.to_vec();
 
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut fil = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(sokvag)?;
-        fil.write_all(&att_skriva)?;
-        fil.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(sokvag, &att_skriva)?;
-    }
+    // Skrivs färdig vid sidan av, så att en annan process aldrig läser en halv nyckel.
+    // Finns filen redan ligger den kvar orörd och felet blir AlreadyExists.
+    let katalog = sokvag.parent().filter(|k| !k.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut ny = tempfile::NamedTempFile::new_in(katalog)?;
+    ny.write_all(&att_skriva)?;
+    ny.as_file().sync_all()?;
+    ny.persist_noclobber(sokvag).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -368,5 +404,58 @@ mod tests {
         // Annan huvudnyckel -> nekas
         let annat = Nyckelskydd::slumpad();
         assert!(matches!(annat.dekryptera(1, "claude", &chiffer), Dekryptering::Olaslig));
+    }
+
+    #[test]
+    fn filen_skapas_forst_nar_en_nyckel_sparas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fil = tmp.path().join("katalog").join("ai.key");
+        let skydd = Nyckelskydd::fran_fil(&fil);
+        assert!(matches!(skydd.dekryptera(1, "claude", ""), Dekryptering::Tom));
+        let annat = Nyckelskydd::slumpad().kryptera(1, "claude", "sk-prov").unwrap();
+        assert!(matches!(skydd.dekryptera(1, "claude", &annat), Dekryptering::Olaslig));
+        assert!(!fil.exists(), "att läsa får inte skapa filen");
+
+        let chiffer = skydd.kryptera(1, "claude", "sk-prov").unwrap();
+        assert!(fil.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&fil).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let igen = Nyckelskydd::fran_fil(&fil);
+        assert!(matches!(igen.dekryptera(1, "claude", &chiffer), Dekryptering::Klartext(_)));
+    }
+
+    #[test]
+    fn felet_namner_filen_och_miljovariabeln() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("fil"), "x").unwrap();
+        // En fil i stället för en katalog: går inte att skapa, även för root
+        let fil = tmp.path().join("fil").join("ai.key");
+        let fel = Nyckelskydd::fran_fil(&fil).kryptera(1, "claude", "sk-prov").unwrap_err().to_string();
+        assert!(fel.contains(&fil.display().to_string()) && fel.contains("GRUNDBOK_NYCKELFIL"), "{fel}");
+
+        let trasig = tmp.path().join("trasig.key");
+        std::fs::write(&trasig, "kort").unwrap();
+        let fel = Nyckelskydd::fran_fil(&trasig).kryptera(1, "claude", "sk-prov").unwrap_err().to_string();
+        assert!(fel.contains(&trasig.display().to_string()), "{fel}");
+        assert_eq!(std::fs::read(&trasig).unwrap(), b"kort", "en trasig nyckelfil får inte skrivas över");
+    }
+
+    #[test]
+    fn samtidiga_starter_far_samma_nyckel() {
+        for _ in 0..20 {
+            let tmp = tempfile::tempdir().unwrap();
+            let fil = tmp.path().join("ai.key");
+            let tradar: Vec<_> = (0..8)
+                .map(|_| {
+                    let skydd = Nyckelskydd::fran_fil(&fil);
+                    std::thread::spawn(move || skydd.huvudnyckel(true).unwrap())
+                })
+                .collect();
+            let nycklar: Vec<Nyckel> = tradar.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(nycklar.windows(2).all(|n| n[0] == n[1]));
+        }
     }
 }

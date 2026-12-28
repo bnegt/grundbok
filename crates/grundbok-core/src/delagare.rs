@@ -109,8 +109,10 @@ pub async fn uppdatera(
 ) -> Result<Delagare> {
     let mut tx = db.begin_handelse(ctx, "uppdatera_delagare").await?;
     let fore = hamta(&mut tx, ctx, delagare_id).await?;
-    let (form, stangda): (String, bool) = sqlx::query_as(
-        "SELECT form, EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = f.id AND stangt = 1) FROM foretag f WHERE id = ?",
+    let (form, stangda, ar_borjar, annat_ar): (String, bool, i64, bool) = sqlx::query_as(
+        "SELECT f.form, EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = f.id AND stangt = 1), \
+                f.ar_borjar, EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = f.id AND slut NOT LIKE '%-12-31') \
+         FROM foretag f WHERE f.id = ?",
     )
     .bind(ctx.id())
     .fetch_one(&mut *tx)
@@ -130,6 +132,12 @@ pub async fn uppdatera(
     }
     if slag != fore.slag && stangda {
         return Err(Fel::regel("Delägaren kan inte byta mellan person och företag efter det första årsavslutet"));
+    }
+    if slag == "person" && (ar_borjar != 1 || annat_ar) {
+        return Err(Fel::regel(
+            "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+             Ändra räkenskapsåret så att det slutar den 31 december först.",
+        ));
     }
     if roll != fore.roll && (form != "kb" || !matches!(roll.as_str(), "komplementar" | "kommanditdelagare")) {
         return Err(Fel::regel("Rollen är komplementar eller kommanditdelagare, och finns bara i kommanditbolag"));

@@ -1,8 +1,10 @@
 import { hamta, utfor } from "./api.js";
-import { el, falt, formular } from "./dom.js";
+import { el, falt, formular, idag } from "./dom.js";
+import { importera } from "./kundimport.js";
 
 export function kunder(sida) {
   if (sida.del === "ny") return nyKund(sida);
+  if (sida.del === "importera") return importera(sida);
   return sida.del ? visaKund(sida) : listan(sida);
 }
 
@@ -11,6 +13,9 @@ async function listan({ foretag, adress, farSkriva }) {
   return [
     el("div", { class: "rubrikrad" }, el("h1", {}, "Kunder"),
       farSkriva && el("a", { class: "knapp", href: `${adress}/ny` }, "Ny kund")),
+    el("nav", { class: "flikar", "aria-label": "Import och export" },
+      farSkriva && el("a", { href: `${adress}/importera` }, "Importera från fil"),
+      alla.length > 0 && el("a", { href: `/api/v1/companies/${foretag.id}/customers/export`, download: `kunder-${idag()}.csv` }, "Exportera till fil")),
     alla.length === 0 ? el("p", {}, "Inga kunder än.") : el("div", { class: "rulla" }, el("table", {},
       el("thead", {}, el("tr", {}, ["Namn", "Ort", "E-post"].map((t) => el("th", { scope: "col" }, t)))),
       el("tbody", {}, alla.map((k) => el("tr", {},

@@ -109,3 +109,13 @@ export function handling(text, nar, { klass = "lank", fraga } = {}) {
   } }, text);
   return el("div", {}, knapp, fel);
 }
+
+/** Texten i en CSV-fil. De är ofta sparade i Windows gamla teckenkodning i stället för UTF-8. */
+export async function lasText(fil) {
+  const data = await fil.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    return new TextDecoder("windows-1252").decode(data);
+  }
+}

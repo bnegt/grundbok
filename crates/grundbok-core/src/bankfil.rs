@@ -72,9 +72,11 @@ fn tolka_datum(s: &str) -> Option<NaiveDate> {
 }
 
 /// Posterna i en CSV-fil med radnumret där de börjar.
-type Poster = Vec<(usize, csv::Result<csv::StringRecord>)>;
+pub(crate) type Poster = Vec<(usize, csv::Result<csv::StringRecord>)>;
 
-fn poster(innehall: &str, avgransare: u8) -> Poster {
+pub(crate) fn poster(innehall: &str, avgransare: u8) -> Poster {
+    // Annars räknas radslutet i en Windows-fil till nästa post, som då får ett för lågt radnummer
+    let innehall = innehall.replace("\r\n", "\n");
     let mut lasare = csv::ReaderBuilder::new()
         .delimiter(avgransare)
         .flexible(true)
@@ -158,7 +160,7 @@ pub fn las_klistrad(text: &str) -> Tolkning {
     ut
 }
 
-const AVGRANSARE: [u8; 4] = *b";\t,|";
+pub(crate) const AVGRANSARE: [u8; 4] = *b";\t,|";
 
 /// Ett belopp med ören eller tecken, till skillnad från ett kontonummer eller en referens.
 fn ar_belopp(s: &str) -> bool {

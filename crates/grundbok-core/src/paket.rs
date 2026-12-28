@@ -70,7 +70,8 @@ pub struct Paket {
     pub trasiga: Vec<TrasigFil>,
 }
 
-/// Kvitton, fakturor, bankfiler, dokument och årsbokslut. Logotyper och visningskopior hör inte till bokföringen.
+/// Kvitton, fakturor, bankfiler, dokument, årsbokslut och fakturamallens bilder. Visningskopior tas inte med, eftersom
+/// de skapas från originalen.
 async fn bokforingsfiler(db: &Db, foretag_id: i64) -> Result<Vec<Bokforingsfil>> {
     Ok(sqlx::query_as(
         "SELECT 'underlag' AS slag, id, fil, filnamn AS namn, sha256 FROM underlag WHERE foretag_id = ?1 \
@@ -81,6 +82,11 @@ async fn bokforingsfiler(db: &Db, foretag_id: i64) -> Result<Vec<Bokforingsfil>>
          UNION ALL SELECT 'dokument', id, pdf, slag || ' ' || COALESCE(nummer, ''), pdf_sha256 FROM dokument \
              WHERE foretag_id = ?1 AND pdf <> '' \
          UNION ALL SELECT 'arsbokslut', id, pdf, slag, pdf_sha256 FROM arsbokslut WHERE foretag_id = ?1 \
+         UNION ALL SELECT 'mallbild', id, logotyp, 'Logotyp', '' FROM mall WHERE foretag_id = ?1 AND logotyp <> '' \
+         UNION ALL SELECT 'mallbild', id, faktura_logotyp, 'Logotyp för fakturor', '' FROM mall WHERE foretag_id = ?1 AND faktura_logotyp <> '' \
+         UNION ALL SELECT 'mallbild', id, offert_logotyp, 'Logotyp för offerter', '' FROM mall WHERE foretag_id = ?1 AND offert_logotyp <> '' \
+         UNION ALL SELECT 'mallbild', id, foljesedel_logotyp, 'Logotyp för följesedlar', '' FROM mall WHERE foretag_id = ?1 AND foljesedel_logotyp <> '' \
+         UNION ALL SELECT 'mallbild', id, brevpapper, 'Brevpapper', '' FROM mall WHERE foretag_id = ?1 AND brevpapper <> '' \
          ORDER BY slag, id",
     )
     .bind(foretag_id)

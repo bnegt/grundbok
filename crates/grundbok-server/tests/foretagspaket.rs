@@ -48,6 +48,7 @@ impl Prov {
             events: EventBus::new(),
             service_token_hash: hash_token(TOKEN),
             local_mode: true,
+            servernamn: Vec::new(),
             sessioner: Default::default(),
             avslut: Default::default(),
             aterstallning: Default::default(),
@@ -193,4 +194,29 @@ async fn utfardad_faktura_pdf_och_bankfil_sha256_i_paketet() {
     let k = p.kontroll().await;
     assert_eq!(k["trasiga"][0]["slag"], "bankimport");
     assert_eq!(k["trasiga"][0]["orsak"], "skadad");
+}
+
+#[tokio::test]
+async fn fakturamallens_bilder_foljer_med() {
+    let p = Prov::ny().await;
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bild = grundbok_core::mall::spara_bild(&p.store, &p.ctx, "logotyp", png.get_ref()).unwrap();
+    let mut tx = p.db.begin_handelse(&p.ctx, "test").await.unwrap();
+    sqlx::query("INSERT INTO mall (foretag_id, logotyp, offert_logotyp) VALUES (?1, ?2, ?2)")
+        .bind(p.ctx.id())
+        .bind(&bild)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let (status, _, zip) = p.hamta("package").await;
+    assert_eq!(status, StatusCode::OK);
+    let (namn, manifest) = packa_upp(&zip);
+    assert_eq!(namn.iter().filter(|n| **n == format!("filer/{bild}")).count(), 1, "{namn:?}");
+    assert_eq!(manifest["filer"].as_array().unwrap().iter().filter(|f| f["slag"] == "mallbild").count(), 2);
+
+    std::fs::remove_file(p.store.root().join(&bild)).unwrap();
+    assert_eq!(p.kontroll().await["trasiga"][0]["namn"], "Logotyp");
 }

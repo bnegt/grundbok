@@ -15,7 +15,8 @@ export async function ingaendeBalans({ foretag, adress, farSkriva, gaTill }) {
   ];
 
   if (arLista.length === 0) {
-    ut.push(el("p", {}, "Företaget har inget räkenskapsår ännu."));
+    ut.push(el("p", {}, "Företaget har inget räkenskapsår än. Ange först när det första året börjar och slutar, under ",
+      el("a", { href: adress }, "Företaget"), ". Kom sedan tillbaka hit."));
     return ut;
   }
 

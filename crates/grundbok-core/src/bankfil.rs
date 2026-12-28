@@ -132,6 +132,7 @@ pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) ->
             };
             Ok(ImporteradRad {
                 datum: tolka_datum(datum).ok_or_else(|| Fel::regel(format!("ogiltigt datum '{datum}'")))?,
+                transaktionsdatum: None,
                 text,
                 ore: Ore::parse_kr(belopp)?,
                 saldo_ore: match k.saldo.map(falt) {
@@ -240,12 +241,15 @@ fn las_klistrad_flerradig(text: &str) -> Tolkning {
                     } else {
                         None
                     };
-                    // Vid två datum är det andra bokföringsdatum (samma val som för CSV-filen).
+                    // Vid två datum är det andra bokföringsdatum (samma val som för CSV-filen),
+                    // men det första sparas som transaktionsdatum så dubblettkontrollen känner igen båda.
                     let datum = *datum_lista.last().expect("minst ett datum");
+                    let transaktionsdatum = (datum_lista.len() == 2 && datum_lista[0] != datum).then_some(datum_lista[0]);
                     ut.rader.push(LastRad {
                         rad: rad_nr,
                         data: ImporteradRad {
                             datum,
+                            transaktionsdatum,
                             text: rad_text.to_string(),
                             ore,
                             saldo_ore,
@@ -285,6 +289,7 @@ pub fn las_klistrad(text: &str) -> Tolkning {
             let c = re.captures(hel).ok_or_else(|| Fel::regel("Raden har inte datum, text och belopp"))?;
             Ok(ImporteradRad {
                 datum: tolka_datum(&c[1]).ok_or_else(|| Fel::regel(format!("Ogiltigt datum: {}", &c[1])))?,
+                transaktionsdatum: None,
                 text: c[2].trim().to_string(),
                 ore: Ore::parse_kr(&c[3])?,
                 saldo_ore: c.get(4).map(|m| Ore::parse_kr(m.as_str())).transpose()?,
@@ -382,10 +387,11 @@ pub struct Granskning<'a> {
     pub kolumner: Option<Kolumner>,
 }
 
-/// En redan inläst bankrad som den granskade raden liknar eller matchar med annan text.
+/// En redan inläst bankrad som den granskade raden liknar eller matchar med annan text eller annat datum.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiknarRad {
     pub id: i64,
+    pub datum: String,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saldo_ore: Option<i64>,
@@ -536,8 +542,8 @@ async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t
             let (finns, liknar) = match status {
                 DubblettStatus::Ny => (false, None),
                 DubblettStatus::Finns(None) => (true, None),
-                DubblettStatus::Finns(Some(b)) => (true, Some(LiknarRad { id: b.id, text: b.text, saldo_ore: b.saldo_ore })),
-                DubblettStatus::Liknar(b) => (false, Some(LiknarRad { id: b.id, text: b.text, saldo_ore: b.saldo_ore })),
+                DubblettStatus::Finns(Some(b)) => (true, Some(LiknarRad { id: b.id, datum: b.datum, text: b.text, saldo_ore: b.saldo_ore })),
+                DubblettStatus::Liknar(b) => (false, Some(LiknarRad { id: b.id, datum: b.datum, text: b.text, saldo_ore: b.saldo_ore })),
             };
             GranskadRad { rad, data, finns, liknar }
         })

@@ -1,5 +1,6 @@
 import { hamta, utfor } from "./api.js";
 import { el, falt, formular, idag, kr, lista, tillOre, tillTusendelar } from "./dom.js";
+import { saknas } from "./foretag.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 
 const SATSER = [[25, "25 %"], [12, "12 %"], [6, "6 %"], [0, "0 %"]];
@@ -207,17 +208,21 @@ async function visaFaktura(sida) {
       href: `#/${foretag.id}/verifikationer?${new URLSearchParams({ q: `Faktura ${f.nummer}` })}` }, "Sök verifikationerna")));
   const innehall = [uppgifter, radtabell(rader, summor), el("p", {}, pdf)];
   if (!farSkriva) return [...huvud(), ...innehall];
-  if (!f.nummer) return [...huvud(el("a", { class: "knapp", href: `${har}?andra` }, "Ändra")), ...innehall, ...utfarda(sida, f)];
+  if (!f.nummer) return [...huvud(el("a", { class: "knapp", href: `${har}?andra` }, "Ändra")), ...innehall,
+    ...utfarda(sida, f, saknas(foretaget, kund))];
   if (f.krediterar_id) return [...huvud(), ...innehall];
   return [...huvud(), ...innehall,
     ...(kvar.has(f.id) ? await betala(sida, f, kvar.get(f.id)) : []), ...kreditera(sida, f, rader, foretaget)];
 }
 
-function utfarda({ foretag, adress, gaTill }, f) {
+function utfarda({ foretag, adress, farAdministrera, gaTill }, f, brister) {
   const fel = el("p", { class: "fel", role: "alert" });
   return [
     el("h2", {}, "Utfärda fakturan"),
     el("p", {}, "Då får den ett nummer och kan inte längre ändras. Skicka sedan PDF-filen till kunden."),
+    brister.length > 0 && el("p", { class: "obs" }, `Det här saknas på fakturan: ${brister.join(", ")}. Fyll i det först, om inte fakturan får vara förenklad. `,
+      farAdministrera && el("a", { href: `#/${foretag.id}/foretag` }, "Företagets uppgifter"), farAdministrera && " ",
+      el("a", { href: `#/${foretag.id}/kunder/${f.kund_id}` }, "Kundens uppgifter")),
     ...medGranskning({
       foretag, kommando: "utfarda_faktura", rubrik: "Så här blir fakturan", knapp: "Utfärda",
       faltlista: [falt("Fakturadatum", "datum", { type: "date", required: true, value: idag() })],

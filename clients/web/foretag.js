@@ -1,0 +1,59 @@
+import { hamta, utfor } from "./api.js";
+import { el, falt, formular } from "./dom.js";
+
+/** Det som fakturan behöver men som inte är ifyllt. Den kan utfärdas ändå, eftersom små fakturor får vara enklare. */
+export function saknas(f, kund) {
+  const adress = (p) => p.adress && p.ort;
+  return [
+    ["företagets adress", adress(f)],
+    ["organisationsnummer", f.orgnr],
+    ["momsregistreringsnummer", !f.momsregistrerad || f.momsregnr],
+    ["bankgiro eller något annat sätt att betala", f.bankgiro || f.plusgiro || f.iban || f.swish],
+    ["kundens adress", adress(kund)],
+  ].filter(([, finns]) => !finns).map(([namn]) => namn);
+}
+
+export async function foretaget({ foretag, farAdministrera, bytNamn }) {
+  const f = await hamta(`/companies/${foretag.id}`);
+  const rubrik = el("h1", {}, "Företaget");
+  if (!farAdministrera) {
+    const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
+    return [rubrik, el("dl", {}, uppgift("Namn", f.namn), uppgift("Organisationsnummer", f.orgnr),
+      uppgift("Momsregistreringsnummer", f.momsregnr),
+      uppgift("Adress", [f.adress, `${f.postnr} ${f.ort}`.trim()].filter(Boolean).join(", ")),
+      uppgift("E-post", f.epost), uppgift("Telefon", f.telefon), uppgift("Bankgiro", f.bankgiro),
+      uppgift("Plusgiro", f.plusgiro), uppgift("IBAN", f.iban), uppgift("Swish", f.swish)),
+    el("p", {}, "Bara en administratör kan ändra uppgifterna.")];
+  }
+
+  const sparat = el("p", { role: "status" });
+  const form = formular("Spara", [
+    falt("Namn", "namn", { required: true, value: f.namn }),
+    el("div", { class: "faltrad" },
+      falt("Organisationsnummer", "orgnr", { value: f.orgnr }, f.form === "enskild" && "För enskild firma är det ditt personnummer"),
+      f.momsregistrerad && falt("Momsregistreringsnummer", "momsregnr", { value: f.momsregnr },
+        "Börjar med SE och har tolv siffror. Det måste stå på fakturan.")),
+    el("div", { class: "val" }, el("label", {}, el("input", { type: "checkbox", name: "f_skatt", checked: f.f_skatt }),
+      "Företaget är godkänt för F-skatt")),
+    el("h2", {}, "Adress"),
+    falt("Adress", "adress", { value: f.adress }),
+    el("div", { class: "faltrad" }, falt("Postnummer", "postnr", { value: f.postnr }), falt("Ort", "ort", { value: f.ort })),
+    f.form !== "enskild" && falt("Säte", "sate", { value: f.sate }, "Kommunen där styrelsen har sitt säte"),
+    el("div", { class: "faltrad" }, falt("E-post", "epost", { type: "email", value: f.epost }),
+      falt("Telefon", "telefon", { type: "tel", value: f.telefon })),
+    el("h2", {}, "Så här betalar kunderna"),
+    el("div", { class: "faltrad" }, falt("Bankgiro", "bankgiro", { value: f.bankgiro }),
+      falt("Plusgiro", "plusgiro", { value: f.plusgiro })),
+    el("div", { class: "faltrad" }, falt("IBAN", "iban", { value: f.iban }, "För kunder i andra länder"),
+      falt("Swish", "swish", { value: f.swish }, "Fakturan får en QR-kod som kunden kan skanna")),
+    falt("Betalningsvillkor i dagar", "villkor", { type: "number", min: 0, required: true, value: f.betalningsvillkor }),
+  ].filter(Boolean), async (data) => {
+    const { villkor, f_skatt, ...uppgifter } = Object.fromEntries(data);
+    const nu = await utfor(foretag.id, "uppdatera_foretag", {
+      ...uppgifter, f_skatt: f_skatt !== undefined, betalningsvillkor: Number(villkor) });
+    bytNamn(nu.namn);
+    sparat.textContent = "Uppgifterna är sparade.";
+  });
+  form.addEventListener("input", () => { sparat.textContent = ""; });
+  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."), form, sparat];
+}

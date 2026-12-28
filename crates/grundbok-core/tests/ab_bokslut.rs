@@ -195,3 +195,34 @@ async fn genomgangen_och_protokollet() {
     tjanst::ratta(&m.db, &m.ctx, v.verifikation.id, None, None, None).await.unwrap();
     assert_eq!(protokoll().await.datum, None);
 }
+
+#[tokio::test]
+async fn k2_not3_medelantal_anstallda() {
+    let m = miljo().await;
+    let ar = m.bokfor(2024, &[(1910, 50_000_000), (3004, -50_000_000)]).await;
+    // Utan lönekostnader: medelantalet blir 0 utan schablonformulering
+    let k2 = grundbok_core::k2_ab::berakna(&m.db, &ar).await.unwrap();
+    assert_eq!((k2.har_lonekostnader, k2.medelantal_anstallda), (false, Some(0)));
+    assert!(k2.noter[2].contains("0") && !k2.noter[2].contains("om inte annat"), "{}", k2.noter[2]);
+
+    // Med bokförda lönekostnader (7010): måste anges vid upprättande av årsredovisning
+    m.bokfor(2024, &[(7010, 10_000_000), (1910, -10_000_000)]).await;
+    let k2_lon = grundbok_core::k2_ab::berakna(&m.db, &ar).await.unwrap();
+    assert_eq!((k2_lon.har_lonekostnader, k2_lon.medelantal_anstallda), (true, None));
+
+    bokslut::arsavslut(&m.db, &m.ctx, ar.id).await.unwrap();
+    let ar = m.ar(ar.id).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = grundbok_core::FileStore::new(dir.path()).unwrap();
+    let fel = grundbok_core::arsbokslut::uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(fel.contains("medelantal_anstallda"), "{fel}");
+
+    let sparat = grundbok_core::arsbokslut::uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, Some(2))
+        .await
+        .unwrap();
+    let pdf = String::from_utf8_lossy(&store.read_verified(&sparat.pdf, Some(&sparat.pdf_sha256)).unwrap()).into_owned();
+    assert!(pdf.contains("uppg\\345tt till 2") || pdf.contains("uppgått till 2") || pdf.contains("till 2"), "{pdf}");
+}

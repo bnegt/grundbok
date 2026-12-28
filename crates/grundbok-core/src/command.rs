@@ -365,6 +365,8 @@ pub enum Command {
         ar_id: i64,
         #[serde(default)]
         upplysningar: Option<crate::arsbokslut::UpplysningarK1>,
+        #[serde(default)]
+        medelantal_anstallda: Option<u32>,
     },
     UndertecknaArsbokslut {
         arsbokslut_id: i64,
@@ -1284,11 +1286,19 @@ async fn kor(
                 None => Value::Null,
             }
         }
-        Command::UpprattaArsbokslut { ar_id, upplysningar } => {
+        Command::UpprattaArsbokslut { ar_id, upplysningar, medelantal_anstallda } => {
             let store = store.ok_or_else(|| Fel::regel("uppratta_arsbokslut kräver tillgång till fillagringen"))?;
             let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
             serde_json::to_value(
-                Box::pin(crate::arsbokslut::uppratta(db, store, ctx, &ar, upplysningar.as_ref())).await?,
+                Box::pin(crate::arsbokslut::uppratta_med_anstallda(
+                    db,
+                    store,
+                    ctx,
+                    &ar,
+                    upplysningar.as_ref(),
+                    medelantal_anstallda,
+                ))
+                .await?,
             )?
         }
         Command::UndertecknaArsbokslut { arsbokslut_id, underlag_id } => {

@@ -244,6 +244,18 @@ pub async fn uppratta(
     ar: &Rakenskapsar,
     upplysningar: Option<&UpplysningarK1>,
 ) -> Result<SparatArsbokslut> {
+    uppratta_med_anstallda(db, store, ctx, ar, upplysningar, None).await
+}
+
+/// Som [`uppratta`], men tar även `medelantal_anstallda` för Not 3 i K2-årsredovisning (AB).
+pub async fn uppratta_med_anstallda(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    upplysningar: Option<&UpplysningarK1>,
+    medelantal_anstallda: Option<u32>,
+) -> Result<SparatArsbokslut> {
     if ar.foretag_id != ctx.id() {
         return Err(Fel::saknas("Räkenskapsåret finns inte"));
     }
@@ -261,11 +273,19 @@ pub async fn uppratta(
             if upplysningar.is_some() {
                 return Err(Fel::regel("Upplysningarna U1–U4 hör till förenklat årsbokslut, inte till årsredovisning"));
             }
-            let k2 = k2_ab::berakna(db, ar).await?;
+            let k2 = k2_ab::berakna_med_anstallda(db, ar, medelantal_anstallda).await?;
+            if k2.medelantal_anstallda.is_none() {
+                return Err(Fel::regel(
+                    "Det finns bokförda lönekostnader under året. Ange medelantal_anstallda för Not 3 i årsredovisningen (ÅRL 5 kap. 20 §).",
+                ));
+            }
             let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
             ("arsredovisning", serde_json::to_string(&k2)?, bytes)
         }
         Bolagsform::Enskild => {
+            if medelantal_anstallda.is_some() {
+                return Err(Fel::regel("medelantal_anstallda gäller bara K2-årsredovisning för aktiebolag"));
+            }
             let mut k1 = berakna(db, ar).await?;
             if !k1.fel.is_empty() {
                 return Err(Fel::regel(k1.fel.join(" ")));
@@ -277,6 +297,9 @@ pub async fn uppratta(
             ("forenklat", serde_json::to_string(&k1)?, bytes)
         }
         Bolagsform::Hb | Bolagsform::Kb => {
+            if medelantal_anstallda.is_some() {
+                return Err(Fel::regel("medelantal_anstallda gäller bara K2-årsredovisning för aktiebolag"));
+            }
             let mut k1 = berakna(db, ar).await?;
             // Konton som inte ryms skulle annars bara saknas i bokslutet
             if !k1.fel.is_empty() {

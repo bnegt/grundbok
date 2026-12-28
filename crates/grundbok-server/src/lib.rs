@@ -1419,16 +1419,22 @@ async fn sparat_arsbokslut_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[derive(Deserialize)]
+struct K2Query {
+    ar_id: Option<i64>,
+    medelantal_anstallda: Option<u32>,
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2", responses((status = 200)))]
 async fn k2_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     Ok(Json(serde_json::to_value(k2).map_err(Fel::Json)?))
 }
 
@@ -1437,11 +1443,11 @@ async fn k2_pdf_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
     Ok((
         [

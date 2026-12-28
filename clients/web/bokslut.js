@@ -105,10 +105,17 @@ async function avslutat(s) {
         igen();
       }),
       el("details", { open: sparade.length === 0 }, el("summary", {}, sparade.length > 0 ? "Gör en ny version" : `Skapa ${namn}`),
-        formular("Spara som PDF", bolag ? [] : [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
-          UPPLYSNINGAR.map(([id, text]) => el("div", { class: "falt" }, el("label", { for: `uppl-${id}` }, text), el("textarea", { id: `uppl-${id}`, name: id, rows: 2 })))],
+        formular("Spara som PDF", bolag
+          ? [falt("Medelantal anställda", "medelantal_anstallda", { type: "number", min: 0, step: 1 },
+            "Lämna tomt om bolaget inte haft några lönekostnader under året.")]
+          : [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
+            UPPLYSNINGAR.map(([id, text]) => el("div", { class: "falt" }, el("label", { for: `uppl-${id}` }, text), el("textarea", { id: `uppl-${id}`, name: id, rows: 2 })))],
         async (data) => {
-          await utfor(foretag.id, "uppratta_arsbokslut", { ar_id: ar.id, ...(!bolag && { upplysningar: Object.fromEntries(data) }) });
+          const anstallda = data.get("medelantal_anstallda")?.trim();
+          await utfor(foretag.id, "uppratta_arsbokslut", {
+            ar_id: ar.id,
+            ...(bolag ? anstallda && { medelantal_anstallda: Number(anstallda) } : { upplysningar: Object.fromEntries(data) }),
+          });
           igen();
         })),
     ] : []),

@@ -52,6 +52,10 @@ pub struct K2Arsredovisning {
     pub summa_tillgangar_kr: i64,
     pub summa_ek_skulder_kr: i64,
     pub arets_resultat_kr: i64,
+    #[serde(default)]
+    pub medelantal_anstallda: Option<u32>,
+    #[serde(default)]
+    pub har_lonekostnader: bool,
     pub noter: Vec<String>,
 }
 
@@ -104,6 +108,16 @@ async fn berakna_flerarsrad(db: &Db, ar: &Rakenskapsar) -> Result<FlerarsRad> {
 
 /// Sammanställer komplett K2-årsredovisning för ett aktiebolags räkenskapsår.
 pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<K2Arsredovisning> {
+    berakna_med_anstallda(db, ar, None).await
+}
+
+/// Sammanställer K2-årsredovisning för ett aktiebolag med angivet medelantal anställda (ÅRL 5 kap. 20 §).
+/// Utelämnas antalet sätts det automatiskt till 0 om inga löner bokförts på 7000–7399.
+pub async fn berakna_med_anstallda(
+    db: &Db,
+    ar: &Rakenskapsar,
+    medelantal_anstallda: Option<u32>,
+) -> Result<K2Arsredovisning> {
     let f = hamta_foretag(db, ar.foretag_id).await?;
     if f.bolagsform() != Bolagsform::Ab {
         return Err(Fel::regel("K2-årsredovisning för aktiebolag gäller bara bolagsform 'ab'"));
@@ -139,10 +153,23 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<K2Arsredovisning> {
     let summa_tillg: i64 = ink.tillgangar.iter().map(|p| p.kronor).sum();
     let summa_ek_skuld: i64 = ink.eget_kapital_och_skulder.iter().map(|p| p.kronor).sum();
 
+    let ror = tjanst::rorelser(db, ar.id, None, None, true).await?;
+    let har_lonekostnader = ror.iter().any(|(&k, v)| (7000..=7399).contains(&k) && !v.is_zero());
+    let anstallda = match medelantal_anstallda {
+        Some(n) => Some(n),
+        None if !har_lonekostnader => Some(0),
+        None => None,
+    };
+    let not3 = match anstallda {
+        Some(0) => "Not 3 Anställda: Bolaget har inte haft några anställda under räkenskapsåret (medelantalet anställda: 0).".to_string(),
+        Some(n) => format!("Not 3 Anställda: Medelantalet anställda har under räkenskapsåret uppgått till {n}."),
+        None => "Not 3 Anställda: Medelantalet anställda ska anges (lönekostnader har bokförts under året).".to_string(),
+    };
+
     let noter = vec![
         "Not 1 Redovisningsprinciper: Årsredovisningen är upprättad i enlighet med årsredovisningslagen och BFNAR 2016:10 Årsredovisning i mindre företag (K2).".to_string(),
         "Not 2 Materiella anläggningstillgångar: Skrivs av systematiskt över bedömd nyttjandeperiod. Skillnad mellan planenlig och skattemässig avskrivning redovisas som överavskrivning.".to_string(),
-        "Not 3 Anställda: Medelantalet anställda har uppgått till 0 om inte annat bokförts på lönekonton.".to_string(),
+        not3,
     ];
 
     Ok(K2Arsredovisning {
@@ -173,6 +200,8 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<K2Arsredovisning> {
         summa_tillgangar_kr: summa_tillg,
         summa_ek_skulder_kr: summa_ek_skuld,
         arets_resultat_kr: arets_res_kr,
+        medelantal_anstallda: anstallda,
+        har_lonekostnader,
         noter,
     })
 }

@@ -362,6 +362,7 @@ impl Miljo {
         self.kor(&c, "ab_bokfor_vinstdisposition", json!({ "stamma_datum": "2025-05-01", "utdelning": 0 })).await;
         let nasta = self.ar(&c, 2025).await;
         self.kor(&c, "ab_aterfor_periodiseringsfond", json!({ "ar_id": nasta, "belopp": 500_000 })).await;
+        self.kor(&c, "andra_rakenskapsar_slut", json!({ "ar_id": nasta, "slut": "2026-04-30" })).await;
 
         let hb = self.foretag(Bolagsform::Hb, Metod::Faktura, false).await;
         self.kor(&hb, "lagg_till_delagare", json!({ "plats": 1, "namn": "Delägaren", "slag": "person", "andel_t": 1, "andel_n": 2 })).await;

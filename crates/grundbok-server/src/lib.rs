@@ -429,7 +429,11 @@ async fn local_origin_guard(
                 u.scheme_str() == Some("https") && u.host().is_some_and(|h| ar_servernamn(&state, h))
             })
         };
-        if !req.headers().get_all(header::ORIGIN).iter().all(|o| ar_lokalt_ursprung(o) || fran_servern(o)) {
+        let ar_plugin_vag = req.uri().path().starts_with("/plugin/");
+        let tillaten_origin = |o: &HeaderValue| {
+            ar_lokalt_ursprung(o) || fran_servern(o) || (ar_plugin_vag && o.as_bytes() == b"null")
+        };
+        if !req.headers().get_all(header::ORIGIN).iter().all(tillaten_origin) {
             return nekad("Otillåten Origin mot lokal Grundbok-tjänst");
         }
         // Vid DNS-rebinding pekar ett främmande namn på den här datorn. Då avslöjar Host-namnet det.
@@ -1197,7 +1201,7 @@ async fn med_logg<T>(state: &AppState, foretag_id: Option<i64>, actor: &Actor, k
 /// Middleware: sparar nekade anrop i händelseloggen, även från okända. Nyckeln sparas aldrig.
 async fn logga_nekade(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let huvuden = req.headers().clone();
-    let anrop = format!("{} {}", req.method(), req.uri().path());
+    let anrop = format!("{} {}", req.method(), logg::maska_sokvag(req.uri().path()));
     let kalla = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
     let svar = next.run(req).await;
     let status = svar.status();
@@ -3509,6 +3513,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/plugins/{namn}/activate", post(aktivera_plugin_ep))
         .route("/api/v1/companies/{company_id}/plugins/{namn}/deactivate", post(stang_av_plugin_ep))
         .route("/api/v1/companies/{company_id}/plugins/{namn}/session", post(skapa_plugin_session_ep))
+        .route("/plugin/{namn}/{biljett}", axum::routing::any(plugin::proxy::proxy_rot_ep))
+        .route("/plugin/{namn}/{biljett}/{*rest}", axum::routing::any(plugin::proxy::proxy_sokvag_ep))
         .route("/api/v1/companies/{company_id}/webhooks", post(skapa_webhook_ep))
         .route(
             "/api/v1/companies/{company_id}/modules",

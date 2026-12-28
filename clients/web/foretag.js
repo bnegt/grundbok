@@ -6,6 +6,7 @@ import { exportera } from "./export.js";
 import { medlemmar } from "./medlemmar.js";
 import { nycklar } from "./nycklar.js";
 import { fakturamall } from "./mall.js";
+import { pluginHantering } from "./plugin.js";
 import { el, falt, formular, idag, lista } from "./dom.js";
 
 /** Det som fakturan behöver men som inte är ifyllt. Den kan utfärdas ändå, eftersom små fakturor får vara enklare. */
@@ -65,6 +66,7 @@ export function foretaget(sida) {
   if (sida.del === "export") return exportera(sida);
   if (sida.del === "nycklar") return nycklar(sida);
   if (sida.del === "anvandare") return medlemmar(sida);
+  if (sida.del === "plugin") return pluginHantering(sida);
   return sida.del === "mall" ? fakturamall(sida) : uppgifterna(sida);
 }
 
@@ -77,7 +79,8 @@ async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }
     farAdministrera && el("p", {}, el("a", { href: `${adress}/bankkonton` }, "Bankkonton")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/ai` }, "AI och kvittoavläsning")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/anvandare` }, "Användare och vad de får göra")),
-    farAdministrera && el("p", {}, el("a", { href: `${adress}/nycklar` }, "API-nycklar för andra program"))];
+    farAdministrera && el("p", {}, el("a", { href: `${adress}/nycklar` }, "API-nycklar för andra program")),
+    el("p", {}, el("a", { href: `${adress}/plugin` }, "Plugin"))];
   if (!farAdministrera) {
     const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
     return [...rubrik, el("dl", {}, uppgift("Namn", f.namn), uppgift("Organisationsnummer", f.orgnr),

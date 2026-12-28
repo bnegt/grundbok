@@ -44,9 +44,29 @@ pub(crate) fn internt_fel(fel: &Fel) -> Response {
     svar
 }
 
+/// Maskar pluginbiljetter i sökvägar (`/plugin/<namn>/<biljett>/…` -> `/plugin/<namn>/***/…`)
+/// så att hemliga biljetter aldrig hamnar i server- eller händelseloggen.
+pub fn maska_sokvag(sokvag: &str) -> String {
+    let Some(efter) = sokvag.strip_prefix("/plugin/") else {
+        return sokvag.to_owned();
+    };
+    let mut delar = efter.splitn(3, '/');
+    let Some(namn) = delar.next() else {
+        return sokvag.to_owned();
+    };
+    let Some(_) = delar.next() else {
+        return sokvag.to_owned();
+    };
+    match delar.next() {
+        Some(rest) if !rest.is_empty() => format!("/plugin/{namn}/***/{rest}"),
+        Some(_) => format!("/plugin/{namn}/***/"),
+        None => format!("/plugin/{namn}/***"),
+    }
+}
+
 /// Middleware: en rad per anrop med metod, sökväg, status och tid.
 pub(crate) async fn logga_anrop(req: Request, next: Next) -> Response {
-    let (metod, sokvag) = (req.method().clone(), req.uri().path().to_owned());
+    let (metod, sokvag) = (req.method().clone(), maska_sokvag(req.uri().path()));
     let start = Instant::now();
     let svar = next.run(req).await;
     let (status, ms) = (svar.status().as_u16(), start.elapsed().as_millis() as u64);

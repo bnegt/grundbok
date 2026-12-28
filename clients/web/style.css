@@ -91,7 +91,7 @@ a.kort:hover { border-color: var(--accent); }
 tbody th a { color: inherit; }
 caption.konto { color: var(--text); font-weight: 600; }
 
-.knappar { display: flex; flex-wrap: wrap; gap: .5rem; }
+.knappar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
 .rulla select { min-width: 5.5rem; }
 .rulla input.bred { min-width: 14rem; }
 details { margin-top: 1.5rem; }

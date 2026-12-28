@@ -1633,7 +1633,16 @@ struct RadMedNetto {
 #[derive(Serialize)]
 struct DokumentDetalj {
     dokument: Dokument,
-    rader: Vec<DokumentRad>,
+    rader: Vec<DokumentradMedNetto>,
+    summor: FakturaSummor,
+}
+
+#[derive(Serialize)]
+struct DokumentradMedNetto {
+    #[serde(flatten)]
+    rad: DokumentRad,
+    /// Radens belopp utan moms
+    netto_ore: Ore,
 }
 
 #[derive(Deserialize)]
@@ -1797,7 +1806,11 @@ async fn hamta_dokument_ep(
             .fetch_all(state.db.pool())
             .await
             .map_err(Fel::Databas)?;
-    Ok(Json(DokumentDetalj { dokument, rader }))
+    let som_faktura: Vec<FakturaRad> = rader.iter().map(DokumentRad::som_fakturarad).collect();
+    let summor = faktura::fakturasummor(&som_faktura);
+    let rader =
+        rader.into_iter().zip(&som_faktura).map(|(rad, f)| DokumentradMedNetto { rad, netto_ore: f.netto() }).collect();
+    Ok(Json(DokumentDetalj { dokument, rader, summor }))
 }
 
 /// En PDF som sparades när dokumentet skickades, till exempel i programmet det flyttades från. Den visas som den är.

@@ -1498,6 +1498,8 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
     let (st, d_det) = get_json(format!("/documents/{offert_id}")).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(d_det["rader"].as_array().unwrap().len(), 1);
+    assert_eq!(d_det["rader"][0]["netto_ore"], 50000);
+    assert_eq!((&d_det["summor"]["moms"], &d_det["summor"]["total"]), (&serde_json::json!(12500), &serde_json::json!(62500)));
 
     let pdf_resp = app
         .clone()

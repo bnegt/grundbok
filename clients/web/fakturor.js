@@ -1,5 +1,5 @@
 import { hamta, utfor } from "./api.js";
-import { el, falt, formular, idag, kr, lista, tillOre, tillTusendelar } from "./dom.js";
+import { el, falt, formular, handling, idag, kr, lista, tillOre, tillTusendelar } from "./dom.js";
 import { saknas } from "./foretag.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 
@@ -56,15 +56,15 @@ async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
 
 const antalstext = (tusendelar) => String(tusendelar / 1000).replace(".", ",");
 
-/** Inmatning av fakturarader. Ger tillbaka rutan och en funktion som läser raderna. */
-function radredigerare(medMoms, rader) {
+/** Inmatning av rader. Ger tillbaka rutan och en funktion som läser raderna. Bara en följesedel får sakna pris. */
+export function radredigerare(medMoms, rader, prisKravs = true) {
   const kropp = el("tbody");
   const las = () => {
     const klara = [...kropp.rows].map((tr) => {
       const [beskrivning, antal, enhet, pris, sats] = [...tr.querySelectorAll("input, select")].map((i) => i.value.trim());
       if (!beskrivning && !pris) return null;
       if (!beskrivning) throw new Error("Skriv vad raden gäller");
-      if (!pris) throw new Error(`Ange ett pris för ”${beskrivning}”`);
+      if (!pris && prisKravs) throw new Error(`Ange ett pris för ”${beskrivning}”`);
       return {
         beskrivning, enhet, antal_tusendelar: tillTusendelar(antal), apris_ore: tillOre(pris, { negativt: true }),
         momssats: Number(sats ?? 0), extern_artikel_ref: tr.dataset.artikel ?? "",
@@ -159,7 +159,7 @@ async function nyFaktura({ foretag, fraga, adress, farSkriva, gaTill }) {
   })];
 }
 
-function radtabell(rader, summor) {
+export function radtabell(rader, summor) {
   const summa = (namn, ore, klass) => el("tr", { class: klass }, el("th", { scope: "row", colspan: 4 }, namn), el("td", { class: "tal" }, kr(ore)));
   const kolumner = ["Beskrivning", "Antal", "Pris", "Moms", "Belopp"];
   return el("div", { class: "rulla" }, el("table", {},
@@ -216,6 +216,10 @@ async function visaFaktura(sida) {
     ...utfarda(sida, f, saknas(foretaget, kund))];
   if (f.krediterar_id) return [...huvud(), ...innehall];
   return [...huvud(), ...innehall,
+    handling("Gör en följesedel", async () => {
+      const d = await utfor(foretag.id, "gor_foljesedel", { faktura_id: f.id });
+      gaTill(`#/${foretag.id}/offerter/${d.id}`);
+    }),
     ...(kvar.has(f.id) ? await betala(sida, f, kvar.get(f.id)) : []), ...kreditera(sida, f, rader, foretaget)];
 }
 

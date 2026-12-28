@@ -75,10 +75,13 @@ async function importera({ foretag, adress, farSkriva }) {
   async function granska(kalla, kolumner) {
     const svar = await skicka(`/companies/${foretag.id}/bank/import/preview`, {
       format: kalla.format, innehall: kalla.innehall, konto: kalla.konto, kolumner });
-    const { fil, rader, olasta, varningar } = svar;
+    const { fil, rader, olasta, varningar, foreslaget_konto: foreslaget } = svar;
     const rutor = rader.map((r) => el("input", { type: "checkbox", value: r.rad, checked: !r.finns && !r.liknar, disabled: r.finns,
       "aria-label": `Lägg in ${r.datum} ${r.text}` }));
-    const spara = rader.some((r) => !r.finns) && formular("Lägg in valda rader", [], async () => {
+    const bekrafta = varningar.length > 0 && el("div", { class: "val" },
+      el("label", {}, el("input", { type: "checkbox", name: "bekrafta", required: true }),
+        "Jag har kontrollerat varningarna och vill lägga in raderna ändå"));
+    const spara = rader.some((r) => !r.finns) && formular("Lägg in valda rader", [bekrafta].filter(Boolean), async () => {
       const valda = rutor.filter((r) => r.checked).map((r) => Number(r.value));
       const { nya, dubbletter } = await skicka(`/companies/${foretag.id}/bank/import`, { ...kalla, valda, ...(fil && {
         delimiter: fil.avgransare, rubrikrad: fil.rubrikrad, datum_col: fil.kolumner.datum, text_col: fil.kolumner.text,
@@ -89,10 +92,15 @@ async function importera({ foretag, adress, farSkriva }) {
     });
     const finns = rader.filter((r) => r.finns).length;
     const troliga = rader.filter((r) => !r.finns && r.liknar).length;
+    const bytKonto = foreslaget && el("p", {}, el("button", { type: "button", class: "knapp", onclick: () => {
+      form.querySelector("[name=konto]").value = String(foreslaget);
+      granska({ ...kalla, konto: foreslaget }, kolumner);
+    } }, `Byt till bankkonto ${foreslaget}`));
     granskning.replaceChildren(...[
-      el("h2", { tabindex: -1 }, `${antalRader(rader.length)} hittades`),
+      el("h2", { tabindex: -1 }, `${antalRader(rader.length)} hittades (konto ${kalla.konto})`),
       fil && kolumnval(fil, (nya) => granska(kalla, nya)),
       ...varningar.map((v) => el("p", { class: "obs" }, v)),
+      bytKonto,
       finns > 0 && el("p", {}, `${antalRader(finns)} är redan inlagda och hoppas över.`),
       troliga > 0 && el("p", { class: "obs" },
         `${antalRader(troliga)} liknar redan inlagda rader (samma datum och belopp) och är inte förvalda. Kryssa i om det är en ny händelse.`),

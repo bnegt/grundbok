@@ -75,6 +75,60 @@ pub fn fordela_hb(delagare: &[Delagare], belopp: Ore) -> BTreeMap<u8, Ore> {
     resultat
 }
 
+/// Gränsen för kontantmetoden (5 kap. 2 § BFL) och förenklat årsbokslut (6 kap. 3 § BFL): 3 000 000 kr.
+pub const TRE_MILJONER_ORE: i64 = 300_000_000;
+
+/// Nettoomsättning (kontogrupp 30–37, exkl. årsavslut) för ett räkenskapsår.
+/// Intäkter bokförs i kredit (negativt), så nettoomsättningen returneras som ett positivt belopp.
+pub(crate) async fn nettoomsattning_conn(conn: &mut SqliteConnection, ar_id: i64) -> Result<Ore> {
+    let (summa,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(-r.ore), 0) FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id BETWEEN 3000 AND 3799",
+    )
+    .bind(ar_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(Ore(summa))
+}
+
+/// Nettoomsättning (kontogrupp 30–37) för ett räkenskapsår.
+pub async fn nettoomsattning(db: &Db, ar_id: i64) -> Result<Ore> {
+    let mut conn = db.pool().acquire().await?;
+    nettoomsattning_conn(&mut conn, ar_id).await
+}
+
+/// Varningar inför årsavslutet som inte stoppar stängningen men bör kontrolleras mot BFL,
+/// t.ex. om nettoomsättningen överstiger 3 miljoner kronor.
+pub async fn arsavslut_varningar(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Vec<String>> {
+    let foretag = hamta_foretag(db, foretag_id).await?;
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(foretag_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    let oms = nettoomsattning(db, ar.id).await?;
+    let mut varningar = Vec::new();
+    if oms.raw() > TRE_MILJONER_ORE {
+        if foretag.metod == "kontant" {
+            varningar.push(format!(
+                "Årets nettoomsättning ({} kr) överstiger 3 000 000 kr. Kontantmetoden får bara användas när \
+                 nettoomsättningen normalt uppgår till högst 3 miljoner kronor (5 kap. 2 § BFL).",
+                oms.kr()
+            ));
+        }
+        if foretag.bolagsform() == Bolagsform::Enskild {
+            varningar.push(format!(
+                "Årets nettoomsättning ({} kr) överstiger 3 000 000 kr. Förenklat årsbokslut (K1) får bara \
+                 upprättas när nettoomsättningen normalt uppgår till högst 3 miljoner kronor (6 kap. 3 § BFL).",
+                oms.kr()
+            ));
+        }
+    }
+    Ok(varningar)
+}
+
 /// Sista dagen i årets sista momsperiod. Kvartal följer kalendern, så vid brutet räkenskapsår kan årets
 /// sista månader höra till ett kvartal som redovisas först nästa år.
 fn sista_momsdag(momsperiod: &str, ar_slut: NaiveDate) -> NaiveDate {

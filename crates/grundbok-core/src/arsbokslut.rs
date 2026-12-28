@@ -49,6 +49,8 @@ pub struct ForenklatArsbokslut {
     pub konton: BTreeMap<String, Vec<K1KontoPost>>,
     pub fel: Vec<String>,
     #[serde(default)]
+    pub varningar: Vec<String>,
+    #[serde(default)]
     pub upplysningar: UpplysningarK1,
 }
 
@@ -248,11 +250,22 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<ForenklatArsbokslut> 
 
     konton.retain(|_, v| !v.is_empty());
 
+    let mut varningar = Vec::new();
+    let oms = crate::bokslut::nettoomsattning(db, ar.id).await?;
+    if oms.raw() > crate::bokslut::TRE_MILJONER_ORE {
+        varningar.push(format!(
+            "Årets nettoomsättning ({} kr) överstiger 3 000 000 kr. Förenklat årsbokslut (K1) får bara \
+             upprättas när nettoomsättningen normalt uppgår till högst 3 miljoner kronor (6 kap. 3 § BFL).",
+            oms.kr()
+        ));
+    }
+
     Ok(ForenklatArsbokslut {
         ar: ar.etikett(),
         rutor,
         konton,
         fel,
+        varningar,
         upplysningar: UpplysningarK1::default(),
     })
 }
@@ -298,6 +311,18 @@ pub async fn uppratta(
     ar: &Rakenskapsar,
     upplysningar: Option<&UpplysningarK1>,
 ) -> Result<SparatArsbokslut> {
+    uppratta_med_anstallda(db, store, ctx, ar, upplysningar, None).await
+}
+
+/// Som [`uppratta`], men tar även `medelantal_anstallda` för Not 3 i K2-årsredovisning (AB).
+pub async fn uppratta_med_anstallda(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    ar: &Rakenskapsar,
+    upplysningar: Option<&UpplysningarK1>,
+    medelantal_anstallda: Option<u32>,
+) -> Result<SparatArsbokslut> {
     if ar.foretag_id != ctx.id() {
         return Err(Fel::saknas("Räkenskapsåret finns inte"));
     }
@@ -315,11 +340,19 @@ pub async fn uppratta(
             if upplysningar.is_some() {
                 return Err(Fel::regel("Upplysningarna U1–U4 hör till förenklat årsbokslut, inte till årsredovisning"));
             }
-            let k2 = k2_ab::berakna(db, ar).await?;
+            let k2 = k2_ab::berakna_med_anstallda(db, ar, medelantal_anstallda).await?;
+            if k2.medelantal_anstallda.is_none() {
+                return Err(Fel::regel(
+                    "Det finns bokförda lönekostnader under året. Ange medelantal_anstallda för Not 3 i årsredovisningen (ÅRL 5 kap. 20 §).",
+                ));
+            }
             let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
             ("arsredovisning", serde_json::to_string(&k2)?, bytes)
         }
         Bolagsform::Enskild => {
+            if medelantal_anstallda.is_some() {
+                return Err(Fel::regel("medelantal_anstallda gäller bara K2-årsredovisning för aktiebolag"));
+            }
             let mut k1 = berakna(db, ar).await?;
             if !k1.fel.is_empty() {
                 return Err(Fel::regel(k1.fel.join(" ")));
@@ -331,6 +364,9 @@ pub async fn uppratta(
             ("forenklat", serde_json::to_string(&k1)?, bytes)
         }
         Bolagsform::Hb | Bolagsform::Kb => {
+            if medelantal_anstallda.is_some() {
+                return Err(Fel::regel("medelantal_anstallda gäller bara K2-årsredovisning för aktiebolag"));
+            }
             if upplysningar.is_some() {
                 return Err(Fel::regel(
                     "Upplysningarna U1–U4 hör till förenklat årsbokslut för enskild firma, inte till handels- eller kommanditbolag",

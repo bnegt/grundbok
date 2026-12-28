@@ -1086,6 +1086,25 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
         )));
     }
 
+    if ny_metod == Metod::Kontant {
+        let senaste_ar: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM rakenskapsar WHERE foretag_id = ? AND stangt = 1 ORDER BY slut DESC LIMIT 1",
+        )
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((ar_id,)) = senaste_ar {
+            let oms = crate::bokslut::nettoomsattning_conn(&mut tx, ar_id).await?;
+            if oms.raw() > crate::bokslut::TRE_MILJONER_ORE {
+                return Err(Fel::regel(format!(
+                    "Nettoomsättningen det senaste avslutade räkenskapsåret ({} kr) överstiger gränsen på \
+                     3 000 000 kr för kontantmetoden (5 kap. 2 § BFL).",
+                    oms.kr()
+                )));
+            }
+        }
+    }
+
     sqlx::query("UPDATE foretag SET metod = ? WHERE id = ?")
         .bind(ny_str)
         .bind(ctx.id())

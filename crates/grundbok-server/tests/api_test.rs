@@ -2648,3 +2648,62 @@ async fn avskrivningen_kan_provkoras_bokforas_och_angras() {
     kor("commands", "angra_avskrivning", serde_json::json!({ "ar_id": ar_id })).await;
     assert!(lage().await["verifikation_id"].is_null());
 }
+
+#[tokio::test]
+async fn grundboksrapport_json_och_pdf_i_registreringsordning() {
+    let (app, fid, token, _dir) = test_app().await;
+    for (datum, text, belopp) in [("2025-05-10", "Första", 10_000), ("2025-05-02", "Andra", 25_000)] {
+        let ver = serde_json::json!({
+            "datum": datum, "text": text, "motpart": "Motpart AB",
+            "rader": [{ "konto": 1930, "ore": belopp }, { "konto": 3001, "ore": -belopp }]
+        });
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/companies/{fid}/vouchers"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-actor-id", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ver.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/journal"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let gb: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!((&gb["antal"], &gb["summa_debet"], &gb["summa_kredit"]), (&serde_json::json!(2), &serde_json::json!(35_000), &serde_json::json!(35_000)));
+    // Registreringsordning: A1 före A2 även om A2 har ett tidigare affärshändelsedatum
+    assert_eq!(gb["poster"][0]["text"], "Första");
+    assert_eq!(gb["poster"][1]["text"], "Andra");
+
+    let pdf_r = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/reports/journal/pdf"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_r.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(pdf_r.into_body(), 1024 * 1024).await.unwrap();
+    assert!(bytes.starts_with(b"%PDF-1.4"));
+}

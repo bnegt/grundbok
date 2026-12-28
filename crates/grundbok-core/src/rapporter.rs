@@ -58,6 +58,42 @@ pub struct HuvudbokKonto {
     pub poster: Vec<HuvudbokPost>,
 }
 
+/// En bokföringsrad i grundboken.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrundbokRad {
+    pub konto: u16,
+    pub namn: String,
+    pub ore: Ore,
+}
+
+/// En verifikation i registreringsordning (5 kap. 1 § BFL).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrundbokPost {
+    pub verifikation_id: i64,
+    pub nr: String,
+    pub datum: String,
+    pub skapad: String,
+    pub text: String,
+    pub motpart: String,
+    pub hanvisning: String,
+    pub kalla: String,
+    pub rattar_id: Option<i64>,
+    pub omslutning: Ore,
+    pub rader: Vec<GrundbokRad>,
+}
+
+/// Grundbok i registreringsordning för ett räkenskapsår (5 kap. 1 § BFL).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrundbokRapport {
+    pub ar: String,
+    pub start: String,
+    pub slut: String,
+    pub antal: usize,
+    pub summa_debet: Ore,
+    pub summa_kredit: Ore,
+    pub poster: Vec<GrundbokPost>,
+}
+
 /// Resultaträkning för ett räkenskapsår (exkl. årsavslutningsverifikation).
 pub async fn resultatrapport(db: &Db, ar: &Rakenskapsar) -> Result<ResultatRapport> {
     let konton = alla_konton(db, ar.foretag_id).await?;
@@ -199,6 +235,71 @@ pub async fn huvudbok(
         });
     }
     Ok(ut)
+}
+
+/// Grundbok i registreringsordning (5 kap. 1 § BFL) med alla verifikationer, sammanställningsdatum, rader och summor.
+pub async fn grundbok(db: &Db, ar: &Rakenskapsar) -> Result<GrundbokRapport> {
+    let konton = alla_konton(db, ar.foretag_id).await?;
+    let etikett = ar.etikett();
+
+    #[allow(clippy::type_complexity)]
+    let verar: Vec<(i64, String, i64, String, String, String, String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, serie, nummer, datum, skapad, text, motpart, hanvisning, kalla, rattar_id \
+         FROM verifikation WHERE ar_id = ? ORDER BY serie, nummer, id",
+    )
+    .bind(ar.id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let alla_rader: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT r.verifikation_id, r.konto_id, r.ore FROM verifikationrad r \
+         JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? ORDER BY r.verifikation_id, r.id",
+    )
+    .bind(ar.id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let mut rader_per_ver: BTreeMap<i64, Vec<GrundbokRad>> = BTreeMap::new();
+    for (vid, konto_id, ore) in alla_rader {
+        let konto = konto_id as u16;
+        let namn = konton.get(&konto).map(|c| c.namn.clone()).unwrap_or_default();
+        rader_per_ver.entry(vid).or_default().push(GrundbokRad { konto, namn, ore: Ore(ore) });
+    }
+
+    let mut summa_debet = Ore::ZERO;
+    let mut summa_kredit = Ore::ZERO;
+    let mut poster = Vec::with_capacity(verar.len());
+    for (id, serie, nummer, datum, skapad, text, motpart, hanvisning, kalla, rattar_id) in verar {
+        let rader = rader_per_ver.remove(&id).unwrap_or_default();
+        let debet: Ore = rader.iter().filter(|r| r.ore.raw() > 0).map(|r| r.ore).sum();
+        let kredit: Ore = rader.iter().filter(|r| r.ore.raw() < 0).map(|r| -r.ore).sum();
+        summa_debet += debet;
+        summa_kredit += kredit;
+        poster.push(GrundbokPost {
+            verifikation_id: id,
+            nr: format!("{etikett}-{serie}{nummer}"),
+            datum,
+            skapad,
+            text,
+            motpart,
+            hanvisning,
+            kalla,
+            rattar_id,
+            omslutning: debet,
+            rader,
+        });
+    }
+
+    Ok(GrundbokRapport {
+        ar: etikett,
+        start: ar.start.clone(),
+        slut: ar.slut.clone(),
+        antal: poster.len(),
+        summa_debet,
+        summa_kredit,
+        poster,
+    })
 }
 
 /// Momsrapport för godtyckligt datumintervall.

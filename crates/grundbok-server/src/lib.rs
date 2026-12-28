@@ -53,7 +53,7 @@ use grundbok_core::paket;
 use grundbok_core::pdf;
 use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
-use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
+use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
@@ -306,6 +306,8 @@ fn default_version() -> String {
         resultat_ep,
         balans_ep,
         huvudbok_ep,
+        grundbok_ep,
+        grundbok_pdf_ep,
         moms_ep,
         sie4_ep,
         skapa_forslag_ep,
@@ -1290,6 +1292,33 @@ async fn huvudbok_ep(
     Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto).await?))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal", responses((status = 200)))]
+async fn grundbok_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<GrundbokRapport>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(rapporter::grundbok(&state.db, &ar).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal/pdf", responses((status = 200)))]
+async fn grundbok_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let gb = rapporter::grundbok(&state.db, &ar).await?;
+    let bytes = pdf::grundbok_pdf(&foretag, &gb)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/vat", responses((status = 200)))]
 async fn moms_ep(
     State(state): State<Arc<AppState>>,
@@ -1488,16 +1517,22 @@ async fn sparat_arsbokslut_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[derive(Deserialize)]
+struct K2Query {
+    ar_id: Option<i64>,
+    medelantal_anstallda: Option<u32>,
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2", responses((status = 200)))]
 async fn k2_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     Ok(Json(serde_json::to_value(k2).map_err(Fel::Json)?))
 }
 
@@ -1506,11 +1541,11 @@ async fn k2_pdf_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
     Ok((
         [
@@ -2625,10 +2660,12 @@ async fn arsavslut_hinder_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let hinder = grundbok_core::bokslut::arsavslut_hinder(&state.db, ctx.id(), ar.id).await?;
+    let varningar = grundbok_core::bokslut::arsavslut_varningar(&state.db, ctx.id(), ar.id).await?;
     Ok(Json(serde_json::json!({
         "ar_id": ar.id,
         "kan_stangas": hinder.is_empty(),
         "hinder": hinder,
+        "varningar": varningar,
     })))
 }
 
@@ -2746,6 +2783,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/general-ledger", get(huvudbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/journal", get(grundbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
+use crate::ab_bokslut::{self, avsatt_ar, fondkonto, FONDKONTON};
 use crate::db::Db;
 use crate::foretag::{ar_for_tx, hamta_foretag, Rakenskapsar};
 use crate::ink2;
@@ -28,7 +29,7 @@ pub struct AgarskuldPost {
     pub ore: i64,
 }
 
-async fn krav_ab(db: &Db, foretag_id: i64) -> Result<()> {
+pub(crate) async fn krav_ab(db: &Db, foretag_id: i64) -> Result<()> {
     let f = hamta_foretag(db, foretag_id).await?;
     if f.bolagsform() != Bolagsform::Ab {
         return Err(Fel::regel("Den här funktionen gäller bara aktiebolag"));
@@ -48,19 +49,33 @@ pub fn berakna_bolagsskatt(skattemassigt_overskott: Ore) -> Ore {
     Ore(skatt_kr * 100)
 }
 
-/// Bokför beräknad bolagsskatt på balansdagen (8910 debet mot 2512 kredit).
+/// Bokför bolagsskatten på balansdagen (8910 debet mot 2512 kredit). Utan `skatt` räknas den ur INK2.
 pub async fn bokfor_bolagsskatt(
     db: &Db,
     ctx: &ForetagCtx,
     ar: &Rakenskapsar,
-    skatt: Ore,
+    skatt: Option<Ore>,
 ) -> Result<VerifikationMedRader> {
     krav_ab(db, ctx.id()).await?;
-    if skatt.raw() <= 0 {
-        return Err(Fel::regel("Bolagsskatten måste vara större än noll"));
+    let skatt = match skatt {
+        Some(s) if s.raw() <= 0 => return Err(Fel::regel("Bolagsskatten måste vara större än noll")),
+        Some(s) => s,
+        None => {
+            let beraknad = Ore(ink2::berakna(db, ar).await?.beraknad_bolagsskatt_kr * 100);
+            if beraknad.is_zero() {
+                return Err(Fel::regel("Det skattemässiga resultatet ger ingen bolagsskatt att bokföra"));
+            }
+            beraknad
+        }
+    };
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_handelse(ctx, "ab_bokfor_bolagsskatt").await?;
+    if ab_bokslut::skatteverifikation(&mut tx, ar.id).await?.is_some() {
+        return Err(Fel::konflikt("Årets bolagsskatt är redan bokförd. Ta bort den med ab_ta_bort_bolagsskatt för att räkna om."));
     }
-    tjanst::bokfor(
-        db,
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum: ar.slut_date()?,
@@ -76,13 +91,15 @@ pub async fn bokfor_bolagsskatt(
             i_last_period: true,
         },
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(ver)
 }
 
 /// Högsta avsättning till periodiseringsfond i procent av årets överskott (30 kap. 5 § IL).
 pub const PFOND_MAX_PROCENT: i64 = 25;
 
-/// Bokför avsättning till periodiseringsfond (8811 debet mot 2110 kredit). Nekas om årets samlade
+/// Bokför avsättning till periodiseringsfond (8811 debet mot 2120–2129 kredit, efter årets sista siffra). Nekas om årets samlade
 /// avsättning blir högre än 25 % av skattemässigt resultat före avsättning, avrundat nedåt till hela kronor.
 pub async fn bokfor_periodiseringsfond(
     db: &Db,
@@ -127,7 +144,7 @@ pub async fn bokfor_periodiseringsfond(
             kalla: "bokslut".to_string(),
             rader: vec![
                 NyRad { konto: kontoplan::PFOND_AVSATTNING, ore: belopp },
-                NyRad { konto: kontoplan::PERIODISERINGSFOND, ore: -belopp },
+                NyRad { konto: fondkonto(ab_bokslut::slutar(ar)?), ore: -belopp },
             ],
             rattar_id: None,
             i_last_period: true,
@@ -136,55 +153,89 @@ pub async fn bokfor_periodiseringsfond(
     .await
 }
 
-/// Tidigare års periodiseringsfonder som inte har återförts, räknat för `ar` och alla senare år.
+/// Det som har återförts under året, per fondkonto. En vändning räknas bort.
+pub(crate) async fn aterfort(db: &Db, ar_id: i64) -> Result<BTreeMap<u16, Ore>> {
+    let rader: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT r.konto_id, SUM(r.ore) FROM verifikationrad r JOIN verifikation v ON v.id = r.verifikation_id \
+         WHERE v.ar_id = ? AND r.konto_id BETWEEN ? AND ? \
+           AND EXISTS (SELECT 1 FROM verifikationrad x WHERE x.verifikation_id = v.id AND x.konto_id = ?) \
+         GROUP BY r.konto_id",
+    )
+    .bind(ar_id)
+    .bind(i64::from(*FONDKONTON.start()))
+    .bind(i64::from(*FONDKONTON.end()))
+    .bind(i64::from(kontoplan::PFOND_ATERFORING))
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rader.into_iter().map(|(k, o)| (k as u16, Ore(o))).collect())
+}
+
+/// Tidigare års periodiseringsfonder som inte har återförts, per konto, räknat för `ar` och alla senare år.
 ///
 /// Årets egen avsättning räknas inte: den ångras med en rättelse. En återföring av den skulle höja
 /// underlaget, så att mer än 25 % gick att sätta av. Senare år räknas med så att samma fond inte
 /// kan återföras både ett senare år och i efterhand ett tidigare.
-async fn kvar_att_aterfora(db: &Db, ar: &Rakenskapsar) -> Result<Ore> {
+async fn kvar_att_aterfora(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> {
     let aren: Vec<Rakenskapsar> =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? AND start >= ? ORDER BY start")
             .bind(ar.foretag_id)
             .bind(&ar.start)
             .fetch_all(db.pool())
             .await?;
-    let mut minst: Option<Ore> = None;
+    let mut kvar: Option<BTreeMap<u16, Ore>> = None;
     for a in &aren {
-        let fond = -tjanst::ingaende(db, a)
-            .await?
-            .get(&kontoplan::PERIODISERINGSFOND)
-            .copied()
-            .unwrap_or(Ore::ZERO);
-        let aterfort = -tjanst::rorelser(db, a.id, None, None, true)
-            .await?
-            .get(&kontoplan::PFOND_ATERFORING)
-            .copied()
-            .unwrap_or(Ore::ZERO);
-        let kvar = fond - aterfort;
-        minst = Some(minst.map_or(kvar, |m| m.min(kvar)));
+        let ib = tjanst::ingaende(db, a).await?;
+        let aterfort = aterfort(db, a.id).await?;
+        let i_ar = |konto: u16| {
+            let fond = -ib.get(&konto).copied().unwrap_or(Ore::ZERO);
+            fond - aterfort.get(&konto).copied().unwrap_or(Ore::ZERO)
+        };
+        kvar = Some(match kvar {
+            None => ib.range(FONDKONTON).map(|(&k, _)| (k, i_ar(k))).collect(),
+            Some(m) => m.into_iter().map(|(k, minst)| (k, minst.min(i_ar(k)))).collect(),
+        });
     }
-    Ok(minst.unwrap_or(Ore::ZERO).max(Ore::ZERO))
+    let mut kvar = kvar.unwrap_or_default();
+    kvar.retain(|_, o| o.raw() > 0);
+    Ok(kvar)
 }
 
-/// Bokför återföring av periodiseringsfond (2110 debet mot 8819 kredit).
+/// Bokför återföring av periodiseringsfond (2110–2129 debet mot 8819 kredit). Utan `konto` tas de äldsta först.
 /// Nekas om beloppet överstiger det som är kvar från tidigare års avsättningar.
 pub async fn aterfor_periodiseringsfond(
     db: &Db,
     ctx: &ForetagCtx,
     ar: &Rakenskapsar,
     belopp: Ore,
+    konto: Option<u16>,
 ) -> Result<VerifikationMedRader> {
     krav_ab(db, ctx.id()).await?;
     if belopp.raw() <= 0 {
         return Err(Fel::regel("Återföringen måste vara större än noll"));
     }
-    let kvar = kvar_att_aterfora(db, ar).await?;
+    let slutar = ab_bokslut::slutar(ar)?;
+    let mut fonder: Vec<(u16, Ore)> =
+        kvar_att_aterfora(db, ar).await?.into_iter().filter(|(k, _)| konto.is_none_or(|v| v == *k)).collect();
+    // Ingen fond i den ingående balansen kan vara från det här året
+    fonder.sort_by_key(|(k, _)| avsatt_ar(*k, slutar - 1));
+    let kvar: Ore = fonder.iter().map(|(_, o)| *o).sum();
     if belopp > kvar {
+        let var = konto.map_or("2110–2129".to_string(), |k| k.to_string());
         return Err(Fel::regel(format!(
-            "Återföringen är för stor. Det finns {} kr kvar från tidigare års periodiseringsfonder (konto 2110).",
+            "Återföringen är för stor. Det finns {} kr kvar från tidigare års periodiseringsfonder (konto {var}).",
             kvar.kr()
         )));
     }
+    let mut rader = Vec::new();
+    let mut rest = belopp;
+    for (konto, finns) in fonder {
+        let tas = finns.min(rest);
+        if !tas.is_zero() {
+            rader.push(NyRad { konto, ore: tas });
+            rest -= tas;
+        }
+    }
+    rader.push(NyRad { konto: kontoplan::PFOND_ATERFORING, ore: -belopp });
     tjanst::bokfor(
         db,
         ctx,
@@ -194,10 +245,7 @@ pub async fn aterfor_periodiseringsfond(
             motpart: INTERN.to_string(),
             hanvisning: format!("Återföring periodiseringsfond {}", ar.etikett()),
             kalla: "bokslut".to_string(),
-            rader: vec![
-                NyRad { konto: kontoplan::PERIODISERINGSFOND, ore: belopp },
-                NyRad { konto: kontoplan::PFOND_ATERFORING, ore: -belopp },
-            ],
+            rader,
             rattar_id: None,
             i_last_period: true,
         },
@@ -232,6 +280,8 @@ pub async fn bokfor_vinstdisposition(
     stamma_datum: NaiveDate,
     vantat_resultat: Option<Ore>,
     utdelning: Ore,
+    ordforande: &str,
+    justerare: &str,
 ) -> Result<VerifikationMedRader> {
     krav_ab(db, ctx.id()).await?;
     if utdelning.raw() < 0 {
@@ -284,8 +334,12 @@ pub async fn bokfor_vinstdisposition(
             ore: -till_ny_rakning,
         });
     }
-    tjanst::bokfor(
-        db,
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let behandlat = tjanst::foregaende_ar(db, &ar).await?;
+    let mut tx = db.begin_handelse(ctx, "ab_bokfor_vinstdisposition").await?;
+    let ver = tjanst::bokfor_tx(
+        &mut tx,
+        &konton,
         ctx,
         &NyVerifikation {
             datum: stamma_datum,
@@ -298,7 +352,14 @@ pub async fn bokfor_vinstdisposition(
             i_last_period: false,
         },
     )
-    .await
+    .await?;
+    // Sparas på året som stämman behandlade, till protokollet
+    if let Some(a) = behandlat {
+        let stamma = ab_bokslut::stamma(stamma_datum, utdelning, &ver, ordforande, justerare);
+        ab_bokslut::spara_uppgift(&mut tx, a.id, "stamma", Some(stamma)).await?;
+    }
+    tx.commit().await?;
+    Ok(ver)
 }
 
 /// Registrerar ett utlägg, ägarlån eller återbetalning på konto 2893 med per-person-spårning i `agarskuld`.

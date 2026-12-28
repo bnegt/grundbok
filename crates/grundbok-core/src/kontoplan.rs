@@ -40,7 +40,6 @@ pub const AKTIEAGARTILLSKOTT: u16 = 2093;
 pub const OVERKURSFOND: u16 = 2097;
 pub const FOREGAENDE_RESULTAT: u16 = 2098;
 pub const ARETS_RESULTAT_AB: u16 = 2099;
-pub const PERIODISERINGSFOND: u16 = 2110;
 pub const PFOND_AVSATTNING: u16 = 8811;
 pub const PFOND_ATERFORING: u16 = 8819;
 pub const SKATTEFORDRAN: u16 = 1640;
@@ -194,6 +193,16 @@ pub const KONTON: &[KontoDef] = &[
     KontoDef { nummer: 2098, namn: "Vinst eller förlust från föregående år", momskod: "", kategori: "", egen: true },
     KontoDef { nummer: 2099, namn: "Årets resultat", momskod: "", kategori: "", egen: true },
     KontoDef { nummer: 2110, namn: "Periodiseringsfonder", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2120, namn: "Periodiseringsfond, avsatt för år som slutar på 0", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2121, namn: "Periodiseringsfond, avsatt för år som slutar på 1", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2122, namn: "Periodiseringsfond, avsatt för år som slutar på 2", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2123, namn: "Periodiseringsfond, avsatt för år som slutar på 3", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2124, namn: "Periodiseringsfond, avsatt för år som slutar på 4", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2125, namn: "Periodiseringsfond, avsatt för år som slutar på 5", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2126, namn: "Periodiseringsfond, avsatt för år som slutar på 6", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2127, namn: "Periodiseringsfond, avsatt för år som slutar på 7", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2128, namn: "Periodiseringsfond, avsatt för år som slutar på 8", momskod: "", kategori: "", egen: true },
+    KontoDef { nummer: 2129, namn: "Periodiseringsfond, avsatt för år som slutar på 9", momskod: "", kategori: "", egen: true },
     KontoDef { nummer: 2393, namn: "Lån från närstående personer, långfristig del", momskod: "", kategori: "", egen: true },
     KontoDef { nummer: 2510, namn: "Skatteskulder", momskod: "", kategori: "", egen: true },
     KontoDef { nummer: 2512, namn: "Beräknad inkomstskatt", momskod: "", kategori: "", egen: true },

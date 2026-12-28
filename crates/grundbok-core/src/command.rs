@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::angra::{self, Angra};
 use crate::ab;
+use crate::ab_bokslut;
 use crate::ai_providers;
 use crate::avlasning;
 use crate::bank;
@@ -422,7 +423,22 @@ pub enum Command {
     },
     AbBokforBolagsskatt {
         ar_id: i64,
-        skatt: Ore,
+        /// Utan belopp räknas skatten ur INK2
+        skatt: Option<Ore>,
+    },
+    /// Vänder årets bolagsskatt, så att den kan räknas om
+    AbTaBortBolagsskatt {
+        ar_id: i64,
+    },
+    /// Skattemässiga justeringar i hela kronor, per punkt i INK2S. `null` ger det beräknade beloppet.
+    AbSparaSkattejusteringar {
+        ar_id: i64,
+        justeringar: std::collections::BTreeMap<String, Option<i64>>,
+    },
+    AbSparaGenomgang {
+        ar_id: i64,
+        /// Alla punkter i `closing/review`
+        klara: Vec<String>,
     },
     AbBokforPeriodiseringsfond {
         ar_id: i64,
@@ -431,6 +447,8 @@ pub enum Command {
     AbAterforPeriodiseringsfond {
         ar_id: i64,
         belopp: Ore,
+        /// Fondens konto. Utan det tas den äldsta först.
+        konto: Option<u16>,
     },
     AbBokforVinstdisposition {
         stamma_datum: NaiveDate,
@@ -438,6 +456,11 @@ pub enum Command {
         #[serde(default)]
         foregaende_resultat: Option<Ore>,
         utdelning: Ore,
+        /// Till stämmoprotokollet
+        #[serde(default)]
+        ordforande: String,
+        #[serde(default)]
+        justerare: String,
     },
     AbBokforAgarskuld {
         datum: NaiveDate,
@@ -643,6 +666,9 @@ impl Command {
             Self::GodkannForslag { .. } => "godkann_forslag",
             Self::AvslaForslag { .. } => "avsla_forslag",
             Self::AbBokforBolagsskatt { .. } => "ab_bokfor_bolagsskatt",
+            Self::AbTaBortBolagsskatt { .. } => "ab_ta_bort_bolagsskatt",
+            Self::AbSparaSkattejusteringar { .. } => "ab_spara_skattejusteringar",
+            Self::AbSparaGenomgang { .. } => "ab_spara_genomgang",
             Self::AbBokforPeriodiseringsfond { .. } => "ab_bokfor_periodiseringsfond",
             Self::AbAterforPeriodiseringsfond { .. } => "ab_aterfor_periodiseringsfond",
             Self::AbBokforVinstdisposition { .. } => "ab_bokfor_vinstdisposition",
@@ -757,8 +783,11 @@ impl Command {
             CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Godkänn och bokför ett väntande förslag" },
             CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Avslå ett väntande förslag" },
             CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
-            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
-            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110/8819)" },
+            CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
+            CommandSpec { command: "ab_spara_skattejusteringar", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara skattemässiga justeringar och tidigare underskott (INK2S)" },
+            CommandSpec { command: "ab_spara_genomgang", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara att bokslutet är genomgånget, med vem och när" },
+            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2120–2129)" },
+            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110–2129/8819)" },
             CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
             CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
             CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
@@ -1338,17 +1367,27 @@ async fn kor(
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
             serde_json::to_value(ab::bokfor_bolagsskatt(db, ctx, &ar, skatt).await?)?
         }
+        Command::AbTaBortBolagsskatt { ar_id } => {
+            json!({ "vandningar": ab_bokslut::ta_bort_bolagsskatt(db, ctx, ar_id).await? })
+        }
+        Command::AbSparaSkattejusteringar { ar_id, justeringar } => {
+            serde_json::to_value(ab_bokslut::spara_justeringar(db, ctx, ar_id, &justeringar).await?)?
+        }
+        Command::AbSparaGenomgang { ar_id, klara } => {
+            serde_json::to_value(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara).await?)?
+        }
         Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
             serde_json::to_value(ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
         }
-        Command::AbAterforPeriodiseringsfond { ar_id, belopp } => {
+        Command::AbAterforPeriodiseringsfond { ar_id, belopp, konto } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
+            serde_json::to_value(ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp, konto).await?)?
         }
-        Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning } => {
+        Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning, ordforande, justerare } => {
             serde_json::to_value(
-                ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning).await?,
+                ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning, &ordforande, &justerare)
+                    .await?,
             )?
         }
         Command::AbBokforAgarskuld { datum, person_id, namn, slag, motkonto, belopp, text } => {

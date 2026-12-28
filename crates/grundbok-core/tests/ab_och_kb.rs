@@ -74,7 +74,7 @@ async fn ab_bolagsskatt_pfond_utdelning_agarskuld_och_ink2() {
     ab::bokfor_periodiseringsfond(&db, &ctx, &ar, Ore(2_000_000))
         .await
         .unwrap();
-    ab::bokfor_bolagsskatt(&db, &ctx, &ar, Ore(1_648_000))
+    ab::bokfor_bolagsskatt(&db, &ctx, &ar, Some(Ore(1_648_000)))
         .await
         .unwrap();
 
@@ -85,6 +85,8 @@ async fn ab_bolagsskatt_pfond_utdelning_agarskuld_och_ink2() {
         NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
         None,
         Ore(1_000_000),
+        "",
+        "",
     )
     .await
     .unwrap();

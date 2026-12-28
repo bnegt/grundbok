@@ -3,6 +3,7 @@
 //! Innehåller inga beroenden till webbramverk (ingen Axum, ingen Django).
 
 pub mod ab;
+pub mod ab_bokslut;
 pub mod ai_providers;
 pub mod angra;
 pub mod arsbokslut;

@@ -23,6 +23,7 @@ use events::{EventBus, LiveEvent};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use grundbok_core::ab;
+use grundbok_core::ab_bokslut;
 use grundbok_core::ai_providers;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
@@ -282,6 +283,9 @@ fn default_version() -> String {
         k1_pdf_ep,
         k2_ep,
         k2_pdf_ep,
+        periodiseringsfonder_ep,
+        genomgang_ep,
+        stammoprotokoll_pdf_ep,
         lista_arsbokslut_ep,
         hamta_arsbokslut_ep,
         sparat_arsbokslut_pdf_ep,
@@ -1378,6 +1382,59 @@ async fn k2_pdf_ep(
         [
             (header::CONTENT_TYPE, "application/pdf"),
             (header::CONTENT_DISPOSITION, "inline; filename=\"arsredovisning-k2.pdf\""),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Aktiebolagets periodiseringsfonder vid årets slut, per avsättningsår.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/allocation-funds", responses((status = 200)))]
+async fn periodiseringsfonder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<Vec<ab_bokslut::Periodiseringsfond>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(ab_bokslut::periodiseringsfonder(&state.db, &ar).await?))
+}
+
+/// Punkterna att gå igenom före årsavslutet, och vem som har gjort det och när.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/review", responses((status = 200)))]
+async fn genomgang_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let punkter: Vec<_> =
+        ab_bokslut::GENOMGANG.iter().map(|(id, text)| serde_json::json!({ "id": id, "text": text })).collect();
+    Ok(Json(serde_json::json!({
+        "ar_id": ar.id,
+        "punkter": punkter,
+        "genomgang": ab_bokslut::genomgang(&ar),
+    })))
+}
+
+/// Underlag till årsstämmans protokoll. `ar_id` är året som stämman behandlar.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/meeting-minutes/pdf", responses((status = 200)))]
+async fn stammoprotokoll_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let bytes = pdf::stammoprotokoll_pdf(&ab_bokslut::stammoprotokoll(&state.db, &ar).await?);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf"),
+            (header::CONTENT_DISPOSITION, "inline; filename=\"stammoprotokoll.pdf\""),
         ],
         bytes,
     )
@@ -2542,6 +2599,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/allocation-funds", get(periodiseringsfonder_ep))
+        .route("/api/v1/companies/{company_id}/closing/review", get(genomgang_ep))
+        .route("/api/v1/companies/{company_id}/closing/meeting-minutes/pdf", get(stammoprotokoll_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/statements", get(lista_arsbokslut_ep))
         .route(
             "/api/v1/companies/{company_id}/closing/statements/{statement_id}",

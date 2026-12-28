@@ -247,6 +247,16 @@ async fn rattelse(conn: &mut SqliteConnection, kommando: &str, rader: &[Rad]) ->
             .await?;
             ar.map(|(id,)| kommandot("angra_avskrivning", json!({ "ar_id": id })))
         }
+        "ab_bokfor_bolagsskatt" => {
+            let ar: Option<(i64,)> = sqlx::query_as(
+                "SELECT v.ar_id FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE v.id = ? AND a.stangt = 0 \
+                 AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id)",
+            )
+            .bind(objekt("Verifikation"))
+            .fetch_optional(&mut *conn)
+            .await?;
+            ar.map(|(id,)| kommandot("ab_ta_bort_bolagsskatt", json!({ "ar_id": id })))
+        }
         _ => None,
     };
     if let Some(forslag) = sarskilt {

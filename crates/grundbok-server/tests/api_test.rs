@@ -1815,6 +1815,22 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     let k1_bytes = axum::body::to_bytes(k1_pdf.into_body(), 1024 * 1024).await.unwrap();
     assert!(k1_bytes.starts_with(b"%PDF-1.4"));
 
+    // Genomgången går att läsa, men det här är inget aktiebolag
+    for (adress, vantat) in [("review", 200), ("allocation-funds", 400), ("meeting-minutes/pdf", 400)] {
+        let svar = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/companies/{fid}/closing/{adress}?ar_id={ar_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svar.status(), vantat, "{adress}");
+    }
+
     // 3. Upprätta årsbokslut innan året är stängt -> 400
     let (st, _) = post_cmd(serde_json::json!({
         "command": "uppratta_arsbokslut",

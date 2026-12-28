@@ -242,6 +242,27 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 `spara_systemdokumentation` sparar en ny låst version av systemdokumentationen.
 
+### Årsavslut i aktiebolag
+
+| Kommando | Gör |
+|---|---|
+| `ab_spara_skattejusteringar` | Justeringar i hela kronor per punkt i INK2S: `{ "4.5b": 1000, "4.14a": 5000 }`. Beloppen skrivs utan minus. `4.14a` är underskott från tidigare år. `null` går tillbaka till det beräknade beloppet |
+| `ab_bokfor_periodiseringsfond` | Avsättning, högst 25 %. Kontot 2120–2129 följer årets sista siffra |
+| `ab_aterfor_periodiseringsfond` | Återför från `konto`, eller från de äldsta fonderna först |
+| `ab_bokfor_bolagsskatt` | Bokför `skatt`, eller det beräknade beloppet om det utelämnas |
+| `ab_ta_bort_bolagsskatt` | Vänder årets bolagsskatt och en gjord avräkning av F-skatten, så att skatten kan bokföras och avräknas igen |
+| `ab_spara_genomgang` | Sparar vem som gick igenom bokslutet och när. `klara` ska innehålla alla punkter i `closing/review` |
+| `ab_bokfor_vinstdisposition` | Stämmans beslut. `ordforande` och `justerare` kommer med i protokollet |
+
+| Adress (`/api/v1/companies/{id}/closing/...?ar_id=`) | Visar |
+|---|---|
+| `ink2` | Räkenskapsschema, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut |
+| `allocation-funds` | Periodiseringsfonder per avsättningsår och när de senast ska återföras |
+| `review` | Punkterna att gå igenom, och den sparade genomgången |
+| `meeting-minutes/pdf` | Underlag till stämmoprotokoll. Det som inte är registrerat blir linjer att fylla i |
+
+En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fonder på 2110 visar inte vilket år de är från och måste bevakas för hand.
+
 ### Delägare i handels- och kommanditbolag
 
 | Kommando | Gör |

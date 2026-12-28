@@ -30,11 +30,11 @@ Grundbok består av fyra delar i samma Rust-arbetsyta:
 
 | System | Gör så här |
 |---|---|
-| Windows | Kör `Grundbok-Setup-0.1.0.exe`. Starta sedan **Grundbok** från startmenyn |
-| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.0_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
+| Windows | Kör `Grundbok-Setup-0.1.1.exe`. Starta sedan **Grundbok** från startmenyn |
+| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.1_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
 | Annan Linux | Se [Installera från källkoden](#installera-från-källkoden) |
 
-Filerna byggs av GitHub Actions (`Grundbok-Setup` och `grundbok-linux-deb` under en körning av `release.yml`).
+Filerna finns på [sidan för den senaste versionen](https://github.com/bnegt/grundbok/releases/latest). Uppgradera genom att avsluta Grundbok och installera den nya versionen ovanpå. Säkerhetskopiera gärna datakatalogen först.
 
 - Grundbok har inget eget fönster. Det öppnas i webbläsaren, på `http://127.0.0.1:8100/`. Första gången skapar du en användare och ett företag.
 - Första gången väljer du om du ska arbeta på den här datorn eller mot en [gemensam server](#flera-datorer-mot-en-gemensam-server). Byt senare med **Byt server i Grundbok** i startmenyn på Windows, eller genom att högerklicka på Grundbok i programmenyn på Linux. Svarar inte servern får du också välja igen.

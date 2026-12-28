@@ -116,7 +116,8 @@ pub fn tolka_csv(
 
 /// Tolkar inklistrad banktext (tabb-separerade rader `ÅÅÅÅ-MM-DD \t Text \t Belopp [\t Saldo]`).
 pub fn tolka_klistrad(text: &str) -> Result<Vec<ImporteradRad>> {
-    let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\s\u{00a0}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\s\u{00a0}]*[,.]\d{2}))?$")
+    // Mellanslag skiljer tusental men aldrig tabb, annars blir "Faktura 2 <tabb> 125,00" till 2 125,00
+    let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2}))?$")
         .expect("giltigt regex");
     let mut ut = Vec::new();
     for line in text.lines() {
@@ -335,6 +336,76 @@ pub async fn bokfor_bankrad(
     Ok(ver)
 }
 
+/// Kopplar en bankrad till en verifikation som redan är bokförd, till exempel en betalning som registrerats för hand eller
+/// den andra sidan av en överföring mellan egna konton.
+pub async fn koppla_bankrad(
+    db: &Db,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+    verifikation_id: i64,
+) -> Result<Banktransaktion> {
+    let mut tx = db.begin_handelse(ctx, "koppla_bankrad").await?;
+    let rad: Banktransaktion = sqlx::query_as(
+        "SELECT t.* FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id WHERE t.id = ? AND i.foretag_id = ?",
+    )
+    .bind(bankrad_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
+    if rad.status != "ny" {
+        return Err(Fel::konflikt("Bankraden är redan hanterad"));
+    }
+    let (konto,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
+        .bind(rad.imp_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let (rattad,): (bool,) = sqlx::query_as(
+        "SELECT v.rattar_id IS NOT NULL OR EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
+         FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE v.id = ? AND a.foretag_id = ?",
+    )
+    .bind(verifikation_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
+    if rattad {
+        return Err(Fel::regel("Verifikationen är rättad eller en rättelse"));
+    }
+    let (pa_kontot,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE verifikation_id = ? AND konto_id = ?")
+            .bind(verifikation_id)
+            .bind(konto)
+            .fetch_one(&mut *tx)
+            .await?;
+    if pa_kontot != rad.ore {
+        return Err(Fel::regel(format!(
+            "Bankraden är på {} kr men verifikationen har {} kr på konto {konto}",
+            Ore(rad.ore).kr(),
+            Ore(pa_kontot).kr()
+        )));
+    }
+    let (upptagen,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+         WHERE t.verifikation_id = ? AND i.konto_id = ?)",
+    )
+    .bind(verifikation_id)
+    .bind(konto)
+    .fetch_one(&mut *tx)
+    .await?;
+    if upptagen {
+        return Err(Fel::konflikt("Verifikationen hör redan till en annan bankrad"));
+    }
+    let uppd: Banktransaktion =
+        sqlx::query_as("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ? RETURNING *")
+            .bind(verifikation_id)
+            .bind(rad.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
 /// Markerar en ohantrad bankrad som överhoppad (`ignorerad`).
 pub async fn ignorera_bankrad(
     db: &Db,
@@ -443,12 +514,6 @@ pub async fn angra_bankimport(db: &Db, ctx: &ForetagCtx, import_id: i64) -> Resu
         .await?;
     tx.commit().await?;
     Ok(antal)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BankradForslag {
-    pub bankrad: Banktransaktion,
-    pub regel: Regel,
 }
 
 async fn validera_regel(
@@ -584,46 +649,6 @@ pub async fn ta_bort_regel(db: &Db, ctx: &ForetagCtx, regel_id: i64) -> Result<(
     }
     tx.commit().await?;
     Ok(())
-}
-
-/// Matchar ohanterade bankrader (`status = 'ny'`) mot företagets standardregler.
-/// Regler med specifikt belopp (`ore > 0`) och längre matchtext har företräde.
-pub async fn foresla_fran_regler(db: &Db, foretag_id: i64) -> Result<Vec<BankradForslag>> {
-    let rader: Vec<Banktransaktion> = sqlx::query_as(
-        "SELECT t.* FROM banktransaktion t \
-         JOIN bankimport i ON i.id = t.imp_id \
-         WHERE i.foretag_id = ? AND t.status = 'ny' \
-         ORDER BY t.datum, t.id",
-    )
-    .bind(foretag_id)
-    .fetch_all(db.pool())
-    .await?;
-
-    let mut regler = lista_regler(db, foretag_id).await?;
-    regler.sort_by(|a, b| {
-        (b.ore > 0)
-            .cmp(&(a.ore > 0))
-            .then_with(|| b.innehaller.len().cmp(&a.innehaller.len()))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    let mut forslag = Vec::new();
-    for rad in rader {
-        let riktning = if rad.ore < 0 { "ut" } else { "in" };
-        let text_low = rad.text.to_lowercase();
-        let abs_ore = rad.ore.abs();
-        if let Some(regel) = regler.iter().find(|r| {
-            r.riktning == riktning
-                && (r.ore == 0 || r.ore == abs_ore)
-                && text_low.contains(&r.innehaller.to_lowercase())
-        }) {
-            forslag.push(BankradForslag {
-                bankrad: rad,
-                regel: regel.clone(),
-            });
-        }
-    }
-    Ok(forslag)
 }
 
 /// Registrerar en bankavstämning (låst av BFL-trigger efter skapande).

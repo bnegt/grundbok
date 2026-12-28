@@ -1509,10 +1509,10 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     bank::ta_bort_regel(&db, &ctx, annan.id).await.unwrap();
 
     // 2. Förslag ska matcha exakt den utgående raden
-    let forslag = bank::foresla_fran_regler(&db, ctx.id()).await.unwrap();
+    let forslag = grundbok_core::bankforslag::foresla(&db, ctx.id()).await.unwrap();
     assert_eq!(forslag.len(), 1);
-    assert_eq!(forslag[0].regel.id, regel_id);
-    assert_eq!(forslag[0].regel.konto_id, 6570);
+    assert_eq!(forslag[0].regel.as_ref().unwrap().id, regel_id);
+    assert_eq!(forslag[0].regel.as_ref().unwrap().konto_id, 6570);
 
     // 3. Ändra regeln till annat konto och valfritt belopp (ore = 0)
     grundbok_core::command::execute(
@@ -1532,9 +1532,9 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     )
     .await
     .unwrap();
-    let forslag2 = bank::foresla_fran_regler(&db, ctx.id()).await.unwrap();
+    let forslag2 = grundbok_core::bankforslag::foresla(&db, ctx.id()).await.unwrap();
     assert_eq!(forslag2.len(), 1);
-    assert_eq!(forslag2[0].regel.konto_id, 6540);
+    assert_eq!(forslag2[0].regel.as_ref().unwrap().konto_id, 6540);
 
     // 4. Ta bort regeln -> inga förslag längre
     grundbok_core::command::execute(
@@ -1546,7 +1546,7 @@ async fn bankregler_skapa_andra_foresla_och_ta_bort() {
     )
     .await
     .unwrap();
-    assert!(bank::foresla_fran_regler(&db, ctx.id()).await.unwrap().is_empty());
+    assert!(grundbok_core::bankforslag::foresla(&db, ctx.id()).await.unwrap().is_empty());
 }
 
 #[tokio::test]

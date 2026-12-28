@@ -47,6 +47,26 @@ export function idag() {
   return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
 }
 
+/** Tolkar en UTC-tidpunkt från servern (RFC 3339 eller SQLite-format) till ett Date-objekt. */
+function tolkaTid(iso) {
+  if (!iso) return null;
+  const text = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(iso) ? `${iso.replace(" ", "T")}Z` : iso;
+  const d = new Date(text);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Tidpunkt från servern i webbläsarens lokala tid, t.ex. "2026-03-02 13:03". */
+export function tidpunkt(iso) {
+  const d = tolkaTid(iso);
+  return d ? d.toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short" }) : String(iso ?? "");
+}
+
+/** Datumdelen av en tidpunkt från servern i webbläsarens lokala tid, som ÅÅÅÅ-MM-DD. */
+export function lokalDag(iso) {
+  const d = tolkaTid(iso);
+  return d ? d.toLocaleDateString("sv-SE") : String(iso ?? "").slice(0, 10);
+}
+
 let raknare = 0;
 
 /** Etikett och inmatningsfält. */

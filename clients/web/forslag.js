@@ -1,5 +1,5 @@
 import { hamta, utfor } from "./api.js";
-import { el, falt } from "./dom.js";
+import { el, falt, tidpunkt } from "./dom.js";
 import { forhandsvisning } from "./granskning.js";
 
 const STATUS = {
@@ -28,7 +28,7 @@ function avsandare(f) {
   const delar = [f.skapad_av || `Användare #${f.skapad_av_id}`];
   const kanal = [f.via, f.nyckel_namn && `nyckel: ${f.nyckel_namn}`].filter(Boolean).join(", ");
   if (kanal) delar.push(`(${kanal})`);
-  if (f.skapad) delar.push(`· ${f.skapad.slice(0, 16).replace("T", " ")}`);
+  if (f.skapad) delar.push(`· ${tidpunkt(f.skapad)}`);
   return delar.join(" ");
 }
 

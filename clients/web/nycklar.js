@@ -1,10 +1,9 @@
 import { hamta, skicka, taBort } from "./api.js";
-import { el, falt, formular, handling, lista } from "./dom.js";
+import { el, falt, formular, handling, lista, tidpunkt } from "./dom.js";
 import { ROLLER } from "./medlemmar.js";
 
 /** Det mesta en nyckel får göra. */
 const farGora = (ratter) => ROLLER.findLast(([r]) => ratter.includes(r))?.[1] ?? "Inget";
-const tid = (t) => new Date(t).toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short" });
 
 /** API-nycklar för andra program. Bara för administratörer. */
 export async function nycklar({ foretag, adress, farAdministrera, gaTill }) {
@@ -30,7 +29,7 @@ export async function nycklar({ foretag, adress, farAdministrera, gaTill }) {
     alla.length === 0 ? el("p", {}, "Inga nycklar än.") : el("div", { class: "rulla" }, el("table", {},
       el("thead", {}, el("tr", {}, ["Används till", "Börjar med", "Får göra", "Skapad av", "Skapad", "Senast använd", ""].map((t) => el("th", { scope: "col" }, t)))),
       el("tbody", {}, alla.map((n) => el("tr", {}, el("td", {}, n.namn), el("td", {}, el("code", {}, n.prefix)), el("td", {}, farGora(n.ratter)),
-        el("td", {}, n.anvandarnamn), el("td", { class: "datum" }, tid(n.skapad)), el("td", { class: "datum" }, n.senast_anvand ? tid(n.senast_anvand) : "Aldrig"),
+        el("td", {}, n.anvandarnamn), el("td", { class: "datum" }, tidpunkt(n.skapad)), el("td", { class: "datum" }, n.senast_anvand ? tidpunkt(n.senast_anvand) : "Aldrig"),
         el("td", {}, handling("Återkalla", async () => {
           await taBort(`${bas}/${n.id}`);
           gaTill(har);

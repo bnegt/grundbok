@@ -838,6 +838,23 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
     assert_eq!(save.status(), StatusCode::CREATED);
 
     // 3. Balansräkningen ska nu inkludera 500 000 + 10 000 = 510 000 på 1930
+    let kapital = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/partners/capital?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kapital.status(), StatusCode::OK);
+    let kapital = axum::body::to_bytes(kapital.into_body(), 1024 * 1024).await.unwrap();
+    let kapital: serde_json::Value = serde_json::from_slice(&kapital).unwrap();
+    assert_eq!((&kapital["ar_id"], &kapital["delagare"]), (&serde_json::json!(ar_id), &serde_json::json!([])));
+
     let bs = app
         .oneshot(
             Request::builder()
@@ -1557,8 +1574,7 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
     assert_eq!(st, StatusCode::OK);
     assert!(del_list.is_array());
     let (st, kapital) = get_json("/partners/capital".into()).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(kapital["delagare"].is_array());
+    assert_eq!(st, StatusCode::NOT_FOUND, "inget räkenskapsår än: {kapital}");
 
     let (st, avst_list) = get_json("/bank/reconciliations".into()).await;
     assert_eq!(st, StatusCode::OK);

@@ -13,7 +13,7 @@ use crate::ctx::ForetagCtx;
 use crate::db::{Db, SkrivTx};
 use crate::foretag;
 use crate::loggning::{LoggTabell, TABELLER};
-use crate::types::{idag, Fel, Metod, Ore, Result};
+use crate::types::{idag, Bolagsform, Fel, Metod, Ore, Result};
 
 /// Hur ett kommando ångras.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -353,6 +353,7 @@ async fn kor_kommando(db: &Db, ctx: &ForetagCtx, kommando: &Value) -> Result<()>
             foretag::byt_bokforingsmetod(db, ctx, Metod::parse(&metod)?).await.map(drop)
         }
         Command::BytMomsperiod { momsperiod } => foretag::byt_momsperiod(db, ctx, &momsperiod).await.map(drop),
+        Command::BytBolagsform { form } => foretag::byt_bolagsform(db, ctx, Bolagsform::parse(&form)?).await.map(drop),
         Command::SattIngaendeBalans { ar_id, rader } => {
             let poster: Vec<(u16, Ore)> = rader.iter().map(|r| (r.konto, r.ore)).collect();
             foretag::satt_ingaende_balans(db, ctx, ar_id, &poster).await.map(drop)

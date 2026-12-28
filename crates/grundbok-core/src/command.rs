@@ -441,6 +441,16 @@ pub enum Command {
     BytMomsperiod {
         momsperiod: String,
     },
+    /// Byt bolagsform innan något är bokfört
+    BytBolagsform {
+        /// `enskild`, `hb`, `kb` eller `ab`
+        form: String,
+    },
+    /// Välj det första räkenskapsåret innan något är bokfört
+    SattForstaRakenskapsar {
+        start: NaiveDate,
+        slut: NaiveDate,
+    },
     /// Fortsätt en nummerserie från ett annat program
     SattNastaNummer {
         /// `faktura`, `offert` eller `foljesedel`
@@ -563,6 +573,8 @@ impl Command {
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
             Self::BytBokforingsmetod { .. } => "byt_bokforingsmetod",
             Self::BytMomsperiod { .. } => "byt_momsperiod",
+            Self::BytBolagsform { .. } => "byt_bolagsform",
+            Self::SattForstaRakenskapsar { .. } => "satt_forsta_rakenskapsar",
             Self::SattNastaNummer { .. } => "satt_nasta_nummer",
             Self::SparaKontoval { .. } => "spara_kontoval",
             Self::LaggTillBankkonto { .. } => "lagg_till_bankkonto",
@@ -584,6 +596,8 @@ impl Command {
             | Self::UppdateraForetag { .. }
             | Self::BytBokforingsmetod { .. }
             | Self::BytMomsperiod { .. }
+            | Self::BytBolagsform { .. }
+            | Self::SattForstaRakenskapsar { .. }
             | Self::SattNastaNummer { .. }
             | Self::SparaKontoval { .. }
             | Self::LaggTillBankkonto { .. }
@@ -657,6 +671,8 @@ impl Command {
             CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
             CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
             CommandSpec { command: "satt_nasta_nummer", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Välj det gamla numret med satt_nasta_nummer."), beskrivning: "Välj nästa nummer för fakturor (innan den första är utfärdad), offerter eller följesedlar" },
+            CommandSpec { command: "byt_bolagsform", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bolagsform (enskild/hb/kb/ab) innan något är bokfört" },
+            CommandSpec { command: "satt_forsta_rakenskapsar", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Välj det gamla räkenskapsåret med satt_forsta_rakenskapsar."), beskrivning: "Välj det första räkenskapsårets start och slut (högst 18 månader) innan något är bokfört" },
             CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
             CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
             CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
@@ -1234,6 +1250,13 @@ async fn kor(
         }
         Command::BytMomsperiod { momsperiod } => {
             serde_json::to_value(foretag::byt_momsperiod(db, ctx, &momsperiod).await?)?
+        }
+        Command::BytBolagsform { form } => {
+            let form = crate::types::Bolagsform::parse(&form)?;
+            serde_json::to_value(foretag::byt_bolagsform(db, ctx, form).await?)?
+        }
+        Command::SattForstaRakenskapsar { start, slut } => {
+            serde_json::to_value(foretag::satt_forsta_rakenskapsar(db, ctx, start, slut).await?)?
         }
         Command::SattNastaNummer { slag, nummer } => {
             serde_json::to_value(foretag::satt_nasta_nummer(db, ctx, &slag, nummer).await?)?

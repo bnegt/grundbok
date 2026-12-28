@@ -1,5 +1,5 @@
 import { hamta, utfor } from "./api.js";
-import { el, falt, formular } from "./dom.js";
+import { el, falt, formular, idag, lista } from "./dom.js";
 
 /** Det som fakturan behöver men som inte är ifyllt. Den kan utfärdas ändå, eftersom små fakturor får vara enklare. */
 export function saknas(f, kund) {
@@ -26,8 +26,34 @@ function nummerserie(foretag, nasta) {
   return el("section", {}, el("h2", {}, "Fakturanummer"), form, sparat);
 }
 
-export async function foretaget({ foretag, farAdministrera, bytNamn }) {
-  const [f, fakturor] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`)]);
+const FORMER = [["enskild", "Enskild firma"], ["ab", "Aktiebolag"], ["hb", "Handelsbolag"], ["kb", "Kommanditbolag"]];
+
+/** Visas bara innan något är bokfört. Sedan ligger bolagsformen och räkenskapsåret fast. */
+function grunderna(f, forsta, ladda) {
+  const form = lista("Företagsform", "form", FORMER);
+  form.querySelector("select").value = f.form;
+  const ar = idag().slice(0, 4);
+  return el("section", {}, el("h2", {}, "Företagsform och räkenskapsår"),
+    el("p", {}, "Går att ändra tills den första verifikationen är bokförd."),
+    formular("Byt företagsform", [form], async (data) => {
+      await utfor(f.id, "byt_bolagsform", { form: data.get("form") });
+      ladda();
+    }),
+    formular("Spara räkenskapsår", [
+      el("div", { class: "faltrad" },
+        falt("Första året börjar", "start", { type: "date", required: true, value: forsta?.start ?? `${ar}-01-01` }),
+        falt("Första året slutar", "slut", { type: "date", required: true, value: forsta?.slut ?? `${ar}-12-31` })),
+      el("p", {}, f.form === "enskild" ? "En enskild firma slutar året den 31 december. Det första året får vara högst 18 månader."
+        : "Det första året får vara kortare eller längre än tolv månader, men högst 18."),
+    ], async (data) => {
+      await utfor(f.id, "satt_forsta_rakenskapsar", Object.fromEntries(data));
+      ladda();
+    }));
+}
+
+export async function foretaget({ foretag, farAdministrera, bytNamn, adress, gaTill }) {
+  const [f, fakturor, ar] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`),
+    hamta(`/companies/${foretag.id}/fiscal-years`)]);
   const rubrik = el("h1", {}, "Företaget");
   if (!farAdministrera) {
     const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
@@ -69,5 +95,6 @@ export async function foretaget({ foretag, farAdministrera, bytNamn }) {
   });
   form.addEventListener("input", () => { sparat.textContent = ""; });
   return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."), form, sparat,
-    !fakturor.some((x) => x.nummer) && nummerserie(foretag, f.nasta_fakturanr)];
+    !fakturor.some((x) => x.nummer) && nummerserie(foretag, f.nasta_fakturanr),
+    ar.every((a) => a.nasta_vernr === 1 && !a.stangt) && grunderna(f, ar[0], () => gaTill(adress))];
 }

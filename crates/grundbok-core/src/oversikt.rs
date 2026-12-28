@@ -4,7 +4,7 @@ use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::foretag::{hamta_foretag, Rakenskapsar};
+use crate::foretag::{hamta_foretag, manader_efter, Rakenskapsar};
 use crate::tjanst;
 use crate::types::{Ore, Result};
 
@@ -20,6 +20,7 @@ pub struct OversiktsKort {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManadsPost {
+    pub ar: i32,
     pub manad: u32,
     pub in_ore: Ore,
     pub ut_ore: Ore,
@@ -91,8 +92,12 @@ fn konto_slag(konto: u16) -> Option<&'static str> {
 
 /// Månadsvisa bokförda inkomster och utgifter (inkl. moms) för diagrammet på översikten.
 pub async fn manadsoversikt(db: &Db, ar: &Rakenskapsar) -> Result<ManadsOversikt> {
-    let mut in_per = [0i64; 12];
-    let mut ut_per = [0i64; 12];
+    // Ett förlängt år kan ha samma månad två gånger
+    let start = ar.start_date()?;
+    let manad = |d: chrono::NaiveDate| (d.year() - start.year()) * 12 + d.month() as i32 - start.month() as i32;
+    let antal = usize::try_from(manad(ar.slut_date()?) + 1).unwrap_or(0);
+    let mut in_per = vec![0i64; antal];
+    let mut ut_per = vec![0i64; antal];
 
     let rows: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT v.datum, r.konto_id, r.ore FROM verifikationrad r \
@@ -107,7 +112,9 @@ pub async fn manadsoversikt(db: &Db, ar: &Rakenskapsar) -> Result<ManadsOversikt
         let Ok(d) = chrono::NaiveDate::parse_from_str(&datum_str, "%Y-%m-%d") else {
             continue;
         };
-        let idx = (d.month() - 1) as usize;
+        let Some(idx) = usize::try_from(manad(d)).ok().filter(|i| *i < antal) else {
+            continue;
+        };
         let k = konto_id as u16;
         let slag = konto_slag(k).or(match k {
             2611 | 2621 | 2631 => Some("in"),
@@ -121,11 +128,13 @@ pub async fn manadsoversikt(db: &Db, ar: &Rakenskapsar) -> Result<ManadsOversikt
         }
     }
 
-    let manader = (1..=12u32)
-        .map(|m| ManadsPost {
-            manad: m,
-            in_ore: Ore(in_per[(m - 1) as usize]),
-            ut_ore: Ore(ut_per[(m - 1) as usize]),
+    let manader = in_per
+        .iter()
+        .zip(&ut_per)
+        .enumerate()
+        .map(|(i, (&in_ore, &ut_ore))| {
+            let m = manader_efter(start, i as i32);
+            ManadsPost { ar: m.year(), manad: m.month(), in_ore: Ore(in_ore), ut_ore: Ore(ut_ore) }
         })
         .collect();
     Ok(ManadsOversikt {

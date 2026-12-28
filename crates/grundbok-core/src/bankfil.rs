@@ -535,6 +535,9 @@ pub struct Forhandsgranskning {
     pub rader: Vec<GranskadRad>,
     pub olasta: Vec<OlastRad>,
     pub varningar: Vec<String>,
+    /// Om filen eller raderna verkar höra till ett annat av företagets bankkonton.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreslaget_konto: Option<u16>,
 }
 
 const MAX_SALDOVARNINGAR: usize = 5;
@@ -599,8 +602,173 @@ fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
     Ok((avgransare, form, alla))
 }
 
+/// Avvisar uppenbara binärfiler (PDF, bilder, ZIP/Excel m.fl.) som skickats som CSV eller inklistrad text.
+pub fn kontrollera_textinnehall(innehall: &str) -> Result<()> {
+    let ren = innehall.trim_start_matches('\u{feff}');
+    let ogiltig = || {
+        Fel::regel(
+            "Filen är inte en textfil (PDF, bilder och binärfiler går inte att läsa som CSV). Välj CSV eller Excel (.xlsx) när du exporterar från banken.",
+        )
+    };
+    if ren.starts_with("%PDF-")
+        || ren.starts_with("PK\x03\x04")
+        || ren.starts_with("\u{00d0}\u{00cf}\x11\u{00e0}")
+        || ren.starts_with("\u{0089}PNG")
+        || ren.starts_with("\u{00ff}\u{00d8}\u{00ff}")
+        || ren.starts_with("GIF8")
+    {
+        return Err(ogiltig());
+    }
+    let mut antal = 0usize;
+    let mut kontroll = 0usize;
+    for ch in ren.chars().take(8192) {
+        if ch == '\0' {
+            return Err(ogiltig());
+        }
+        antal += 1;
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\x0c') {
+            kontroll += 1;
+        }
+    }
+    if antal > 0 && kontroll * 50 > antal {
+        return Err(ogiltig());
+    }
+    Ok(())
+}
+
+/// Plockar ut bara siffrorna ur ett kontonummer.
+fn bara_siffror(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Jämför två kontonummer utan clearingnummer (4–5 siffror i början), mellanslag och bindestreck.
+pub fn samma_kontonummer(a: &str, b: &str) -> bool {
+    let mut sa = bara_siffror(a);
+    let mut sb = bara_siffror(b);
+    if sa.len() < 5 || sb.len() < 5 {
+        return false;
+    }
+    if sa == sb {
+        return true;
+    }
+    if sa.len() < sb.len() {
+        std::mem::swap(&mut sa, &mut sb);
+    }
+    let diff = sa.len() - sb.len();
+    (4..=5).contains(&diff) && sa.ends_with(&sb)
+}
+
+/// Letar efter ett kontonummer i CSV-filens kolumn `Kontonummer` eller i metadata-rader ovanför rubrikraden.
+fn hitta_fil_kontonummer(alla: &Poster, rubrikrad: usize, rubriker: &[String]) -> Option<String> {
+    // 1. Kolumn med rubriken "Kontonummer"
+    if let Some(col) = med_rubrik(rubriker, &["kontonummer", "account number", "account"], |_| true) {
+        for (rad, post) in alla {
+            if *rad <= rubrikrad {
+                continue;
+            }
+            if let Ok(p) = post {
+                if let Some(v) = p.get(col).map(str::trim).filter(|s| bara_siffror(s).len() >= 5) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    // 2. Metadata-rad ovanför rubrikraden (t.ex. "Kontonummer: 1234567890" eller "Kontonummer;1234567890")
+    for (rad, post) in alla {
+        if *rad >= rubrikrad {
+            break;
+        }
+        let Ok(p) = post else { continue };
+        for (i, cell) in p.iter().enumerate() {
+            let low = cell.trim().to_lowercase();
+            if low.contains("kontonummer") {
+                if bara_siffror(cell).len() >= 5 {
+                    return Some(cell.trim().to_string());
+                }
+                if let Some(nasta) = p.get(i + 1).map(str::trim).filter(|s| bara_siffror(s).len() >= 5) {
+                    return Some(nasta.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Kontrollerar om filen eller raderna verkar höra till ett annat av företagets bankkonton.
+async fn kontrollera_fel_konto(
+    conn: &mut sqlx::SqliteConnection,
+    foretag_id: i64,
+    valt_konto: u16,
+    fil_kontonr: Option<&str>,
+    rader: &[LastRad],
+) -> Result<Option<(u16, String)>> {
+    let bankkonton: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT konto_id, kontonr FROM bankkonto WHERE foretag_id = ? ORDER BY konto_id",
+    )
+    .bind(foretag_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    // 1. Jämför kontonummer i filen mot företagets sparade bankkonton
+    if let Some(nr) = fil_kontonr {
+        let stammer_med_valt = bankkonton
+            .iter()
+            .any(|(k, knr)| *k == i64::from(valt_konto) && samma_kontonummer(nr, knr));
+        if !stammer_med_valt {
+            if let Some((annat, knr)) = bankkonton
+                .iter()
+                .find(|(k, knr)| *k != i64::from(valt_konto) && samma_kontonummer(nr, knr))
+            {
+                let annat_u16 = *annat as u16;
+                return Ok(Some((
+                    annat_u16,
+                    format!(
+                        "Filen verkar höra till bankkonto {annat_u16} ({knr}), inte {valt_konto}. Kontrollera kontot innan du lägger in raderna."
+                    ),
+                )));
+            }
+        }
+    }
+
+    // 2. Finns de flesta raderna redan på ett annat konto med samma belopp och saldo?
+    let med_saldo: Vec<&ImporteradRad> = rader.iter().map(|r| &r.data).filter(|r| r.saldo_ore.is_some()).collect();
+    if med_saldo.len() < 2 {
+        return Ok(None);
+    }
+    let mut traffe_per_konto: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    for r in &med_saldo {
+        let saldo = r.saldo_ore.expect("har saldo").raw();
+        let traffar: Vec<(i64,)> = sqlx::query_as(
+            "SELECT DISTINCT i.konto_id FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+             WHERE i.foretag_id = ? AND i.konto_id <> ? AND t.ore = ? AND t.saldo_ore = ?",
+        )
+        .bind(foretag_id)
+        .bind(i64::from(valt_konto))
+        .bind(r.ore.raw())
+        .bind(saldo)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (k,) in traffar {
+            *traffe_per_konto.entry(k as u16).or_insert(0) += 1;
+        }
+    }
+    if let Some((&annat, &antal)) = traffe_per_konto.iter().max_by_key(|(_, &n)| n) {
+        if antal >= 2 && antal * 2 > med_saldo.len() {
+            return Ok(Some((
+                annat,
+                format!(
+                    "{antal} av {} rader finns redan på bankkonto {annat} med samma belopp och saldo. Kontrollera att du har valt rätt bankkonto.",
+                    med_saldo.len()
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Läser en CSV-fil och visar hur den skulle importeras. Sparar inget.
 pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Result<Forhandsgranskning> {
+    kontrollera_textinnehall(g.innehall)?;
     let (avgransare, form, alla) = formen(g)?;
     granska_poster(db, ctx, g.konto, form, alla, char::from(avgransare), g.kolumner).await
 }
@@ -627,6 +795,7 @@ async fn granska_poster(
     avgransare: char,
     valda_kolumner: Option<Kolumner>,
 ) -> Result<Forhandsgranskning> {
+    let fil_kontonr = hitta_fil_kontonummer(&alla, form.rubrikrad, &form.rubriker);
     let sparade = match mallnyckel(&form.rubriker) {
         Some(nyckel) if valda_kolumner.is_none() => {
             let rad: Option<(String,)> = sqlx::query_as("SELECT kolumner FROM bankmall WHERE rubriker = ?")
@@ -654,17 +823,30 @@ async fn granska_poster(
     form.kolumner = kolumner;
     form.kalla = kalla.into();
     let tolkning = kolumner.map(|k| las_poster(alla, avgransare, k, form.rubrikrad)).unwrap_or_default();
-    granskat(db, ctx, konto, Some(form), tolkning).await
+    granskat(db, ctx, konto, Some(form), tolkning, fil_kontonr.as_deref()).await
 }
 
 /// Läser inklistrad text och visar hur den skulle importeras. Sparar inget.
 pub async fn granska_klistrad(db: &Db, ctx: &ForetagCtx, konto: u16, text: &str) -> Result<Forhandsgranskning> {
-    granskat(db, ctx, konto, None, las_klistrad(text)).await
+    kontrollera_textinnehall(text)?;
+    granskat(db, ctx, konto, None, las_klistrad(text), None).await
 }
 
-async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t: Tolkning) -> Result<Forhandsgranskning> {
-    let varningar = saldovarningar(&t.rader);
+async fn granskat(
+    db: &Db,
+    ctx: &ForetagCtx,
+    konto: u16,
+    fil: Option<Filform>,
+    t: Tolkning,
+    fil_kontonr: Option<&str>,
+) -> Result<Forhandsgranskning> {
+    let mut varningar = saldovarningar(&t.rader);
     let mut conn = db.pool().acquire().await?;
+    let mut foreslaget_konto = None;
+    if let Some((annat, varning)) = kontrollera_fel_konto(&mut conn, ctx.id(), konto, fil_kontonr, &t.rader).await? {
+        foreslaget_konto = Some(annat);
+        varningar.insert(0, varning);
+    }
     let refs: Vec<&ImporteradRad> = t.rader.iter().map(|r| &r.data).collect();
     let statusar = klassificera_rader(&mut conn, ctx.id(), konto, &refs).await?;
     let rader = t
@@ -681,7 +863,7 @@ async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t
             GranskadRad { rad, data, finns, liknar }
         })
         .collect();
-    Ok(Forhandsgranskning { fil, rader, olasta: t.olasta, varningar })
+    Ok(Forhandsgranskning { fil, rader, olasta: t.olasta, varningar, foreslaget_konto })
 }
 
 /// Sparar kolumnvalet, så att nästa fil med samma rubriker känns igen. Gör inget om filen saknar rubriker.

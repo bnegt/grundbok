@@ -1,5 +1,5 @@
 import { hamta, laddaUpp, utfor } from "./api.js";
-import { el, falt, formular, idag, kr, lista, tillOre } from "./dom.js";
+import { el, falt, formular, idag, kr, lista, tidpunkt, tillOre } from "./dom.js";
 import { forhandsvisning, kontotabell, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 
@@ -118,7 +118,7 @@ async function visaVerifikation(sida) {
       farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta")),
     el("dl", {},
       uppgift("Datum", ver.datum), uppgift("Motpart", ver.motpart), uppgift("Hänvisning", ver.hanvisning),
-      uppgift("Bokförd", new Date(ver.skapad).toLocaleString("sv-SE")),
+      uppgift("Bokförd", tidpunkt(ver.skapad)),
       uppgift("Rättar", v.rattar && lank(v.rattar)),
       uppgift("Rättad av", v.rattas_av.length > 0 && el("span", {}, v.rattas_av.flatMap((r, i) => i ? [", ", lank(r)] : [lank(r)]))),
       uppgift("Underlag", v.underlag.length > 0 && el("ul", {}, v.underlag.map((u) => el("li", {},

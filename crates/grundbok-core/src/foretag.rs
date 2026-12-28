@@ -6,7 +6,7 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::auth::{generate_api_key, hash_password};
+use crate::auth::{generate_api_key, hash_password, verify_password};
 use crate::ctx::{Actor, ForetagCtx};
 use crate::db::{Db, SkrivTx};
 use crate::kontoplan;
@@ -205,6 +205,45 @@ async fn spara_anvandare(
     let id = res.last_insert_rowid();
     tx.commit().await?;
     Ok(id)
+}
+
+/// Byter `actor`s eget lösenord. Det nuvarande måste stämma.
+pub async fn byt_losenord(db: &Db, actor: &Actor, nuvarande: &str, nytt: &str) -> Result<()> {
+    let hash: Option<String> = sqlx::query_scalar("SELECT losenord_hash FROM anvandare WHERE id = ? AND aktiv = 1")
+        .bind(actor.user_id)
+        .fetch_optional(db.pool())
+        .await?;
+    if !hash.is_some_and(|h| verify_password(nuvarande, &h)) {
+        return Err(Fel::regel("Det nuvarande lösenordet stämmer inte"));
+    }
+    if nuvarande == nytt {
+        return Err(Fel::regel("Välj ett annat lösenord än det du har"));
+    }
+    spara_losenord(db, actor, "byt_losenord", nytt).await
+}
+
+/// Ger användaren ett nytt lösenord utan att det gamla behövs, och returnerar användarens id. Den som anropar
+/// ansvarar för att det är tillåtet.
+pub async fn aterstall_losenord(db: &Db, anvandarnamn: &str, nytt: &str) -> Result<i64> {
+    let namn = anvandarnamn.trim();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM anvandare WHERE anvandarnamn = ? AND aktiv = 1")
+        .bind(namn)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::regel(format!("Det finns ingen aktiv användare som heter {namn}")))?;
+    spara_losenord(db, &Actor::new(id, namn, "webb"), "aterstall_losenord", nytt).await?;
+    Ok(id)
+}
+
+async fn spara_losenord(db: &Db, actor: &Actor, handelse: &str, nytt: &str) -> Result<()> {
+    let hash = hash_password(nytt)?;
+    let mut tx = db.begin_handelse_utan_foretag(None, actor, handelse).await?;
+    sqlx::query("UPDATE anvandare SET losenord_hash = ? WHERE id = ?")
+        .bind(hash)
+        .bind(actor.user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Skapar ett nytt företag och gör skaparen till företagsadministratör.

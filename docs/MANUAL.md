@@ -86,7 +86,8 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
-- Glömt lösenord går inte att återställa i webbläsaren än.
+- Klicka på ditt namn uppe till höger för att byta lösenord. Då loggas du ut i andra webbläsare.
+- Har du glömt lösenordet väljer du **Glömt lösenordet?** vid inloggningen. Grundbok sparar en engångskod i filen `aterstall-losenord.txt` i datakatalogen, och med den väljer du ett nytt. Koden gäller i 15 minuter.
 
 ### Prova med ett demoföretag
 
@@ -144,7 +145,8 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 
 - **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
 - **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
-- **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut.
+- **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut. När lösenordet ändras slutar användarens andra sessioner att gälla.
+- **Glömt lösenord:** Den som kan läsa filerna i datakatalogen kan välja ett nytt lösenord åt en användare, och kommer ändå åt hela bokföringen där. Koden visas aldrig i svaret eller loggen. Det går bara i lokalt läge.
 - **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma. Bara bilder och PDF visas i webbläsaren, andra filtyper laddas ner.
 - **AI-nycklar:** Anthropic-nyckeln hanteras via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
 - **Webhooks:** Alla utgående webhooks signeras med HMAC-SHA256 i headern `X-Grundbok-Signature: sha256=<hex>`.
@@ -157,7 +159,7 @@ Alla adresser utom webbklienten (`/` och `/webb/`), inloggningen, `/health`, `/d
 ```http
 Authorization: Bearer <din-token-eller-api-nyckel>
 ```
-Webbklienten använder i stället en sessionscookie: `POST /api/v1/auth/session` loggar in, `GET` visar vem som är inloggad och `DELETE` loggar ut. `POST /api/v1/auth/setup` skapar den första användaren.
+Webbklienten använder i stället en sessionscookie: `POST /api/v1/auth/session` loggar in, `GET` visar vem som är inloggad och `DELETE` loggar ut. `POST /api/v1/auth/setup` skapar den första användaren. `POST /api/v1/auth/password` byter lösenord (`nuvarande`, `nytt`).
 
 ### Steg 1: Skapa användare och företag
 ```bash
@@ -536,6 +538,7 @@ cargo run -p grundbok-mcp
 - Migreringen stoppar om en fil saknas, om en hänvisning är trasig eller om källan har en tabell eller kolumn som Grundbok inte känner till.
 - `verify` jämför varje fält i varje tabell. Kör den direkt efter migreringen, innan något nytt bokförs.
 - Lösenord och lagerartiklar (`lager_*`) flyttas inte. Fakturornas artikelnummer följer med.
+- Efter flytten väljer varje användare ett lösenord med **Glömt lösenordet?** vid inloggningen, på datorn där Grundbok körs. Kör `verify` först.
 
 ```bash
 # 1. Kör migreringen

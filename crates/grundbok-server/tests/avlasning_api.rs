@@ -74,6 +74,7 @@ async fn las_av_underlag_via_api() {
         local_mode: true,
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }));
     let kor = |kommando: Value, dry_run: bool| {
         app.clone().oneshot(

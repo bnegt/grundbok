@@ -2,6 +2,7 @@
 
 pub mod events;
 pub mod logg;
+pub mod losenord;
 pub mod skrivbord;
 pub mod start;
 pub mod webb;
@@ -72,6 +73,8 @@ pub struct AppState {
     pub sessioner: webb::Sessioner,
     /// Om webbklienten får avsluta programmet.
     pub avslut: start::Avslut,
+    /// Hur ett glömt lösenord återställs.
+    pub aterstallning: losenord::Aterstallning,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -270,6 +273,9 @@ fn default_version() -> String {
         webb::logga_ut_ep,
         webb::forsta_start_ep,
         webb::avsluta_ep,
+        losenord::byt_losenord_ep,
+        losenord::begar_kod_ep,
+        losenord::aterstall_losenord_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
@@ -354,6 +360,9 @@ fn default_version() -> String {
         webb::SessionForetag,
         webb::LoggaInReq,
         webb::ForstaStartReq,
+        losenord::BytLosenordReq,
+        losenord::AterstallningSvar,
+        losenord::AterstallLosenordReq,
     ))
 )]
 pub struct ApiDoc;
@@ -2592,6 +2601,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
         )
         .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
+        .route("/api/v1/auth/password", post(losenord::byt_losenord_ep))
+        .route("/api/v1/auth/recovery", post(losenord::begar_kod_ep))
+        .route("/api/v1/auth/recovery/password", post(losenord::aterstall_losenord_ep))
         .route("/api/v1/app/quit", post(webb::avsluta_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))

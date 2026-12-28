@@ -12,6 +12,7 @@ use rand::RngCore;
 use tokio::sync::watch;
 
 use crate::events::EventBus;
+use crate::losenord::Aterstallning;
 use crate::AppState;
 
 /// Avslutar programmet på begäran från webbklienten. Går bara när det är startat från skrivbordet.
@@ -58,8 +59,15 @@ pub fn slumpad_token() -> String {
     format!("gb_local_{}", hex::encode(bytes))
 }
 
-/// Startar modulerna och rensningen av händelseloggen.
-pub async fn tillstand(db: Db, store: FileStore, token: &str, local_mode: bool, avslut: Avslut) -> Result<Arc<AppState>> {
+/// Startar modulerna och rensningen av händelseloggen. `data_dir` är katalogen som `db` och `store` ligger i.
+pub async fn tillstand(
+    db: Db,
+    store: FileStore,
+    data_dir: &Path,
+    token: &str,
+    local_mode: bool,
+    avslut: Avslut,
+) -> Result<Arc<AppState>> {
     #[allow(unused_mut)]
     let mut moduler = ModulRegistry::new();
     #[cfg(feature = "lager")]
@@ -88,5 +96,6 @@ pub async fn tillstand(db: Db, store: FileStore, token: &str, local_mode: bool, 
         local_mode,
         sessioner: Default::default(),
         avslut,
+        aterstallning: Aterstallning::i_katalog(data_dir),
     }))
 }

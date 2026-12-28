@@ -150,7 +150,10 @@ async fn run_migration(source_db: &Path, source_media: &Path, target: &Path) -> 
     for (tabell, n) in antal.iter().filter(|(_, n)| *n > 0) {
         println!("  {tabell}: {n}");
     }
-    println!("Lösenord flyttas inte. Användarna behöver nya i Grundbok.");
+    println!(
+        "Lösenord flyttas inte. Starta Grundbok med den nya katalogen och välj \"Glömt lösenordet?\" vid inloggningen, \
+         en gång för varje användare."
+    );
     Ok(())
 }
 

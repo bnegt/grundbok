@@ -4,6 +4,7 @@ import { el, falt, formular, lista } from "./dom.js";
 import { fakturor } from "./fakturor.js";
 import { foretaget } from "./foretag.js";
 import { kunder } from "./kunder.js";
+import { offerter } from "./offerter.js";
 import { oversikt } from "./oversikt.js";
 import { rapporter } from "./rapporter.js";
 import { underlag } from "./underlag.js";
@@ -19,6 +20,7 @@ const SIDOR = {
   underlag: ["Kvitton", underlag],
   bank: ["Bank", bank],
   fakturor: ["Fakturor", fakturor],
+  offerter: ["Offerter", offerter],
   kunder: ["Kunder", kunder],
   rapporter: ["Rapporter", rapporter],
   foretag: ["Företaget", foretaget],

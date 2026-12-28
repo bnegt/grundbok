@@ -6,7 +6,7 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::{Db, SkrivTx};
-use crate::faktura::{self, Faktura, Kund, NyFakturaRad};
+use crate::faktura::{self, Faktura, FakturaRad, Kund, NyFakturaRad};
 use crate::types::{Fel, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -46,6 +46,24 @@ pub struct DokumentRad {
     pub enhet: String,
     pub apris_ore: i64,
     pub momssats: i64,
+}
+
+impl DokumentRad {
+    /// Raden som en fakturarad, så att belopp och moms räknas likadant.
+    pub fn som_fakturarad(&self) -> FakturaRad {
+        FakturaRad {
+            id: self.id,
+            faktura_id: 0,
+            extern_artikel_ref: self.extern_artikel_ref.clone(),
+            article_number: self.article_number.clone(),
+            stock_location: self.stock_location.clone(),
+            beskrivning: self.beskrivning.clone(),
+            antal_tusendelar: self.antal_tusendelar,
+            enhet: self.enhet.clone(),
+            apris_ore: self.apris_ore,
+            momssats: self.momssats,
+        }
+    }
 }
 
 /// Texterna på en offert eller följesedel. Tomt skrivs inte ut.
@@ -95,7 +113,7 @@ pub struct UppdateraDokument {
     pub rader: Option<Vec<NyFakturaRad>>,
 }
 
-/// Hur länge en offert gäller om inget annat anges.
+/// Hur länge en offert gäller om varken offerten eller mallen säger något annat.
 const GILTIG_DAGAR: i64 = 30;
 
 fn text(d: NaiveDate) -> String {
@@ -340,7 +358,11 @@ pub async fn utfarda(
     let utkast = hamta_utkast(&mut tx, ctx, dokument_id).await?;
     let sparat = utkast.datum.as_deref().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
     let datum = datum.or(sparat).unwrap_or_else(crate::types::idag);
-    let dok = numrera(&mut tx, ctx, &utkast, datum, GILTIG_DAGAR).await?;
+    let dagar: Option<i64> = sqlx::query_scalar("SELECT offert_dagar FROM mall WHERE foretag_id = ?")
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let dok = numrera(&mut tx, ctx, &utkast, datum, dagar.unwrap_or(GILTIG_DAGAR)).await?;
     let rader = sqlx::query_as("SELECT * FROM dokumentrad WHERE dokument_id = ? ORDER BY id")
         .bind(dok.id)
         .fetch_all(&mut *tx)

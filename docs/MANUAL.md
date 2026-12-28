@@ -253,7 +253,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF. En faktura som flyttats hit från ett annat program visas som originalet |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
-| `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF |
+| `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF. Utan `/pdf` ges raderna med `netto_ore` och `summor` |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
 | `POST /api/v1/companies/{id}/webhooks` | Registrera signerad webhook (kräver `admin`) |
@@ -338,7 +338,7 @@ En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fon
 |---|---|
 | `skapa_dokument_utkast` | Utkast till `offert` eller `foljesedel`. Kan ha `datum`, `giltig_till`, `er_referens`, `markning`, `leveransadress`, `fraktsatt`, `kolli`, `vikt` och `meddelande` |
 | `uppdatera_dokument_utkast`, `ta_bort_dokument_utkast` | Gäller bara tills dokumentet har fått sitt nummer |
-| `utfarda_dokument` | Ger utkastet nästa nummer. En offert utan `giltig_till` gäller i 30 dagar |
+| `utfarda_dokument` | Ger utkastet nästa nummer. En offert utan `giltig_till` gäller så många dagar som mallens `offert_dagar`, 30 om inget är valt |
 | `skapa_dokument` | Skapar och numrerar i ett steg |
 | `svara_pa_offert` | `ja`, `nej` eller `oppen` |
 | `kopiera_dokument` | Nytt utkast med samma innehåll |

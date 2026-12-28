@@ -170,3 +170,12 @@ async fn offert_blir_foljesedel_och_faktura() {
     assert!(dokument::gor_foljesedel(&m.db, &m.annan, Kalla::Faktura(faktura.id)).await.is_err());
     assert!(dokument::kopiera(&m.db, &m.annan, offert.id).await.is_err());
 }
+
+#[tokio::test]
+async fn offertens_giltighet_foljer_mallen() {
+    let m = miljo().await;
+    let andring = foretag::UppdateraMall { offert_dagar: Some(10), ..Default::default() };
+    foretag::uppdatera_mall(&m.db, &m.ctx, &andring).await.unwrap();
+    let offert = m.utkast("offert").await.unwrap();
+    assert_eq!(m.utfarda(offert.id, dag(5, 1)).await.giltig_till.as_deref(), Some("2025-05-11"));
+}

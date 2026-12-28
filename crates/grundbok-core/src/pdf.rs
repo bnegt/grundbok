@@ -641,21 +641,7 @@ pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[Dok
     let mall = &utseende.mall;
     let (rubrik, standard) = if offert { (&mall.offert_rubrik, "Offert") } else { (&mall.foljesedel_rubrik, "Följesedel") };
     let slag = if rubrik.trim().is_empty() { standard } else { rubrik.trim() };
-    let rader: Vec<FakturaRad> = rader
-        .iter()
-        .map(|r| FakturaRad {
-            id: r.id,
-            faktura_id: 0,
-            extern_artikel_ref: r.extern_artikel_ref.clone(),
-            article_number: r.article_number.clone(),
-            stock_location: r.stock_location.clone(),
-            beskrivning: r.beskrivning.clone(),
-            antal_tusendelar: r.antal_tusendelar,
-            enhet: r.enhet.clone(),
-            apris_ore: r.apris_ore,
-            momssats: r.momssats,
-        })
-        .collect();
+    let rader: Vec<FakturaRad> = rader.iter().map(DokumentRad::som_fakturarad).collect();
     let mottagare = if dok.leveransadress.trim().is_empty() {
         kundens_adress(kund)
     } else {

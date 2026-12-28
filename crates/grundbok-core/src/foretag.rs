@@ -736,6 +736,73 @@ pub struct UppdateraForetag {
     pub logg_manader: Option<i64>,
 }
 
+/// Nästa nummer i en serie, efter [`satt_nasta_nummer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Nummerserie {
+    pub slag: String,
+    pub nasta_nummer: i64,
+}
+
+/// Väljer nästa nummer för `faktura`, `offert` eller `foljesedel`, för den som fortsätter en serie från ett annat program.
+/// Fakturor ska ha en obruten serie, så den går bara att välja innan den första är utfärdad.
+pub async fn satt_nasta_nummer(db: &Db, ctx: &ForetagCtx, slag: &str, nummer: i64) -> Result<Nummerserie> {
+    let (tabell, nyckel, objekt, kolumn) = match slag {
+        "faktura" => ("foretag", "id", "Foretag", "nasta_fakturanr"),
+        "offert" => ("mall", "foretag_id", "Mall", "nasta_offert"),
+        "foljesedel" => ("mall", "foretag_id", "Mall", "nasta_foljesedel"),
+        _ => return Err(Fel::regel("Välj slag: faktura, offert eller foljesedel")),
+    };
+    if !(1..=999_999_999).contains(&nummer) {
+        return Err(Fel::regel("Numret ska vara mellan 1 och 999999999"));
+    }
+    let mut tx = db.begin_handelse(ctx, "satt_nasta_nummer").await?;
+    let hogsta: Option<i64> = if slag == "faktura" {
+        sqlx::query_scalar("SELECT MAX(nummer) FROM faktura WHERE foretag_id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?
+    } else {
+        sqlx::query_scalar("SELECT MAX(nummer) FROM dokument WHERE foretag_id = ? AND slag = ?")
+            .bind(ctx.id())
+            .bind(slag)
+            .fetch_one(&mut *tx)
+            .await?
+    };
+    match hogsta {
+        Some(_) if slag == "faktura" => {
+            return Err(Fel::regel("Numret kan bara väljas innan den första fakturan är utfärdad. Serien får inte ha luckor."));
+        }
+        Some(h) if nummer <= h => {
+            return Err(Fel::regel(format!("Nummer {h} är redan använt. Välj ett högre nummer.")));
+        }
+        _ => {}
+    }
+    if tabell == "mall" {
+        sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)").bind(ctx.id()).execute(&mut *tx).await?;
+    }
+    let (id, fore): (i64, i64) = sqlx::query_as(&format!("SELECT id, {kolumn} FROM {tabell} WHERE {nyckel} = ?"))
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(&format!("UPDATE {tabell} SET {kolumn} = ? WHERE id = ?")).bind(nummer).bind(id).execute(&mut *tx).await?;
+    if fore != nummer {
+        let handelse_id = tx.handelse_id();
+        // Löpnumren loggas inte av triggrarna, eftersom de räknas upp hela tiden. Ett eget val ska synas.
+        sqlx::query(
+            "INSERT INTO andring (handelse_id, foretag_id, tid, anvandare_id, via, slag, objekt, handling, namn, falt, klass) \
+             SELECT id, foretag_id, tid, anvandare_id, via, ?, ?, 'andrad', 'Nummerserie', json_object(?, json_array(?, ?)), 'regler' \
+             FROM handelse WHERE id = ?",
+        )
+        .bind(objekt)
+        .bind(id)
+        .bind(kolumn)
+        .bind(fore)
+        .bind(nummer)
+        .bind(handelse_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Nummerserie { slag: slag.to_string(), nasta_nummer: nummer })
+}
+
 /// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
 pub async fn uppdatera_foretag(
     db: &Db,

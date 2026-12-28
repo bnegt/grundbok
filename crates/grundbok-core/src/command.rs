@@ -437,6 +437,12 @@ pub enum Command {
     BytMomsperiod {
         momsperiod: String,
     },
+    /// Fortsätt en nummerserie från ett annat program
+    SattNastaNummer {
+        /// `faktura`, `offert` eller `foljesedel`
+        slag: String,
+        nummer: i64,
+    },
     SparaKontoval {
         konto: u16,
         namn: String,
@@ -552,6 +558,7 @@ impl Command {
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
             Self::BytBokforingsmetod { .. } => "byt_bokforingsmetod",
             Self::BytMomsperiod { .. } => "byt_momsperiod",
+            Self::SattNastaNummer { .. } => "satt_nasta_nummer",
             Self::SparaKontoval { .. } => "spara_kontoval",
             Self::LaggTillBankkonto { .. } => "lagg_till_bankkonto",
             Self::TaBortBankkonto { .. } => "ta_bort_bankkonto",
@@ -572,6 +579,7 @@ impl Command {
             | Self::UppdateraForetag { .. }
             | Self::BytBokforingsmetod { .. }
             | Self::BytMomsperiod { .. }
+            | Self::SattNastaNummer { .. }
             | Self::SparaKontoval { .. }
             | Self::LaggTillBankkonto { .. }
             | Self::TaBortBankkonto { .. }
@@ -642,6 +650,7 @@ impl Command {
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
             CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
             CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
+            CommandSpec { command: "satt_nasta_nummer", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Välj det gamla numret med satt_nasta_nummer."), beskrivning: "Välj nästa nummer för fakturor (innan den första är utfärdad), offerter eller följesedlar" },
             CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
             CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
             CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
@@ -1214,6 +1223,9 @@ async fn kor(
         }
         Command::BytMomsperiod { momsperiod } => {
             serde_json::to_value(foretag::byt_momsperiod(db, ctx, &momsperiod).await?)?
+        }
+        Command::SattNastaNummer { slag, nummer } => {
+            serde_json::to_value(foretag::satt_nasta_nummer(db, ctx, &slag, nummer).await?)?
         }
         Command::SparaKontoval { konto, namn, kategori, momskod, aktiv } => {
             serde_json::to_value(

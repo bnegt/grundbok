@@ -258,7 +258,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 ### Fakturor och kunder
 
 - `utfarda_faktura` och `kreditera_faktura` kan provköras. Svaret är då `faktura` med numret den skulle få, `rader`, `summor` och `verifikation` (`null` när inget bokförs). `betala_kundfaktura`, `bokfor_kundforlust` och `betala_leverantorsfaktura` ger verifikationen.
-- `skapa_faktura_utkast` tar även `er_referens`, `meddelande` och `momstext` (varför fakturan är utan moms).
+- `skapa_faktura_utkast` tar även `er_referens`, `meddelande` och `momstext` (varför fakturan är utan moms) och `leveransdatum`, som ska anges när leveransen inte skedde på fakturadagen. I `uppdatera_faktura_utkast` tar en tom sträng bort datumet.
 - `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
 - Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
 
@@ -323,6 +323,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 | Kommando | Gör |
 |---|---|
+| `satt_nasta_nummer` | Fortsätter en nummerserie från ett annat program. `slag` är `faktura`, `offert` eller `foljesedel`. Fakturor: bara innan den första är utfärdad. Övriga: ett högre nummer än det högsta använda |
 | `uppdatera_foretag` | Namn, adress, betalningsuppgifter med mera. Momsregistreringen kan avslutas först när all moms är redovisad |
 | `byt_bokforingsmetod` | `kontant` eller `faktura`. Går bara innan något bokförts i ett öppet år och när inga obokförda, obetalda fakturor finns |
 | `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |

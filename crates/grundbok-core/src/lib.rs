@@ -27,6 +27,7 @@ pub mod foretag;
 pub mod forslag;
 pub mod handelselogg;
 pub mod ink2;
+pub mod ink2_rutor;
 pub mod ink4;
 pub mod inventarier;
 pub mod k2_ab;

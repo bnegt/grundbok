@@ -1,4 +1,4 @@
-//! Underlag till inkomstdeklaration 2 (INK2R + INK2S) för aktiebolag enligt BAS 2024.
+//! Underlag till inkomstdeklaration 2 (INK2R + INK2S) för aktiebolag. Rutorna står i [`crate::ink2_rutor`].
 
 use std::collections::BTreeMap;
 
@@ -9,6 +9,8 @@ use crate::ab;
 use crate::ab_bokslut::{self, FONDKONTON};
 use crate::db::Db;
 use crate::foretag::Rakenskapsar;
+use crate::ink2_rutor::{hitta, Kod, Ruta, EGET_KAPITAL_OCH_SKULDER, RESULTAT, TILLGANGAR};
+use crate::kontoplan;
 use crate::tjanst;
 use crate::types::{avrunda_kvot, Ore, Result};
 
@@ -47,7 +49,11 @@ const EJ_SKATTEPLIKTIGA_AB: &[u16] = &[8314]; // Skattefria ränteintäkter på 
 pub struct Ink2Post {
     pub ruta: String,
     pub namn: String,
+    /// Kostnader är plus. I rutor för både plus och minus är en kostnad minus.
     pub kronor: i64,
+    /// Skatteverkets fältkod. Saknas i årsredovisningar som sparades innan koden fanns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kod: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,47 +257,47 @@ async fn justeringar(db: &Db, ar: &Rakenskapsar) -> Result<Arsjustering> {
     Err(crate::types::Fel::saknas("Räkenskapsåret finns inte"))
 }
 
-fn ink2_balans_ruta(konto: u16) -> Option<(&'static str, &'static str, i64)> {
-    Some(match konto {
-        1000..=1099 => ("2.1", "Immateriella anläggningstillgångar", 1),
-        1100..=1199 => ("2.3", "Byggnader och mark", 1),
-        1200..=1299 => ("2.4", "Maskiner, inventarier och övriga materiella anläggningstillgångar", 1),
-        1300..=1399 => ("2.10", "Finansiella anläggningstillgångar", 1),
-        1400..=1499 => ("2.11", "Varulager", 1),
-        1500..=1599 => ("2.14", "Kundfordringar", 1),
-        1600..=1699 => ("2.15", "Övriga fordringar", 1),
-        1700..=1799 => ("2.16", "Förutbetalda kostnader och upplupna intäkter", 1),
-        1800..=1899 => ("2.17", "Kortfristiga placeringar", 1),
-        1900..=1999 => ("2.18", "Kassa och bank", 1),
-        2080..=2089 => ("2.19", "Bundet eget kapital", -1),
-        2090..=2099 => ("2.20", "Fritt eget kapital", -1),
-        2110..=2149 => ("2.24", "Periodiseringsfonder", -1),
-        2150..=2159 => ("2.25", "Ackumulerade överavskrivningar", -1),
-        2200..=2299 => ("2.28", "Avsättningar", -1),
-        2300..=2399 => ("2.30", "Långfristiga skulder", -1),
-        2440..=2449 => ("2.33", "Leverantörsskulder", -1),
-        2500..=2599 => ("2.34", "Skatteskulder", -1),
-        2400..=2899 => ("2.35", "Övriga kortfristiga skulder", -1),
-        2900..=2999 => ("2.36", "Upplupna kostnader och förutbetalda intäkter", -1),
-        _ => return None,
-    })
-}
-
-fn ink2_resultat_ruta(konto: u16) -> Option<(&'static str, &'static str, i64)> {
-    Some(match konto {
-        3000..=3799 => ("3.1", "Nettoomsättning", -1),
-        3800..=3999 => ("3.4", "Övriga rörelseintäkter", -1),
-        4000..=4999 => ("3.5", "Råvaror, förnödenheter och handelsvaror", 1),
-        5000..=6999 => ("3.7", "Övriga externa kostnader", 1),
-        7000..=7699 => ("3.8", "Personalkostnader", 1),
-        7700..=7899 => ("3.9", "Av- och nedskrivningar", 1),
-        7900..=7999 => ("3.10", "Övriga rörelsekostnader", 1),
-        8300..=8399 => ("3.14", "Ränteintäkter och liknande", -1),
-        8400..=8499 => ("3.16", "Räntekostnader och liknande", 1),
-        8800..=8899 => ("3.17", "Bokslutsdispositioner", -1),
-        8910..=8989 => ("3.25", "Skatt på årets resultat", 1),
-        _ => return None,
-    })
+/// Summerar kontona per ruta i blankettens ordning. Konton utan ruta läggs i `utan_ruta`.
+///
+/// Rutorna avrundas så att de tillsammans blir den avrundade summan: kronan läggs på rutan som avrundats mest åt andra hållet.
+fn summera(
+    tabell: &[Ruta],
+    konton: impl Iterator<Item = (u16, i64)>,
+    kredit: bool,
+    utan_ruta: &mut Vec<(u16, i64)>,
+) -> Vec<Ink2Post> {
+    let tecken = if kredit { -1 } else { 1 };
+    let mut ore = vec![0; tabell.len()];
+    for (konto, belopp) in konton.filter(|&(_, b)| b != 0) {
+        match hitta(tabell, konto, belopp) {
+            Some(i) => ore[i] += belopp * tecken,
+            None => utan_ruta.push((konto, belopp)),
+        }
+    }
+    let mut kr: Vec<i64> = ore.iter().map(|&o| kronor(o)).collect();
+    let mut kvar = kronor(ore.iter().sum()) - kr.iter().sum::<i64>();
+    while kvar != 0 {
+        let steg = kvar.signum();
+        // Hellre en ruta som redan har ett belopp, så att en tom ruta inte får en krona
+        let Some(i) = (0..kr.len()).filter(|&i| ore[i] != 0).max_by_key(|&i| (kr[i] != 0, (ore[i] - kr[i] * 100) * steg)) else {
+            break;
+        };
+        kr[i] += steg;
+        kvar -= steg;
+    }
+    tabell
+        .iter()
+        .zip(kr)
+        .filter(|(_, kr)| *kr != 0)
+        .map(|(r, kr)| {
+            let (kod, kronor) = match r.kod {
+                Kod::Plus(kod) => (kod, kr),
+                Kod::Minus(kod) => (kod, -kr),
+                Kod::Bada(plus, minus) => (if kr > 0 { plus } else { minus }, kr),
+            };
+            Ink2Post { ruta: r.ruta.into(), namn: r.namn.into(), kronor, kod: Some(kod) }
+        })
+        .collect()
 }
 
 /// Beräknar INK2R, INK2S-justeringar och förslag till bolagsskatt (20,6 %) för ett aktiebolag.
@@ -299,51 +305,36 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<Ink2Underlag> {
     let ub = tjanst::utgaende(db, ar).await?;
     let ror = tjanst::rorelser(db, ar.id, None, None, true).await?;
 
-    let mut tillg: BTreeMap<&'static str, (&'static str, i64, i64)> = BTreeMap::new();
-    let mut skuld: BTreeMap<&'static str, (&'static str, i64, i64)> = BTreeMap::new();
-    for (k, v) in &ub {
-        if let Some((r, n, t)) = ink2_balans_ruta(*k) {
-            let target = if *k < 2000 { &mut tillg } else { &mut skuld };
-            let e = target.entry(r).or_insert((n, t, 0));
-            e.2 += v.raw();
-        }
+    let mut utan_ruta = Vec::new();
+    let tillgangar =
+        summera(TILLGANGAR, ub.range(..2000).map(|(k, o)| (*k, o.raw())), false, &mut utan_ruta);
+    // Innan året är avslutat ligger resultatet kvar på resultatkontona. Det hör till fritt eget kapital.
+    let ej_overfort: i64 =
+        tjanst::rorelser(db, ar.id, None, None, false).await?.range(3000..).map(|(_, o)| o.raw()).sum();
+    let mut skulder: BTreeMap<u16, i64> = ub.range(2000..3000).map(|(k, o)| (*k, o.raw())).collect();
+    *skulder.entry(kontoplan::ARETS_RESULTAT_AB).or_insert(0) += ej_overfort;
+    let eget_kapital_och_skulder =
+        summera(EGET_KAPITAL_OCH_SKULDER, skulder.into_iter(), true, &mut utan_ruta);
+    let resultat = summera(RESULTAT, ror.range(3000..8990).map(|(k, o)| (*k, o.raw())), true, &mut utan_ruta);
+
+    let summa = |fran: u16, till: u16| -> i64 { ror.range(fran..till).map(|(_, o)| o.raw()).sum() };
+    let bokford_skatt_kr = kronor(summa(8900, 8990));
+    // Räknas från årets resultat, så att resultatet före skatt minus skatten alltid är lika med det
+    let res_fore_skatt_kr = kronor(-summa(3000, 8990)) + bokford_skatt_kr;
+    let mut just = justeringar(db, ar).await?;
+    for (konto, ore) in &utan_ruta {
+        just.varningar.push(format!(
+            "Konto {konto} har {} kr men ingen ruta i INK2R. Beloppet saknas i rutorna. Lägg in det för hand eller flytta det till ett annat konto.",
+            Ore(*ore).kr()
+        ));
     }
-
-    let mut res_map: BTreeMap<&'static str, (&'static str, i64, i64)> = BTreeMap::new();
-    let mut bokford_skatt_ore: i64 = 0;
-    let mut res_fore_skatt_ore: i64 = 0;
-
-    for (k, v) in &ror {
-        if *k < 3000 || *k >= 8990 {
-            continue;
-        }
-        if (8900..=8989).contains(k) {
-            bokford_skatt_ore += v.raw();
-        } else {
-            res_fore_skatt_ore += -v.raw();
-        }
-        if let Some((r, n, t)) = ink2_resultat_ruta(*k) {
-            let e = res_map.entry(r).or_insert((n, t, 0));
-            e.2 += v.raw();
-        }
+    let summa_tillgangar: i64 = tillgangar.iter().map(|p| p.kronor).sum();
+    let summa_skulder: i64 = eget_kapital_och_skulder.iter().map(|p| p.kronor).sum();
+    if utan_ruta.is_empty() && summa_tillgangar != summa_skulder {
+        just.varningar.push(format!(
+            "Balansräkningen i INK2R går inte ihop: tillgångarna är {summa_tillgangar} kr, eget kapital och skulder {summa_skulder} kr."
+        ));
     }
-
-    let to_vec = |m: BTreeMap<&'static str, (&'static str, i64, i64)>| -> Vec<Ink2Post> {
-        m.into_iter()
-            .filter_map(|(r, (n, t, ore))| {
-                let kr = avrunda_kvot(i128::from(ore * t), 100);
-                if kr == 0 {
-                    None
-                } else {
-                    Some(Ink2Post { ruta: r.to_string(), namn: n.to_string(), kronor: kr })
-                }
-            })
-            .collect()
-    };
-
-    let res_fore_skatt_kr = avrunda_kvot(i128::from(res_fore_skatt_ore), 100);
-    let bokford_skatt_kr = avrunda_kvot(i128::from(bokford_skatt_ore), 100);
-    let just = justeringar(db, ar).await?;
     let belopp = |punkt: &str| just.rader.iter().find(|r| r.punkt == punkt).map_or(0, |r| r.kronor);
     let ej_avdragsgilla_kr = belopp("4.3c");
     let ej_skattepliktiga_kr = belopp("4.5c");
@@ -353,9 +344,9 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<Ink2Underlag> {
 
     Ok(Ink2Underlag {
         ar: ar.etikett(),
-        tillgangar: to_vec(tillg),
-        eget_kapital_och_skulder: to_vec(skuld),
-        resultat: to_vec(res_map),
+        tillgangar,
+        eget_kapital_och_skulder,
+        resultat,
         bokfort_resultat_fore_skatt_kr: res_fore_skatt_kr,
         bokford_skatt_kr,
         ej_avdragsgilla_kr,

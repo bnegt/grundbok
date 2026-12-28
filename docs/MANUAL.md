@@ -331,7 +331,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 | Adress (`/api/v1/companies/{id}/closing/...?ar_id=`) | Visar |
 |---|---|
-| `ink2` | Räkenskapsschema, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut |
+| `ink2` | Räkenskapsschema (INK2R) med blankettens rutor och Skatteverkets fältkoder, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut och för konton som saknar ruta |
 | `allocation-funds` | Periodiseringsfonder per avsättningsår och när de senast ska återföras |
 | `review` | Punkterna att gå igenom, och den sparade genomgången |
 | `meeting-minutes/pdf` | Underlag till stämmoprotokoll. Det som inte är registrerat blir linjer att fylla i |

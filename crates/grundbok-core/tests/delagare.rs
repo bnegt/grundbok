@@ -1,0 +1,176 @@
+//! Delägare i handelsbolag: ändringar, resultatfördelning och kapital, med påhittade uppgifter.
+
+use chrono::NaiveDate;
+use grundbok_core::delagare::{self, Resultatdel, UppdateraDelagare};
+use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
+use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
+use grundbok_core::{angra, bokslut, ink4, Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
+
+struct Miljo {
+    db: Db,
+    ctx: ForetagCtx,
+}
+
+async fn miljo(form: Bolagsform) -> Miljo {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Två Bolagsmän".into(),
+        orgnr: "969700-1234".into(),
+        form,
+        metod: Metod::Faktura,
+        momsregistrerad: false,
+        momsperiod: None,
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "eva", "test"));
+    Miljo { db, ctx }
+}
+
+impl Miljo {
+    async fn delagare(&self, plats: u8, t: i64, n: i64) -> i64 {
+        foretag::lagg_till_delagare(&self.db, &self.ctx, plats, &format!("Delägare {plats}"), "person", "", t, n)
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Bokför och ger räkenskapsåret.
+    async fn bokfor(&self, datum: &str, rader: &[(u16, i64)]) -> i64 {
+        let ny = NyVerifikation {
+            datum: datum.parse::<NaiveDate>().unwrap(),
+            text: "Prov".into(),
+            motpart: "Prov".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: rader.iter().map(|&(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect(),
+            rattar_id: None,
+            i_last_period: false,
+        };
+        tjanst::bokfor(&self.db, &self.ctx, &ny).await.unwrap().verifikation.ar_id
+    }
+
+    async fn ar(&self, id: i64) -> Rakenskapsar {
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(self.db.pool()).await.unwrap()
+    }
+
+    /// (början, uttag, insatt, resultat, slut) per delägare
+    async fn kapital(&self, ar_id: i64) -> (bool, Vec<[i64; 5]>) {
+        let k = delagare::kapital(&self.db, &self.ctx, &self.ar(ar_id).await).await.unwrap();
+        let rader = k.delagare.iter().map(|d| [d.borjan, d.uttag, d.insatt, d.resultat, d.slut].map(|o| o.raw()));
+        (k.bekraftad, rader.collect())
+    }
+
+    async fn hinder(&self, ar_id: i64) -> String {
+        bokslut::arsavslut_hinder(&self.db, self.ctx.id(), ar_id).await.unwrap().join(" ")
+    }
+
+    async fn senaste_handelse(&self, kommando: &str) -> i64 {
+        sqlx::query_scalar("SELECT MAX(id) FROM handelse WHERE kommando = ? AND status = 'ok'")
+            .bind(kommando)
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
+    }
+}
+
+fn del(delagare_id: i64, belopp: i64) -> Resultatdel {
+    Resultatdel { delagare_id, belopp: Ore(belopp) }
+}
+
+#[tokio::test]
+async fn delagare_andras_och_tas_bort() {
+    let m = miljo(Bolagsform::Hb).await;
+    let (a, b, c) = (m.delagare(1, 1, 2).await, m.delagare(2, 1, 2).await, m.delagare(3, 1, 3).await);
+    let andra = |id, andring: UppdateraDelagare| {
+        let m = &m;
+        async move { delagare::uppdatera(&m.db, &m.ctx, id, &andring).await }
+    };
+    let d = andra(a, UppdateraDelagare { namn: Some(" Anna ".into()), andel_n: Some(3), ..Default::default() }).await.unwrap();
+    assert_eq!((d.namn.as_str(), d.andel_t, d.andel_n, d.plats), ("Anna", 1, 3, 1));
+    assert!(andra(a, UppdateraDelagare { namn: Some(" ".into()), ..Default::default() }).await.is_err());
+    assert!(andra(a, UppdateraDelagare { andel_t: Some(4), ..Default::default() }).await.is_err());
+    assert!(andra(a, UppdateraDelagare { roll: Some("komplementar".into()), ..Default::default() }).await.is_err());
+
+    m.bokfor("2024-03-01", &[(1910, 5_000), (2028, -5_000)]).await;
+    delagare::ta_bort(&m.db, &m.ctx, c).await.unwrap();
+    assert!(delagare::ta_bort(&m.db, &m.ctx, c).await.is_err());
+    let fel = delagare::ta_bort(&m.db, &m.ctx, b).await.unwrap_err().to_string();
+    assert!(fel.contains("finns i bokföringen"), "{fel}");
+    delagare::ta_bort(&m.db, &m.ctx, a).await.unwrap();
+    // Tillägget kan inte heller ångras när delägaren är använd
+    let handelse: i64 = sqlx::query_scalar("SELECT handelse_id FROM andring WHERE slag = 'Delagare' AND objekt = ? AND handling = 'ny'")
+        .bind(b)
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    assert!(angra::angra(&m.db, &m.ctx, handelse, false).await.is_err());
+
+    let enskild = miljo(Bolagsform::Enskild).await;
+    assert!(foretag::lagg_till_delagare(&enskild.db, &enskild.ctx, 1, "Eva", "person", "", 1, 1).await.is_err());
+}
+
+#[tokio::test]
+async fn fordelningen_bekraftas_fore_arsavslutet() {
+    let m = miljo(Bolagsform::Hb).await;
+    let (a, b) = (m.delagare(1, 1, 3).await, m.delagare(2, 1, 3).await);
+    let ar = m.bokfor("2024-03-01", &[(1910, 90_000), (3004, -90_000)]).await;
+    m.bokfor("2024-04-01", &[(2023, 10_000), (1910, -10_000)]).await;
+    m.bokfor("2024-05-01", &[(1910, 4_000), (2018, -4_000)]).await;
+    assert!(m.hinder(ar).await.contains("hela bolaget"));
+    let halva = UppdateraDelagare { andel_n: Some(2), ..Default::default() };
+    for id in [a, b] {
+        delagare::uppdatera(&m.db, &m.ctx, id, &halva).await.unwrap();
+    }
+    assert!(m.hinder(ar).await.contains("900,00 kr, är inte bekräftad"), "{}", m.hinder(ar).await);
+    assert_eq!(m.kapital(ar).await, (false, vec![[0, 0, 4_000, 45_000, 49_000], [0, -10_000, 0, 45_000, 35_000]]));
+    // Nästa år börjar med samma preliminära fördelning
+    let nasta = m.bokfor("2025-01-02", &[(1910, 100), (2028, -100)]).await;
+    assert_eq!(m.kapital(nasta).await.1[1], [35_000, 0, 100, 0, 35_100]);
+
+    let bekrafta = |delar: Option<Vec<Resultatdel>>| {
+        let m = &m;
+        async move { delagare::bekrafta_fordelning(&m.db, &m.ctx, ar, delar.as_deref()).await }
+    };
+    assert!(bekrafta(Some(vec![del(a, 60_000), del(b, 20_000)])).await.is_err(), "fel summa");
+    assert!(bekrafta(Some(vec![del(a, 90_000)])).await.is_err(), "en delägare saknas");
+    assert!(bekrafta(Some(vec![del(a, 45_000), del(a, 45_000)])).await.is_err());
+    assert_eq!(bekrafta(None).await.unwrap().delar[0].belopp, Ore(45_000));
+    assert_eq!(m.hinder(ar).await, "");
+
+    // Ändras resultatet ska det bekräftas igen
+    m.bokfor("2024-06-01", &[(1910, 10_000), (3004, -10_000)]).await;
+    assert!(bokslut::arsavslut(&m.db, &m.ctx, ar).await.is_err());
+    bekrafta(Some(vec![del(a, 75_000), del(b, 25_000)])).await.unwrap();
+    let handelse = m.senaste_handelse("bekrafta_resultatfordelning").await;
+    let v = bokslut::arsavslut(&m.db, &m.ctx, ar).await.unwrap().unwrap();
+    let rader: Vec<_> = v.rader.iter().map(|r| (r.konto_id, r.ore)).collect();
+    assert_eq!(rader, [(8999, 100_000), (2019, -75_000), (2029, -25_000)]);
+
+    assert_eq!(m.kapital(ar).await, (true, vec![[0, 0, 4_000, 75_000, 79_000], [0, -10_000, 0, 25_000, 15_000]]));
+    assert_eq!(m.kapital(nasta).await.1[1][0], 15_000);
+    let skatt = ink4::berakna(&m.db, &m.ar(ar).await).await.unwrap();
+    assert_eq!(skatt.delagare.iter().map(|d| d.skattemassigt_resultat_kr).collect::<Vec<_>>(), [750, 250]);
+
+    assert!(bekrafta(None).await.is_err(), "året är avslutat");
+    assert!(angra::angra(&m.db, &m.ctx, handelse, false).await.is_err());
+    let slag = UppdateraDelagare { slag: Some("foretag".into()), ..Default::default() };
+    assert!(delagare::uppdatera(&m.db, &m.ctx, a, &slag).await.is_err());
+}
+
+#[tokio::test]
+async fn forlust_och_ensam_delagare() {
+    let m = miljo(Bolagsform::Hb).await;
+    let a = m.delagare(1, 1, 2).await;
+    let ar = m.bokfor("2024-03-01", &[(5410, 30_001), (1910, -30_001)]).await;
+    assert!(m.hinder(ar).await.contains("minst två delägare"));
+    let b = m.delagare(2, 1, 2).await;
+    let f = delagare::bekrafta_fordelning(&m.db, &m.ctx, ar, None).await.unwrap();
+    assert_eq!(f.resultat, Ore(-30_001));
+    assert_eq!(f.delar.iter().map(|d| d.belopp.raw()).sum::<i64>(), -30_001);
+    assert_eq!((f.delar[0].delagare_id, f.delar[1].delagare_id), (a, b));
+    // En ny delägare gör att bekräftelsen inte gäller
+    m.delagare(3, 1, 2).await;
+    assert!(m.hinder(ar).await.contains("inte bekräftad"));
+}

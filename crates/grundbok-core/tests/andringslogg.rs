@@ -359,6 +359,15 @@ impl Miljo {
 
         let hb = self.foretag(Bolagsform::Hb, Metod::Faktura, false).await;
         self.kor(&hb, "lagg_till_delagare", json!({ "plats": 1, "namn": "Delägaren", "slag": "person", "andel_t": 1, "andel_n": 2 })).await;
+        let andra = json!({ "plats": 2, "namn": "Den andra", "slag": "person", "andel_t": 1, "andel_n": 3 });
+        let andra = self.kor(&hb, "lagg_till_delagare", andra).await["id"].clone();
+        self.kor(&hb, "uppdatera_delagare", json!({ "delagare_id": andra, "andel_n": 2 })).await;
+        let fel = json!({ "plats": 3, "namn": "Fel", "slag": "person", "andel_t": 1, "andel_n": 2 });
+        let fel = self.kor(&hb, "lagg_till_delagare", fel).await["id"].clone();
+        self.kor(&hb, "ta_bort_delagare", json!({ "delagare_id": fel })).await;
+        self.bokfor(&hb, "2024-01-02", &[(1910, 10_000), (3004, -10_000)]).await;
+        let ar = self.ar(&hb, 2024).await;
+        self.kor(&hb, "bekrafta_resultatfordelning", json!({ "ar_id": ar })).await;
     }
 
     /// Den senaste loggraden som text.

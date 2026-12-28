@@ -270,6 +270,11 @@ pub enum Bolagsform {
 }
 
 impl Bolagsform {
+    /// Handels- och kommanditbolag, där delägarna har var sitt kapital
+    pub fn har_delagare(self) -> bool {
+        matches!(self, Self::Hb | Self::Kb)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Enskild => "enskild",

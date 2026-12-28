@@ -377,6 +377,7 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     )
     .await
     .unwrap();
+    grundbok_core::delagare::bekrafta_fordelning(&db, &ctx, ar.id, None).await.unwrap();
     let slut_ver = bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap().unwrap();
     assert!(slut_ver.rader.iter().any(|r| r.konto_id == 2019));
     assert!(slut_ver.rader.iter().any(|r| r.konto_id == 2029));

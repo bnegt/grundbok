@@ -688,6 +688,10 @@ async fn spara_delagare(
         return Err(Fel::regel("Andelen måste vara större än noll"));
     }
     let mut tx = db.begin_handelse(ctx, "lagg_till_delagare").await?;
+    let (form,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if !matches!(form.as_str(), "hb" | "kb") {
+        return Err(Fel::regel("Bara handels- och kommanditbolag har delägare"));
+    }
     let res = sqlx::query(
         "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1031,7 +1035,7 @@ pub async fn byt_bolagsform(db: &Db, ctx: &ForetagCtx, form: Bolagsform) -> Resu
     .fetch_one(&mut *tx)
     .await?;
     if delagare {
-        return Err(Fel::regel("Företaget har delägare. Ångra att de lades till innan bolagsformen byts."));
+        return Err(Fel::regel("Företaget har delägare. Ta bort dem innan bolagsformen byts."));
     }
     if form == Bolagsform::Enskild && (annat_ar || fore.ar_borjar != 1) {
         return Err(Fel::regel("En enskild firma har kalenderår. Ändra räkenskapsåret så att det slutar den 31 december först."));

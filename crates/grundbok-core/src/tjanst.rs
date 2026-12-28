@@ -714,7 +714,18 @@ pub async fn ingaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
                 let mal = kapitalkonto(k, foretag.bolagsform());
                 *ny_ib.entry(mal).or_insert(Ore::ZERO) += o;
             }
-            if !kvar.is_zero() {
+            let delagare = if foretag.bolagsform().har_delagare() && !kvar.is_zero() {
+                crate::delagare::alla(&mut *db.pool().acquire().await?, foretag.id).await?
+            } else {
+                Vec::new()
+            };
+            if !delagare.is_empty() {
+                // Förra året är inte avslutat än, så delägarnas delar är preliminära
+                for (plats, ore) in crate::delagare::fordela(fore, &delagare, kvar) {
+                    let mal = kontoplan::delagarkonto(plats, "kapital").unwrap_or(kontoplan::EGET_KAPITAL);
+                    *ny_ib.entry(mal).or_insert(Ore::ZERO) += ore;
+                }
+            } else if !kvar.is_zero() {
                 let mal = match foretag.bolagsform() {
                     Bolagsform::Ab => kontoplan::FOREGAENDE_RESULTAT,
                     Bolagsform::Enskild | Bolagsform::Hb | Bolagsform::Kb => kontoplan::EGET_KAPITAL,
@@ -761,7 +772,7 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
 
 /// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
 pub(crate) async fn resultat_tx(
-    tx: &mut SkrivTx<'_>,
+    conn: &mut SqliteConnection,
     ar_id: i64,
 ) -> Result<Ore> {
     let (summa,): (i64,) = sqlx::query_as(
@@ -771,7 +782,7 @@ pub(crate) async fn resultat_tx(
          WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id >= 3000",
     )
     .bind(ar_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(conn)
     .await?;
     Ok(Ore(summa))
 }

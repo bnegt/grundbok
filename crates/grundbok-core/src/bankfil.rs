@@ -20,7 +20,7 @@ pub struct Kolumner {
     #[serde(default)]
     pub saldo: Option<usize>,
     /// Valfri extra textkolumn (t.ex. Swedbanks `Referens`) som läggs före texten när de skiljer sig åt.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referens: Option<usize>,
 }
 

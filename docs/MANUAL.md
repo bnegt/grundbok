@@ -130,7 +130,9 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
    sudo systemctl enable --now grundbok.service
    ```
 
-Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
+Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`. Krypteringsnyckeln till sparade AI-nycklar ligger för sig i `/var/lib/grundbok-nyckel`.
+
+Uppgraderar du från en tjänstefil utan `GRUNDBOK_NYCKELFIL` kopierar du in den nya och kör `daemon-reload` och `restart`. Med den gamla startar servern, men det går inte att spara någon AI-nyckel.
 
 ### Flera datorer mot en gemensam server
 
@@ -183,7 +185,7 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 - **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut. När lösenordet ändras slutar användarens andra sessioner att gälla.
 - **Glömt lösenord:** Den som kan läsa filerna i datakatalogen kan välja ett nytt lösenord åt en användare, och kommer ändå åt hela bokföringen där. Koden visas aldrig i svaret eller loggen. Det går bara i lokalt läge.
 - **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma. Bara bilder och PDF visas i webbläsaren, andra filtyper laddas ner.
-- **AI-nycklar:** API-nycklar som sparas i databasen (under *Företaget → AI och kvittoavläsning*) krypteras med autentiserad kryptering (`XChaCha20-Poly1305`) där företaget och leverantören binds till chiffertexten. Huvudnyckeln sparas **utanför datakatalogen** (skyddad med Windows DPAPI i `%APPDATA%\Grundbok\ai.key` på Windows, eller i `~/.config/grundbok/ai.key` med rättigheten `0600` på Linux/macOS; kan styras med miljövariabeln `GRUNDBOK_NYCKELFIL`). En kopia av enbart databasen eller datakatalogen räcker därför inte för att läsa API-nycklarna. Skyddet gäller databasfilen och säkerhetskopior – den som har full åtkomst till användarkontots filer på samma dator kan fortfarande komma åt nyckelfilen på Linux. Vid återställning på en ny dator startar Grundbok som vanligt och bokföringen påverkas inte; du behöver bara ange API-nyckeln igen (eller använda miljövariablerna `GRUNDBOK_ANTHROPIC_KEY`, `GRUNDBOK_OPENAI_KEY` eller `GRUNDBOK_GEMINI_KEY`). Nycklar hanteras i minnet via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
+- **AI-nycklar:** API-nycklar som sparas i databasen (under *Företaget → AI och kvittoavläsning*) krypteras med autentiserad kryptering (`XChaCha20-Poly1305`) där företaget och leverantören binds till chiffertexten. Huvudnyckeln sparas **utanför datakatalogen** (skyddad med Windows DPAPI i `%APPDATA%\Grundbok\ai.key` på Windows, eller i `~/.config/grundbok/ai.key` med rättigheten `0600` på Linux/macOS; kan styras med miljövariabeln `GRUNDBOK_NYCKELFIL`). Filen skapas första gången en AI-nyckel sparas. Går det inte startar Grundbok ändå, och felet kommer när nyckeln ska sparas. **Säkerhetskopiera nyckelfilen för sig**, helst på en annan plats än databasen. En kopia av enbart databasen eller datakatalogen räcker därför inte för att läsa API-nycklarna. Skyddet gäller databasfilen och säkerhetskopior – den som har full åtkomst till användarkontots filer på samma dator kan fortfarande komma åt nyckelfilen på Linux. Vid återställning på en ny dator startar Grundbok som vanligt och bokföringen påverkas inte; du behöver bara ange API-nyckeln igen (eller använda miljövariablerna `GRUNDBOK_ANTHROPIC_KEY`, `GRUNDBOK_OPENAI_KEY` eller `GRUNDBOK_GEMINI_KEY`). Nycklar hanteras i minnet via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
 - **Webhooks:** Alla utgående webhooks signeras med HMAC-SHA256 i headern `X-Grundbok-Signature: sha256=<hex>`.
 
 ---
@@ -603,6 +605,8 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (databasen `grundbok.sqlite3`, mappen `filer/` och eventuell plugin-data under `plugins/<namn>/data/`), **eller**
 2. Ladda ner allt under **Företaget → Exportera bokföringen**, eller med `GET /api/v1/companies/{id}/package`. Zip-filen innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler, undertecknade årsbokslut och fakturamallens bilder.
+
+Nyckelfilen till sparade AI-nycklar följer inte med i någon av dem. Spara en egen kopia av `ai.key` (var den ligger står under [AI-nycklar](#3-säkerhet), på Linux-tjänsten i `/var/lib/grundbok-nyckel`), eller ange AI-nycklarna igen efter en återställning. På Windows går filen bara att läsa av samma användare på samma dator, så där behöver nycklarna anges igen på en ny dator.
 
 Zip-filen är till för arkivet, revisorn eller ett annat program, och går inte att läsa in i Grundbok igen. För att kunna återställa Grundbok behövs `--data-dir`.
 

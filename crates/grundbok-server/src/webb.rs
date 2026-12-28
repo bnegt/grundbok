@@ -380,6 +380,7 @@ const FILER: &[(&str, &str, &str)] = &[
     ("offerter.js", JS, include_str!("../../../clients/web/offerter.js")),
     ("kunder.js", JS, include_str!("../../../clients/web/kunder.js")),
     ("foretag.js", JS, include_str!("../../../clients/web/foretag.js")),
+    ("mall.js", JS, include_str!("../../../clients/web/mall.js")),
     ("bank.js", JS, include_str!("../../../clients/web/bank.js")),
     ("bankregler.js", JS, include_str!("../../../clients/web/bankregler.js")),
     ("avstamning.js", JS, include_str!("../../../clients/web/avstamning.js")),
@@ -392,7 +393,8 @@ const FILER: &[(&str, &str, &str)] = &[
 ];
 
 /// Sidan får bara ladda egna filer och prata med den egna servern, och ingen annan sida får bädda in den.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; \
+/// `blob:` i ramar är förhandsvisningen av fakturamallen, som sidan själv har hämtat.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self' blob:; \
 form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn fil(typ: &'static str, innehall: &'static str) -> Response {

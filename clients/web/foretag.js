@@ -1,4 +1,5 @@
 import { hamta, utfor } from "./api.js";
+import { fakturamall } from "./mall.js";
 import { el, falt, formular, idag, lista } from "./dom.js";
 
 /** Det som fakturan behöver men som inte är ifyllt. Den kan utfärdas ändå, eftersom små fakturor får vara enklare. */
@@ -51,7 +52,11 @@ function grunderna(f, forsta, ladda) {
     }));
 }
 
-export async function foretaget({ foretag, farAdministrera, bytNamn, adress, gaTill }) {
+export function foretaget(sida) {
+  return sida.del === "mall" ? fakturamall(sida) : uppgifterna(sida);
+}
+
+async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }) {
   const [f, fakturor, ar] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`),
     hamta(`/companies/${foretag.id}/fiscal-years`)]);
   const rubrik = el("h1", {}, "Företaget");
@@ -94,7 +99,8 @@ export async function foretaget({ foretag, farAdministrera, bytNamn, adress, gaT
     sparat.textContent = "Uppgifterna är sparade.";
   });
   form.addEventListener("input", () => { sparat.textContent = ""; });
-  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."), form, sparat,
+  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."),
+    el("p", {}, el("a", { href: `${adress}/mall` }, "Ändra hur fakturor, offerter och följesedlar ser ut")), form, sparat,
     !fakturor.some((x) => x.nummer) && nummerserie(foretag, f.nasta_fakturanr),
     ar.every((a) => a.nasta_vernr === 1 && !a.stangt) && grunderna(f, ar[0], () => gaTill(adress))];
 }

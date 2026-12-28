@@ -119,7 +119,9 @@ async function visaVerifikation(sida) {
   return [
     el("p", {}, el("a", { href: `${adress}?ar=${ver.ar_id}` }, "Alla verifikationer")),
     el("div", { class: "rubrikrad" }, el("h1", {}, `${v.nr} ${ver.text}`),
-      farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta")),
+      farSkriva && el("div", { class: "knappar" },
+        el("a", { class: "knapp", href: `${adress}/ny?kopia=${ver.id}` }, "Kopiera till ny"),
+        farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta"))),
     el("dl", {},
       uppgift("Datum", ver.datum), uppgift("Motpart", ver.motpart), uppgift("Hänvisning", ver.hanvisning),
       uppgift("Bokförd", tidpunkt(ver.skapad)),
@@ -254,19 +256,25 @@ async function egetUttag({ foretag, adress, farSkriva, gaTill }) {
   ];
 }
 
-async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
+/* Med `?kopia=` i adressen är texten, motparten och raderna ifyllda från en tidigare verifikation. */
+async function nyVerifikation({ foretag, fraga, adress, farSkriva, gaTill }) {
   if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
-  const { ruta, las } = radredigerare(await hamta(`/companies/${foretag.id}/accounts`));
+  const kopia = fraga.get("kopia");
+  const [konton, fran] = await Promise.all([hamta(`/companies/${foretag.id}/accounts`),
+    kopia && hamta(`/companies/${foretag.id}/vouchers/${encodeURIComponent(kopia)}`)]);
+  const { ruta, las } = radredigerare(konton, fran ? medKonto(fran.rader) : undefined);
   return [
     el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
     el("h1", {}, "Ny verifikation"),
+    fran && el("p", {}, "Ifylld från ", el("a", { href: `${adress}/${fran.verifikation.id}` }, fran.nr),
+      ". Datumet är dagens. Hänvisningen och underlaget följer inte med."),
     ...medGranskning({
       foretag,
       kommando: "bokfor_verifikation",
       faltlista: [el("div", { class: "faltrad" },
         falt("Datum", "datum", { type: "date", required: true, value: idag() }),
-        falt("Text", "text", { required: true, autofocus: true }, "Vad det gäller"),
-        falt("Motpart", "motpart", { required: true }, "Den du köpt av eller sålt till"),
+        falt("Text", "text", { required: true, autofocus: true, value: fran?.verifikation.text }, "Vad det gäller"),
+        falt("Motpart", "motpart", { required: true, value: fran?.verifikation.motpart }, "Den du köpt av eller sålt till"),
         falt("Hänvisning", "hanvisning", {}, "Till exempel ett fakturanummer")), ruta],
       uppgifter: (data) => ({ ...Object.fromEntries(data), rader: las() }),
       visa: (p) => forhandsvisning(null, p),

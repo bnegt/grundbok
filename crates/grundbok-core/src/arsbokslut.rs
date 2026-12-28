@@ -341,10 +341,8 @@ pub async fn uppratta_med_anstallda(
                 return Err(Fel::regel("Upplysningarna U1–U4 hör till förenklat årsbokslut, inte till årsredovisning"));
             }
             let k2 = k2_ab::berakna_med_anstallda(db, ar, medelantal_anstallda).await?;
-            if k2.medelantal_anstallda.is_none() {
-                return Err(Fel::regel(
-                    "Det finns bokförda lönekostnader under året. Ange medelantal_anstallda för Not 3 i årsredovisningen (ÅRL 5 kap. 20 §).",
-                ));
+            if !k2.fel.is_empty() {
+                return Err(Fel::regel(k2.fel.join(" ")));
             }
             let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
             ("arsredovisning", serde_json::to_string(&k2)?, bytes)
@@ -411,7 +409,7 @@ pub async fn uppratta_med_anstallda(
     Ok(row)
 }
 
-async fn neka_om_undertecknat(conn: &mut sqlx::SqliteConnection, foretag_id: i64, ar_id: i64) -> Result<()> {
+pub(crate) async fn neka_om_undertecknat(conn: &mut sqlx::SqliteConnection, foretag_id: i64, ar_id: i64) -> Result<()> {
     let last: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM arsbokslut WHERE foretag_id = ? AND ar_id = ? AND undertecknat_id IS NOT NULL LIMIT 1",
     )

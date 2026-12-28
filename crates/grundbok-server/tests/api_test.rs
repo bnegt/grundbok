@@ -2422,6 +2422,56 @@ async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
 }
 
 #[tokio::test]
+async fn kontroll_visar_ok_bokforing_och_bankskillnad() {
+    let (app, fid, token, _dir) = test_app().await;
+    let skicka = |metod: &str, uri: String, body: Option<serde_json::Value>| {
+        let mut b = Request::builder()
+            .method(metod)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-actor-id", "1");
+        let kropp = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        b.body(kropp).unwrap()
+    };
+
+    // En balanserad verifikation och en bankimport med saldo som skiljer sig från bokfört
+    let ver = serde_json::json!({
+        "datum": "2025-05-02", "text": "Insättning", "motpart": "Ägaren",
+        "rader": [{ "konto": 1930, "ore": 50000 }, { "konto": 2018, "ore": -50000 }]
+    });
+    let r = app.clone().oneshot(skicka("POST", format!("/api/v1/companies/{fid}/vouchers"), Some(ver))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let imp = serde_json::json!({
+        "format": "csv", "filnamn": "k.csv", "konto": 1930, "delimiter": ";",
+        "datum_col": 0, "text_col": 1, "belopp_col": 2, "saldo_col": 3,
+        "innehall": "Datum;Text;Belopp;Saldo\n2025-05-02;Insättning;500,00;800,00\n"
+    });
+    let r = app.clone().oneshot(skicka("POST", format!("/api/v1/companies/{fid}/bank/import"), Some(imp))).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = app
+        .oneshot(skicka("GET", format!("/api/v1/companies/{fid}/checks?dag=2025-05-31"), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let k: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(k["ok"], true, "{k}");
+    assert!(k["obalanserade"].as_array().unwrap().is_empty());
+    assert!(k["nummerfel"].as_array().unwrap().is_empty());
+    let bank = k["bank"].as_array().unwrap().iter().find(|b| b["konto"] == 1930).unwrap();
+    assert_eq!(bank["bokfort_ore"], 50000);
+    assert_eq!(bank["bank_ore"], 80000);
+    assert_eq!(bank["skillnad"], 30000);
+}
+
+#[tokio::test]
 async fn bankfil_granskas_och_valda_rader_importeras_via_api() {
     let (app, fid, token, _dir) = test_app().await;
     let anropa = |metod: &'static str, vag: &'static str, data: serde_json::Value| {

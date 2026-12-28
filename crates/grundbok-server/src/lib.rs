@@ -1336,6 +1336,20 @@ async fn export_package_ep(
         .into_response())
 }
 
+async fn kontroll_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<DagQuery>,
+) -> ApiResult<Json<grundbok_core::kontroll::Bokforingskontroll>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let dag = match q.dag {
+        Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
+        None => grundbok_core::types::idag(),
+    };
+    Ok(Json(grundbok_core::kontroll::kontrollera(&state.db, &state.store, &ctx, dag).await?))
+}
+
 async fn kontrollera_filer_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2694,6 +2708,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/system-docs/{doc_id}", get(hamta_dokumentation_ep))
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/files/check", get(kontrollera_filer_ep))
+        .route("/api/v1/companies/{company_id}/checks", get(kontroll_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
         .route("/api/v1/companies/{company_id}/closing/k1/pdf", get(k1_pdf_ep))

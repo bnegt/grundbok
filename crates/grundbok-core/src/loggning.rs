@@ -104,6 +104,14 @@ pub const TABELLER: &[LoggTabell] = &[
         )
     },
     LoggTabell::ny("dokumentrad", "Dokumentrad", Fritt, "{r}.beskrivning"),
+    LoggTabell {
+        dolda: &["fodelsedatum", "manadslon_ore", "skatteavdrag_ore"],
+        ..LoggTabell::ny("egen_anstalld", "Anställd", Regler, "{r}.namn")
+    },
+    LoggTabell {
+        dolda: &["brutto_ore", "skatt_ore", "netto_ore", "arbetsgivaravgift_ore"],
+        ..LoggTabell::ny("egen_loneutbetalning", "Löneutbetalning", Bokfort, "{r}.ar || '-' || printf('%02d', {r}.manad)")
+    },
     LoggTabell { adresser: &["bas_url"], ..LoggTabell::ny("extern_modul", "ExternModul", Fritt, "{r}.namn") },
     LoggTabell::ny("faktura", "Faktura", Bokfort, "COALESCE('Faktura ' || {r}.nummer, 'Utkast ' || {r}.id)"),
     LoggTabell::ny("fakturagodkannande", "Fakturagodkannande", Fritt, "''"),

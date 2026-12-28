@@ -1083,3 +1083,68 @@ pub fn stammoprotokoll_pdf(p: &crate::ab_bokslut::Stammoprotokoll) -> Vec<u8> {
     }
     build_single_page_pdf(&c.buf)
 }
+
+/// Lönebesked som PDF för en utbetalning av egen lön i aktiebolag (#311).
+pub fn lonebesked_pdf(b: &crate::egen_lon::Lonebesked) -> Vec<u8> {
+    let mut c = PdfCanvas::new();
+    c.text("F2", 18.0, VANSTER, 785.0, "Lönebesked");
+    c.text("F1", 10.5, HOGER - 160.0, 785.0, &format!("Period: {}-{:02}", b.ar, b.manad));
+    c.text("F1", 10.5, HOGER - 160.0, 770.0, &format!("Utbetalningsdag: {}", b.utbetalningsdag));
+
+    c.text("F2", 10.0, VANSTER, 750.0, "Arbetsgivare");
+    c.text("F1", 10.0, VANSTER, 736.0, &b.foretag);
+    if !b.orgnr.is_empty() {
+        c.text("F1", 10.0, VANSTER, 722.0, &format!("Org.nr: {}", b.orgnr));
+    }
+
+    c.text("F2", 10.0, 310.0, 750.0, "Anställd");
+    c.text("F1", 10.0, 310.0, 736.0, &b.anstalld_namn);
+    c.text("F1", 10.0, 310.0, 722.0, &format!("Födelsedatum: {}", b.fodelsedatum));
+
+    let mut y = 685.0;
+    c.hline(VANSTER, HOGER, y);
+    y -= 16.0;
+    c.text("F2", 10.0, VANSTER, y, "Specifikation");
+    c.text("F2", 10.0, HOGER - 95.0, y, "Belopp (kr)");
+    y -= 8.0;
+    c.hline(VANSTER, HOGER, y);
+
+    let rader = [
+        ("Bruttolön (månadslön)", format!("{} kr", b.brutto_ore.kr())),
+        ("Preliminärskatteavdrag", format!("-{} kr", b.skatt_ore.kr())),
+    ];
+    for (etikett, belopp) in rader {
+        y -= 18.0;
+        c.text("F1", 10.5, VANSTER, y, etikett);
+        c.text("F1", 10.5, HOGER - 95.0, y, &belopp);
+    }
+
+    y -= 12.0;
+    c.hline(VANSTER, HOGER, y);
+    y -= 20.0;
+    c.text("F2", 12.0, VANSTER, y, "Att utbetala (nettolön)");
+    c.text("F2", 12.0, HOGER - 95.0, y, &format!("{} kr", b.netto_ore.kr()));
+    y -= 10.0;
+    c.hline(VANSTER, HOGER, y);
+
+    y -= 28.0;
+    c.text("F2", 10.0, VANSTER, y, "Arbetsgivaravgifter (betalas av arbetsgivaren)");
+    y -= 16.0;
+    c.text("F1", 10.0, VANSTER, y, &b.avgift_text);
+    c.text("F1", 10.0, HOGER - 95.0, y, &format!("{} kr", b.arbetsgivaravgift_ore.kr()));
+
+    y -= 32.0;
+    c.text("F2", 10.0, VANSTER, y, &format!("Ackumulerat under {}", b.ar));
+    y -= 16.0;
+    for (etikett, belopp) in [
+        ("Bruttolön hittills i år", format!("{} kr", b.ack_brutto_ore.kr())),
+        ("Avdragen skatt hittills i år", format!("{} kr", b.ack_skatt_ore.kr())),
+        ("Utbetald nettolön hittills i år", format!("{} kr", b.ack_netto_ore.kr())),
+    ] {
+        c.text("F1", 10.0, VANSTER, y, etikett);
+        c.text("F1", 10.0, HOGER - 95.0, y, &belopp);
+        y -= 15.0;
+    }
+
+    build_single_page_pdf(&c.buf)
+}

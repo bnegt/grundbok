@@ -7,6 +7,7 @@ import { foretaget } from "./foretag.js";
 import { forslag } from "./forslag.js";
 import { inventarier } from "./inventarier.js";
 import { kunder } from "./kunder.js";
+import { lon } from "./lon.js";
 import { offerter } from "./offerter.js";
 import { oversikt } from "./oversikt.js";
 import { rapporter } from "./rapporter.js";
@@ -27,6 +28,7 @@ const SIDOR = {
   offerter: ["Offerter", offerter],
   kunder: ["Kunder", kunder],
   inventarier: ["Inventarier", inventarier],
+  lon: ["Lön", lon],
   rapporter: ["Rapporter", rapporter],
   bokslut: ["Bokslut", bokslut],
   foretag: ["Företaget", foretaget],

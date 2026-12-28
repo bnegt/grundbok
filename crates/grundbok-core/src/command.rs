@@ -21,6 +21,7 @@ use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::delagare;
 use crate::dokument;
+use crate::egen_lon;
 use crate::faktura::{self, NyFakturaRad};
 use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
@@ -457,6 +458,18 @@ pub enum Command {
         /// Alla punkter i `closing/review`
         klara: Vec<String>,
     },
+    SparaEgenAnstalld {
+        #[serde(flatten)]
+        uppgifter: egen_lon::SparaAnstalld,
+    },
+    BokforEgenLon {
+        #[serde(flatten)]
+        lon: egen_lon::BokforLon,
+    },
+    BokforLoneskatt {
+        loneutbetalning_id: i64,
+        datum: NaiveDate,
+    },
     AbBokforPeriodiseringsfond {
         ar_id: i64,
         belopp: Ore,
@@ -702,6 +715,9 @@ impl Command {
             Self::AbTaBortBolagsskatt { .. } => "ab_ta_bort_bolagsskatt",
             Self::AbSparaSkattejusteringar { .. } => "ab_spara_skattejusteringar",
             Self::AbSparaGenomgang { .. } => "ab_spara_genomgang",
+            Self::SparaEgenAnstalld { .. } => "spara_egen_anstalld",
+            Self::BokforEgenLon { .. } => "bokfor_egen_lon",
+            Self::BokforLoneskatt { .. } => "bokfor_loneskatt",
             Self::AbBokforPeriodiseringsfond { .. } => "ab_bokfor_periodiseringsfond",
             Self::AbAterforPeriodiseringsfond { .. } => "ab_aterfor_periodiseringsfond",
             Self::AbBokforVinstdisposition { .. } => "ab_bokfor_vinstdisposition",
@@ -824,6 +840,9 @@ impl Command {
             CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
             CommandSpec { command: "ab_spara_skattejusteringar", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara skattemässiga justeringar och tidigare underskott (INK2S)" },
             CommandSpec { command: "ab_spara_genomgang", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara att bokslutet är genomgånget, med vem och när" },
+            CommandSpec { command: "spara_egen_anstalld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Lön och födelsedatum döljs i loggen. Ändra uppgifterna direkt under Lön."), beskrivning: "Spara uppgifter för den enda anställda i ett aktiebolag" },
+            CommandSpec { command: "bokfor_egen_lon", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför månadens egen lön och arbetsgivaravgifter i ett aktiebolag" },
+            CommandSpec { command: "bokfor_loneskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "För över månadens personalskatt (2710) och arbetsgivaravgifter (2731) till skattekontot (1630)" },
             CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2120–2129)" },
             CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110–2129/8819)" },
             CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
@@ -1467,6 +1486,25 @@ async fn kor(
         }
         Command::AbSparaGenomgang { ar_id, klara } => {
             serde_json::to_value(Box::pin(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara)).await?)?
+        }
+        Command::SparaEgenAnstalld { uppgifter } => {
+            serde_json::to_value(Box::pin(egen_lon::spara_anstalld(db, ctx, &uppgifter)).await?)?
+        }
+        Command::BokforEgenLon { lon } => {
+            if dry_run {
+                serde_json::to_value(Box::pin(egen_lon::provkor_egen_lon(db, ctx, &lon)).await?)?
+            } else {
+                let (post, ver) = Box::pin(egen_lon::bokfor_egen_lon(db, ctx, &lon)).await?;
+                json!({ "utbetalning": post, "verifikation": Box::pin(versvar(db, ctx, ver, false)).await? })
+            }
+        }
+        Command::BokforLoneskatt { loneutbetalning_id, datum } => {
+            if dry_run {
+                serde_json::to_value(Box::pin(egen_lon::provkor_loneskatt(db, ctx, loneutbetalning_id, datum)).await?)?
+            } else {
+                let ver = Box::pin(egen_lon::bokfor_loneskatt(db, ctx, loneutbetalning_id, datum)).await?;
+                Box::pin(versvar(db, ctx, ver, false)).await?
+            }
         }
         Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
             let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;

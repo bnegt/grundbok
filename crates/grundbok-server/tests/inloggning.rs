@@ -199,3 +199,34 @@ async fn origin_och_host_jamfors_med_hela_vardnamnet() {
         assert_eq!(halsa("host", h).await, StatusCode::FORBIDDEN, "{h:?}");
     }
 }
+
+#[tokio::test]
+async fn nyckel_for_forslag_kan_foresla_och_ta_tillbaka_men_inte_godkanna() {
+    let (app, db, _dir) = tom_server().await;
+    let bearer = format!("Bearer {TOKEN}");
+    let som_ett = [("authorization", bearer.as_str()), ("x-actor-id", "1")];
+    post(&app, "/api/v1/auth/users", &som_ett[..1], &anvandare("anna")).await;
+    let fid = post(&app, "/api/v1/companies", &som_ett, &foretaget(1)).await.1["id"].as_i64().unwrap();
+    let ctx = ForetagCtx::new(fid, Actor::new(1, "anna", "test"));
+    let (_, nyckel) = foretag::skapa_api_nyckel(&db, &ctx, "ai", &["las".into(), "forslag".into()]).await.unwrap();
+    let nyckel = format!("Bearer {nyckel}");
+    let nyckel = [("authorization", nyckel.as_str())];
+    let adress = format!("/api/v1/companies/{fid}/commands");
+    let ver = json!({ "command": "bokfor_verifikation", "payload": { "datum": "2025-03-10", "text": "Köp", "motpart": "Järnia",
+        "rader": [{ "konto": 5410, "ore": 100 }, { "konto": 1930, "ore": -100 }] } });
+    let foresla = json!({ "command": "foresla_bokforing", "payload": { "motivering": "Prov", "kommando": ver } });
+    let med_id = |namn: &str, id: &Value| json!({ "command": namn, "payload": { "forslag_id": id } });
+
+    assert_eq!(post(&app, &adress, &nyckel, &ver).await.0, StatusCode::UNAUTHORIZED);
+    let (status, forsta) = post(&app, &adress, &nyckel, &foresla).await;
+    assert_eq!(status, StatusCode::CREATED, "{forsta}");
+    let id = &forsta["result"]["id"];
+    assert_eq!(post(&app, &adress, &nyckel, &med_id("godkann_forslag", id)).await.0, StatusCode::UNAUTHORIZED);
+    let (_, svar) = post(&app, &adress, &nyckel, &med_id("ta_tillbaka_forslag", id)).await;
+    assert_eq!(svar["result"]["status"], "tillbaka");
+
+    let id = post(&app, &adress, &nyckel, &foresla).await.1["result"]["id"].clone();
+    let godkann = format!("/api/v1/companies/{fid}/proposals/{id}/approve");
+    let (status, svar) = post(&app, &godkann, &som_ett, &json!({ "svar": "" })).await;
+    assert!(status.is_success() && svar["verifikation"]["id"].is_i64(), "{svar}");
+}

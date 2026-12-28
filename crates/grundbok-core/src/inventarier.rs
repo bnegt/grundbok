@@ -149,6 +149,48 @@ pub async fn skapa_aldre_inventarie(
     anteckning: &str,
     avskrivet_ore: Ore,
 ) -> Result<Inventarie> {
+    skapa_inventarie_med_underlag(
+        db,
+        ctx,
+        namn,
+        konto,
+        anskaffad,
+        anskaffning_ore,
+        anvandningstid,
+        anteckning,
+        avskrivet_ore,
+        None,
+    )
+    .await
+}
+
+async fn koppla_underlag_till_inventarie(
+    tx: &mut SkrivTx<'_>,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+) -> Result<()> {
+    let u = crate::underlag::hamta_underlag(tx, ctx, underlag_id).await?;
+    if u.status != "bokford" && u.status != "bilaga" {
+        crate::underlag::markera_bilaga_tx(tx, ctx, u.id, None).await?;
+    }
+    Ok(())
+}
+
+/// Registrerar ett inventarie och kopplar valfritt en faktura/ett underlag till det.
+/// Ett obokfört underlag får statusen `bilaga` så att det inte bokförs två gånger.
+#[allow(clippy::too_many_arguments)]
+pub async fn skapa_inventarie_med_underlag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    namn: &str,
+    konto: u16,
+    anskaffad: NaiveDate,
+    anskaffning_ore: Ore,
+    anvandningstid: Option<u16>,
+    anteckning: &str,
+    avskrivet_ore: Ore,
+    underlag_id: Option<i64>,
+) -> Result<Inventarie> {
     if namn.trim().is_empty() {
         return Err(Fel::regel("Ange inventariets namn"));
     }
@@ -171,15 +213,19 @@ pub async fn skapa_aldre_inventarie(
         }
         avskrivningar.insert(TIDIGARE, avskrivet_ore.raw());
     }
+    if let Some(uid) = underlag_id {
+        koppla_underlag_till_inventarie(&mut tx, ctx, uid).await?;
+    }
     let res = sqlx::query(
-        "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, anvandningstid, anteckning, avskrivningar) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, underlag_id, anvandningstid, anteckning, avskrivningar) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(ctx.id())
     .bind(namn.trim())
     .bind(i64::from(konto))
     .bind(anskaffad.format("%Y-%m-%d").to_string())
     .bind(anskaffning_ore.raw())
+    .bind(underlag_id)
     .bind(anvandningstid.map(i64::from))
     .bind(anteckning.trim())
     .bind(serde_json::to_string(&avskrivningar)?)
@@ -208,6 +254,13 @@ async fn hamta(conn: &mut SqliteConnection, foretag_id: i64, inventarie_id: i64)
         .ok_or_else(|| Fel::saknas("Inventarien finns inte"))
 }
 
+fn deserialize_valfri_koppling<'de, D>(deserializer: D) -> std::result::Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
 /// Ändringar av ett inventarie. Det som är `None` behålls.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UppdateraInventarie {
@@ -215,9 +268,12 @@ pub struct UppdateraInventarie {
     pub anteckning: Option<String>,
     /// Användningstid i år. Gäller avskrivningar som bokförs från och med nu.
     pub anvandningstid: Option<u16>,
+    /// Kopplat underlag (faktura/kvitto). Utelämnat fält behåller nuvarande, `null` tar bort kopplingen.
+    #[serde(default, deserialize_with = "deserialize_valfri_koppling")]
+    pub underlag_id: Option<Option<i64>>,
 }
 
-/// Ändrar namn, anteckning eller användningstid. Avskrivningar som redan är bokförda ändras inte.
+/// Ändrar namn, anteckning, användningstid eller kopplat underlag. Avskrivningar som redan är bokförda ändras inte.
 pub async fn uppdatera_inventarie(
     db: &Db,
     ctx: &ForetagCtx,
@@ -232,10 +288,19 @@ pub async fn uppdatera_inventarie(
     }
     let mut tx = db.begin_handelse(ctx, "uppdatera_inventarie").await?;
     let fore = hamta(&mut tx, ctx.id(), inventarie_id).await?;
-    sqlx::query("UPDATE inventarie SET namn = ?, anteckning = ?, anvandningstid = ? WHERE id = ?")
+    let nytt_underlag_id = match andring.underlag_id {
+        Some(Some(uid)) => {
+            koppla_underlag_till_inventarie(&mut tx, ctx, uid).await?;
+            Some(uid)
+        }
+        Some(None) => None,
+        None => fore.underlag_id,
+    };
+    sqlx::query("UPDATE inventarie SET namn = ?, anteckning = ?, anvandningstid = ?, underlag_id = ? WHERE id = ?")
         .bind(andring.namn.as_deref().map_or(fore.namn.as_str(), str::trim))
         .bind(andring.anteckning.as_deref().map_or(fore.anteckning.as_str(), str::trim))
         .bind(andring.anvandningstid.map(i64::from).or(fore.anvandningstid))
+        .bind(nytt_underlag_id)
         .bind(fore.id)
         .execute(&mut *tx)
         .await?;

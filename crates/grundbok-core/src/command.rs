@@ -330,6 +330,9 @@ pub enum Command {
         /// Det som redan är avskrivet när ett äldre inventarie läggs in (inte enskild firma)
         #[serde(default)]
         avskrivet_ore: Ore,
+        /// Valfritt underlag (faktura/kvitto) som hör till inventariet. Obokfört underlag blir bilaga.
+        #[serde(default)]
+        underlag_id: Option<i64>,
     },
     UppdateraInventarie {
         inventarie_id: i64,
@@ -1274,9 +1277,30 @@ async fn kor(
                 Box::pin(bank::skapa_avstamning(db, ctx, ar_id, konto, datum, bank_ore, bokfort_ore, &forklaring)).await?,
             )?
         }
-        Command::SkapaInventarie { namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning, avskrivet_ore } => {
+        Command::SkapaInventarie {
+            namn,
+            konto,
+            anskaffad,
+            anskaffning_ore,
+            anvandningstid,
+            anteckning,
+            avskrivet_ore,
+            underlag_id,
+        } => {
             serde_json::to_value(
-                Box::pin(inventarier::skapa_aldre_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning, avskrivet_ore)).await?,
+                Box::pin(inventarier::skapa_inventarie_med_underlag(
+                    db,
+                    ctx,
+                    &namn,
+                    konto,
+                    anskaffad,
+                    anskaffning_ore,
+                    anvandningstid,
+                    &anteckning,
+                    avskrivet_ore,
+                    underlag_id,
+                ))
+                .await?,
             )?
         }
         Command::UppdateraInventarie { inventarie_id, andring } => {

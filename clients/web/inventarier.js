@@ -108,9 +108,19 @@ function planenlig({ foretag, ar, d, adress, farSkriva, klar }) {
 const tidsfalt = (varde) => falt("Används i antal år", "anvandningstid", { type: "number", min: 1, max: 100, value: varde ?? "" },
   "Ofta 5 år. Årets avskrivning räknas på den här tiden.");
 
+const underlagEtikett = (u) => [u.filnamn, u.leverantor, u.datum].filter(Boolean).join(" — ");
+const underlagVal = (kvitton, valtId) => {
+  const val = [["", "Inget underlag kopplat"], ...kvitton.map((u) => [String(u.id), underlagEtikett(u)])];
+  const l = lista("Faktura eller kvitto", "underlag_id", val, {},
+    "Valfritt. Ett obokfört underlag blir bilaga så att det inte bokförs två gånger.");
+  if (valtId) l.querySelector("select").value = String(valtId);
+  return l;
+};
+
 async function nytt({ foretag, adress, farSkriva, gaTill }) {
   if (!farSkriva) throw new Error("Du får läsa men inte ändra i det här företaget");
-  const { form } = await hamta(`/companies/${foretag.id}`);
+  const [{ form }, kvitton] = await Promise.all([
+    hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/receipts`)]);
   const bolag = form !== "enskild";
   return [
     el("p", {}, el("a", { href: adress }, "Alla inventarier")), el("h1", {}, "Nytt inventarie"),
@@ -122,13 +132,16 @@ async function nytt({ foretag, adress, farSkriva, gaTill }) {
         falt("Pris utan moms", "anskaffning", { required: true, inputmode: "decimal" })),
       bolag && tidsfalt(),
       bolag && falt("Redan avskrivet", "avskrivet", { inputmode: "decimal" }, "Bara om det har skrivits av i en tidigare bokföring"),
+      kvitton.length > 0 && underlagVal(kvitton, null),
       falt("Anteckning", "anteckning", {}, "Till exempel serienummer"),
     ], async (data) => {
       const tid = data.get("anvandningstid");
+      const uid = data.get("underlag_id");
       await utfor(foretag.id, "skapa_inventarie", {
         namn: data.get("namn"), konto: Number(data.get("konto")), anskaffad: data.get("anskaffad"),
         anskaffning_ore: tillOre(data.get("anskaffning")), anvandningstid: tid ? Number(tid) : null,
         avskrivet_ore: tillOre(data.get("avskrivet") ?? ""), anteckning: data.get("anteckning"),
+        underlag_id: uid ? Number(uid) : null,
       });
       gaTill(adress);
     }),
@@ -136,25 +149,39 @@ async function nytt({ foretag, adress, farSkriva, gaTill }) {
 }
 
 async function visaInventarie({ foretag, del, adress, farSkriva, gaTill }) {
-  const [i, foretaget, bankkonton] = await Promise.all([hamta(`/companies/${foretag.id}/assets/${encodeURIComponent(del)}`),
-    hamta(`/companies/${foretag.id}`), hamtaBankkonton(foretag)]);
+  const [i, foretaget, bankkonton, kvitton] = await Promise.all([
+    hamta(`/companies/${foretag.id}/assets/${encodeURIComponent(del)}`),
+    hamta(`/companies/${foretag.id}`), hamtaBankkonton(foretag), hamta(`/companies/${foretag.id}/receipts`)]);
   const har = `${adress}/${i.id}`;
+  const kopplat = i.underlag_id ? kvitton.find((u) => u.id === i.underlag_id) : null;
   const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
   const innehall = [
     el("p", {}, el("a", { href: adress }, "Alla inventarier")), el("h1", {}, i.namn),
     el("dl", {}, uppgift("Status", status(i)), uppgift("Köpt", i.anskaffad), uppgift("Pris utan moms", `${kr(i.anskaffning_ore)} kr`),
-      uppgift("Konto", String(i.konto_id)), uppgift("Såld för", i.ersattning_ore > 0 && `${kr(i.ersattning_ore)} kr utan moms`),
+      uppgift("Konto", String(i.konto_id)),
+      uppgift("Faktura / underlag", i.underlag_id && [
+        el("a", { href: `#/${foretag.id}/underlag/${i.underlag_id}` }, kopplat ? kopplat.filnamn : `Underlag #${i.underlag_id}`),
+        " · ",
+        el("a", { href: `/api/v1/companies/${foretag.id}/receipts/${i.underlag_id}/download`, target: "_blank", rel: "noopener" }, "Öppna filen"),
+      ]),
+      uppgift("Såld för", i.ersattning_ore > 0 && `${kr(i.ersattning_ore)} kr utan moms`),
       uppgift("Bokföring", i.avgang_ver_id && el("a", { href: `#/${foretag.id}/verifikationer/${i.avgang_ver_id}` }, "Visa verifikationen")),
       !farSkriva && [uppgift("Används i", i.anvandningstid && `${i.anvandningstid} år`), uppgift("Anteckning", i.anteckning)]),
   ];
   if (!farSkriva) return innehall;
   innehall.push(formular("Spara", [
     falt("Namn", "namn", { required: true, value: i.namn }), foretaget.form !== "enskild" && tidsfalt(i.anvandningstid),
+    (kvitton.length > 0 || i.underlag_id) && underlagVal(kvitton, i.underlag_id),
     falt("Anteckning", "anteckning", { value: i.anteckning }),
   ], async (data) => {
     const tid = data.get("anvandningstid");
+    const harUnderlagFalt = data.has("underlag_id");
+    const uid = data.get("underlag_id");
     await utfor(foretag.id, "uppdatera_inventarie", {
-      inventarie_id: i.id, namn: data.get("namn"), anteckning: data.get("anteckning"), ...(tid && { anvandningstid: Number(tid) }) });
+      inventarie_id: i.id, namn: data.get("namn"), anteckning: data.get("anteckning"),
+      ...(tid && { anvandningstid: Number(tid) }),
+      ...(harUnderlagFalt && { underlag_id: uid ? Number(uid) : null }),
+    });
     gaTill(har);
   }));
   if (i.avgang) {

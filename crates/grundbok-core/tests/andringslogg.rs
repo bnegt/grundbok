@@ -154,6 +154,12 @@ impl Miljo {
         self.kor(&c, "ignorera_bankrad", json!({ "bankrad_id": rad })).await;
         self.kor(&c, "aterstall_bankrad", json!({ "bankrad_id": rad })).await;
         self.kor(&c, "bokfor_bankrad", json!({ "bankrad_id": rad, "motkonto": 6110, "motpart": "Butiken" })).await;
+        let csv = "Datum;Text;Belopp\n2025-06-02;EGEN;-7,00\n";
+        let rader = bank::tolka_csv(csv.as_bytes(), b';', 0, 1, 2, None).unwrap();
+        bank::spara_bankimport(&self.db, &self.store, &c, "y.csv", 1930, csv.as_bytes(), &rader, false).await.unwrap();
+        let rad = self.tal("SELECT MAX(id) FROM banktransaktion").await;
+        let ver = self.bokfor(&c, "2025-06-02", &[(6110, 700), (1930, -700)]).await["verifikation"]["id"].clone();
+        self.kor(&c, "koppla_bankrad", json!({ "bankrad_id": rad, "verifikation_id": ver })).await;
         let fore = self.loggrader().await;
         let csv = "Datum;Text;Belopp\n2025-06-01;PROV;-5,00\n";
         let rader = bank::tolka_csv(csv.as_bytes(), b';', 0, 1, 2, None).unwrap();
@@ -190,6 +196,11 @@ impl Miljo {
             let f = self.kor(&c, "foresla_verifikation", f).await["id"].clone();
             self.kor(&c, avgor, json!({ "forslag_id": f })).await;
         }
+        let u = self.ladda_upp(&c, "forslag.pdf").await;
+        let kop = json!({ "underlag_id": u, "datum": "2025-06-10", "leverantor": "Butiken", "text": "Köp", "kostnadskonto": 6110, "total_ore": 100 });
+        let f = json!({ "motivering": "Prov", "kommando": { "command": "bokfor_underlag", "payload": kop } });
+        let f = self.kor(&c, "foresla_bokforing", f).await["id"].clone();
+        self.kor(&c, "ta_tillbaka_forslag", json!({ "forslag_id": f })).await;
         self.kor(&c, "registrera_webhook", json!({ "url": "https://namn:HEMLIG1@prov.example.se/HEMLIG2?nyckel=HEMLIG3", "handelser": ["faktura.utfardad"], "hemlighet": "HEMLIG4" })).await;
         for version in ["1", "2"] {
             let modul = json!({ "namn": "prov", "version": version, "bas_url": "https://modul.example.se/HEMLIG5" });

@@ -300,6 +300,9 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 |---|---|
 | `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning`, `omvand` och `rader`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `rader` är en egen kontering inklusive moms, och en tom lista tar bort den. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden). `omvand` och `rader` kan inte användas ihop |
 | `bokfor_underlag` | Bokför kvittot med `kostnadskonto` eller `rader`, annars med det som sparats. Minus på `total_ore` och `moms_ore` är en retur. `bankrad_id` bokför köpet från en bankrad. `betalt_med: "privat"` väljer motkonto: 2018 i en enskild firma, 2893 i ett aktiebolag (kräver `person_id`) och delägarens konto i ett handels- eller kommanditbolag (kräver `delagare_id`). Kan provköras |
+| `foresla_bokforing` | Lämnar ett annat kommando som förslag: `{"motivering": "…", "kommando": {"command": "bokfor_underlag", "payload": {…}}}`. Kräver bara `forslag`. Kommandot provkörs, och `resultat` visar verifikationerna och kvittots uppgifter före och efter. Det gäller vanlig bokföring, inte bokslut eller inställningar |
+| `godkann_forslag` | Kör förslaget. Blir utfallet något annat än `resultat`, eller har kvittot ändrats, bokförs inget |
+| `ta_tillbaka_forslag` | Tar tillbaka ett eget väntande förslag |
 | `koppla_bankrad` | Kopplar en bankrad till en verifikation som redan är bokförd, till exempel den andra sidan av en överföring mellan egna konton |
 | `betala_leverantorsfaktura` | Betalar hela eller en del av en obetald leverantörsfaktura från `bankkonto` eller en bankrad. `betalt_med: "privat"` väljer konto på samma sätt som i `bokfor_underlag` och kräver samma `person_id` eller `delagare_id` |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
@@ -359,7 +362,7 @@ ver = client.book_voucher(
 
 ## 6. Koppla in Claude (MCP)
 
-`grundbok-mcp` ger en AI-assistent tillgång att läsa bokföringen (`visa_foretag`, `lista_verifikationer`, `visa_resultatrapport`) och lämna förslag (`foresla_verifikation`), men aldrig bokföra direkt:
+`grundbok-mcp` ger en AI-assistent tillgång att läsa bokföringen (`visa_foretag`, `lista_verifikationer`, `visa_resultatrapport`, `lista_kvitton`, `visa_bankforslag`, `visa_forslag`), lämna förslag (`foresla_verifikation`, `foresla_bokforing`) och ta tillbaka dem (`ta_tillbaka_forslag`), men aldrig bokföra direkt:
 
 ```bash
 GRUNDBOK_URL=http://127.0.0.1:8100 \

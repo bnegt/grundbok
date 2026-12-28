@@ -337,6 +337,14 @@ pub enum Command {
         kalla: String,
         rader: Vec<NyRad>,
     },
+    /// Lämna ett annat kommando som förslag, till exempel `bokfor_underlag`
+    ForeslaBokforing {
+        motivering: String,
+        kommando: Box<Command>,
+    },
+    TaTillbakaForslag {
+        forslag_id: i64,
+    },
     GodkannForslag {
         forslag_id: i64,
         #[serde(default)]
@@ -517,6 +525,8 @@ impl Command {
             Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
             Self::ImporteraSie4 { .. } => "importera_sie4",
             Self::ForeslaVerifikation { .. } => "foresla_verifikation",
+            Self::ForeslaBokforing { .. } => "foresla_bokforing",
+            Self::TaTillbakaForslag { .. } => "ta_tillbaka_forslag",
             Self::GodkannForslag { .. } => "godkann_forslag",
             Self::AvslaForslag { .. } => "avsla_forslag",
             Self::AbBokforBolagsskatt { .. } => "ab_bokfor_bolagsskatt",
@@ -545,7 +555,7 @@ impl Command {
             return "las";
         }
         match self {
-            Self::ForeslaVerifikation { .. } => "forslag",
+            Self::ForeslaVerifikation { .. } | Self::ForeslaBokforing { .. } | Self::TaTillbakaForslag { .. } => "forslag",
             Self::RegistreraWebhook { .. }
             | Self::RegistreraExternModul { .. }
             | Self::ValjAiLeverantor { .. }
@@ -583,6 +593,7 @@ impl Command {
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
             CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
             CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
             CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
@@ -605,6 +616,8 @@ impl Command {
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
             CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Importera verifikationer från SIE 4-fil" },
             CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
+            CommandSpec { command: "foresla_bokforing", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna ett kommando som förslag: bokfor_verifikation, bokfor_underlag, spara_underlag_uppgifter, komplettera_kvitto, bokfor_bankrad, koppla_bankrad, betala_kundfaktura, betala_leverantorsfaktura eller ratta_verifikation" },
+            CommandSpec { command: "ta_tillbaka_forslag", kravd_ratt: "forslag", stoder_dry_run: false, beskrivning: "Ta tillbaka ett eget väntande förslag" },
             CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Godkänn och bokför ett väntande förslag" },
             CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avslå ett väntande förslag" },
             CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
@@ -634,6 +647,31 @@ pub struct CommandResponse {
     pub command: String,
     pub dry_run: bool,
     pub result: Value,
+}
+
+/// Tolkar varifrån en leverantörsfaktura betalas.
+pub(crate) fn betalkalla(
+    betalt_med: Option<&str>,
+    bankkonto: Option<u16>,
+    bankrad_id: Option<i64>,
+    person_id: Option<i64>,
+    delagare_id: Option<i64>,
+) -> Result<betalning::Betalkalla> {
+    match betalt_med {
+        None | Some("foretag") if person_id.is_none() && delagare_id.is_none() => {
+            Ok(betalning::Betalkalla::Bank { konto: bankkonto, bankrad_id })
+        }
+        None | Some("foretag") => {
+            Err(Fel::regel("person_id och delagare_id gäller bara när fakturan är betald privat"))
+        }
+        Some("privat") if bankkonto.is_some() || bankrad_id.is_some() => {
+            Err(Fel::regel("En privat betalning har inget bankkonto och ingen bankrad"))
+        }
+        Some("privat") => Ok(betalning::Betalkalla::Privat { person_id, delagare_id }),
+        Some(annat) => {
+            Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat.")))
+        }
+    }
 }
 
 async fn hamta_ar(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Rakenskapsar> {
@@ -948,21 +986,7 @@ pub async fn execute_med_filer(
             person_id,
             delagare_id,
         } => {
-            let kalla = match betalt_med.as_deref() {
-                None | Some("foretag") if person_id.is_none() && delagare_id.is_none() => {
-                    betalning::Betalkalla::Bank { konto: bankkonto, bankrad_id }
-                }
-                None | Some("foretag") => {
-                    return Err(Fel::regel("person_id och delagare_id gäller bara när fakturan är betald privat"));
-                }
-                Some("privat") if bankkonto.is_some() || bankrad_id.is_some() => {
-                    return Err(Fel::regel("En privat betalning har inget bankkonto och ingen bankrad"));
-                }
-                Some("privat") => betalning::Betalkalla::Privat { person_id, delagare_id },
-                Some(annat) => {
-                    return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat.")));
-                }
-            };
+            let kalla = betalkalla(betalt_med.as_deref(), bankkonto, bankrad_id, person_id, delagare_id)?;
             serde_json::to_value(
             betalning::betala_leverantorsfaktura_fran(
                 db,
@@ -1129,8 +1153,24 @@ pub async fn execute_med_filer(
                 serde_json::to_value(forslag::foresla_ny_verifikation(db, ctx, &indata, &motivering).await?)?
             }
         }
+        Command::ForeslaBokforing { motivering, kommando } => {
+            if dry_run {
+                serde_json::to_value(forslag::provkor(db, ctx, *kommando).await?)?
+            } else {
+                serde_json::to_value(forslag::foresla(db, ctx, *kommando, &motivering).await?)?
+            }
+        }
+        Command::TaTillbakaForslag { forslag_id } => {
+            serde_json::to_value(forslag::ta_tillbaka(db, ctx, forslag_id).await?)?
+        }
         Command::GodkannForslag { forslag_id, svar } => {
-            serde_json::to_value(forslag::godkann(db, ctx, forslag_id, &svar).await?)?
+            let g = forslag::godkann(db, ctx, forslag_id, &svar).await?;
+            for ver in &g.verifikationer {
+                let handelse =
+                    DomanHandelse::VerifikationSkapad { verifikation_id: ver.verifikation.id, nr: ver.nr.clone() };
+                moduler.publicera(db, ctx, &handelse).await;
+            }
+            serde_json::to_value(g)?
         }
         Command::AvslaForslag { forslag_id, svar } => {
             forslag::avsla(db, ctx, forslag_id, &svar).await?;

@@ -660,7 +660,7 @@ async fn moms_null_momssats_netto_retur_och_eget_foretag_varnas_ratt() {
         serde_json::from_str(&u.varningar).unwrap()
     };
 
-    // #286: moms_total: null ger varning på moms, men moms_total: 0 ger ingen varning
+    // #286 / #302: både moms_total: null och moms_total: 0 på svenskt kvitto ger varning på moms
     let (u_null_url, _) = server(200, ollama(&kvitto(json!({ "moms_total": null }))), DIREKT);
     let id1 = m.ladda_upp(&bild(20, 21)).await;
     let u1 = m.las(id1, &anslutning(Protokoll::Ollama, u_null_url)).await.unwrap().underlag;
@@ -671,7 +671,11 @@ async fn moms_null_momssats_netto_retur_och_eget_foretag_varnas_ratt() {
     let id2 = m.ladda_upp(&bild(20, 22)).await;
     let u2 = m.las(id2, &anslutning(Protokoll::Ollama, u_noll_url)).await.unwrap().underlag;
     assert_eq!(u2.moms_ore, 0);
-    assert!(varningar_for(&u2).is_empty(), "0 kr moms ska inte varna: {:?}", varningar_for(&u2));
+    assert!(
+        varningar_for(&u2).iter().any(|(f, msg)| f == "moms" && msg.contains("0 kr")),
+        "0 kr moms på svenskt kvitto ska varna (#302): {:?}",
+        varningar_for(&u2)
+    );
 
     // #287: momssatsen 25 kr på 347 kr ger varning på moms, men 25 kr på 125 kr ger ingen varning
     let (u_sats_url, _) = server(200, ollama(&kvitto(json!({ "total": 347.0, "moms_total": 25.0 }))), DIREKT);
@@ -691,12 +695,14 @@ async fn moms_null_momssats_netto_retur_och_eget_foretag_varnas_ratt() {
     assert_eq!((u5.total_ore, u5.moms_ore), (Some(80_000), 20_000), "både total och moms behålls synliga");
     assert!(varningar_for(&u5).iter().any(|(f, msg)| f == "total" && msg.contains("1000.00")));
 
-    // #289: retur/kreditfaktura (-799 kr, -159.80 kr moms) behålls och får returvarning, 0 kr varnar som oläsbar
+    // #289 / #303: retur/kreditfaktura (-799 kr, -159.80 kr moms) behålls och varningen nämner både retur och felläst köp
     let (u_ret_url, _) = server(200, ollama(&kvitto(json!({ "total": -799.0, "moms_total": -159.8 }))), DIREKT);
     let id6 = m.ladda_upp(&bild(20, 26)).await;
     let u6 = m.las(id6, &anslutning(Protokoll::Ollama, u_ret_url)).await.unwrap().underlag;
     assert_eq!((u6.total_ore, u6.moms_ore), (Some(-79_900), -15_980));
-    assert!(varningar_for(&u6).iter().any(|(f, msg)| f == "total" && msg.contains("retur")));
+    assert!(varningar_for(&u6)
+        .iter()
+        .any(|(f, msg)| f == "total" && msg.contains("retur") && msg.contains("vanligt köp")));
 
     let (u_zero_url, _) = server(200, ollama(&kvitto(json!({ "total": 0.0, "moms_total": 0.0 }))), DIREKT);
     let id7 = m.ladda_upp(&bild(20, 27)).await;
@@ -818,4 +824,78 @@ async fn datum_utanfor_rakenskapsar_och_prompttext_som_leverantor_varnas() {
     let u5 = m.las(id5, &anslutning(Protokoll::Ollama, u_tom_url)).await.unwrap().underlag;
     assert_eq!(u5.leverantor, "");
     assert!(varningar_for(&u5).iter().any(|(f, _)| f == "leverantor"));
+}
+
+#[tokio::test]
+async fn aammdd_datum_och_forfallodag_kontrolleras_mot_dokumenttext() {
+    let m = miljo(true).await;
+    foretag::satt_forsta_rakenskapsar(
+        &m.db,
+        &m.ctx,
+        chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+    )
+    .await
+    .unwrap();
+    let varningar_for = |u: &underlag::Underlag| -> Vec<(String, String)> {
+        serde_json::from_str(&u.varningar).unwrap()
+    };
+
+    // #302 / #303 / #298: prompten har rätt formuleringar
+    assert!(avlasning::PROMPT_BAS.contains("- moms_total: total moms i kronor (tal, eller null)."));
+    assert!(!avlasning::PROMPT_BAS.contains("negativt vid retur"));
+    assert!(avlasning::PROMPT_BAS.contains("251023"));
+
+    let faktura_pdf = bygg_test_pdf(
+        "BT /F1 12 Tf 20 350 Td (Faktura 8801 Exempel Leverantor AB Datum 251023 Forfallodag 251122 Totalt 1250.00 SEK Moms 250.00 SEK) Tj ET",
+    );
+
+    // Modellen tolkar 251023/251122 fel som DDMMÅÅ -> 2023-10-25 och 2022-11-25
+    let (fel_url, _) = server(
+        200,
+        ollama(&kvitto(json!({
+            "leverantor": "Exempel Leverantör AB",
+            "typ": "faktura",
+            "datum": "2023-10-25",
+            "forfallodatum": "2022-11-25",
+            "total": 1250.0,
+            "moms_total": 250.0
+        }))),
+        DIREKT,
+    );
+    let id_fel = m.ladda_upp(&faktura_pdf).await;
+    let u_fel = m.las(id_fel, &anslutning(Protokoll::Ollama, fel_url)).await.unwrap().underlag;
+    let v_fel = varningar_for(&u_fel);
+    assert!(
+        v_fel.iter().any(|(f, msg)| f == "datum" && msg.contains("finns inte i dokumentets text")),
+        "felläst ÅÅMMDD ska varna mot dokumenttexten: {v_fel:?}"
+    );
+    assert!(
+        v_fel.iter().any(|(f, msg)| f == "forfallodatum" && msg.contains("före fakturadatumet")),
+        "förfallodag före fakturadatum ska varna: {v_fel:?}"
+    );
+
+    // Modellen tolkar 251023/251122 rätt -> 2025-10-23 och 2025-11-22: inga varningar
+    let faktura_pdf2 = bygg_test_pdf(
+        "BT /F1 12 Tf 20 350 Td (Faktura 8802 Exempel Leverantor AB Datum 251023 Forfallodag 251122 Totalt 1250.00 SEK Moms 250.00 SEK) Tj ET",
+    );
+    let (ratt_url, _) = server(
+        200,
+        ollama(&kvitto(json!({
+            "leverantor": "Exempel Leverantör AB",
+            "typ": "faktura",
+            "datum": "2025-10-23",
+            "forfallodatum": "2025-11-22",
+            "total": 1250.0,
+            "moms_total": 250.0
+        }))),
+        DIREKT,
+    );
+    let id_ratt = m.ladda_upp(&faktura_pdf2).await;
+    let u_ratt = m.las(id_ratt, &anslutning(Protokoll::Ollama, ratt_url)).await.unwrap().underlag;
+    assert!(
+        varningar_for(&u_ratt).is_empty(),
+        "rätt tolkat 251023/251122 ska inte varna: {:?}",
+        varningar_for(&u_ratt)
+    );
 }

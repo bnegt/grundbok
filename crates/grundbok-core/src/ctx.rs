@@ -39,6 +39,8 @@ pub struct ForetagCtx {
 pub(crate) struct Kommando {
     pub namn: String,
     pub orsakad_av: Option<i64>,
+    /// Händelsen som kommandot ångrar.
+    pub angrar: Option<i64>,
     /// Sätts när kommandots första transaktion har sparats.
     pub handelse_id: OnceLock<i64>,
 }
@@ -54,16 +56,21 @@ impl ForetagCtx {
 
     /// Samma företag och aktör, för ett nytt kommando.
     pub fn for_kommando(&self, namn: impl Into<String>) -> Self {
-        self.med_kommando(namn.into(), None)
+        self.med_kommando(namn.into(), None, None)
     }
 
     /// Samma företag och aktör, för något som händer till följd av det här kommandot.
     pub fn for_foljd(&self, namn: impl Into<String>) -> Self {
-        self.med_kommando(namn.into(), self.handelse_id())
+        self.med_kommando(namn.into(), self.handelse_id(), None)
     }
 
-    fn med_kommando(&self, namn: String, orsakad_av: Option<i64>) -> Self {
-        let kommando = Kommando { namn, orsakad_av, handelse_id: OnceLock::new() };
+    /// Samma företag och aktör, för att ångra en händelse.
+    pub(crate) fn for_angra(&self, handelse_id: i64) -> Self {
+        self.med_kommando("angra_handelse".into(), None, Some(handelse_id))
+    }
+
+    fn med_kommando(&self, namn: String, orsakad_av: Option<i64>, angrar: Option<i64>) -> Self {
+        let kommando = Kommando { namn, orsakad_av, angrar, handelse_id: OnceLock::new() };
         Self { kommando: Some(Arc::new(kommando)), ..self.clone() }
     }
 

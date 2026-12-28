@@ -1905,6 +1905,22 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
         assert_eq!(svar.status(), vantat, "{adress}");
     }
 
+    // iXBRL-filen är bara för aktiebolag
+    let svar = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/companies/{fid}/closing/k2/ixbrl?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"utan_revisor":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svar.status(), StatusCode::BAD_REQUEST);
+
     // 3. Upprätta årsbokslut innan året är stängt -> 400
     let (st, _) = post_cmd(serde_json::json!({
         "command": "uppratta_arsbokslut",

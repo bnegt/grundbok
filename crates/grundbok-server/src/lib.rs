@@ -48,6 +48,7 @@ use grundbok_core::handelselogg::{self, Forsok, Handelse, HandelseDetalj, Handel
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier::{self, Inventarie};
+use grundbok_core::ixbrl;
 use grundbok_core::k2_ab;
 use grundbok_core::mall;
 use grundbok_core::modul::ModulRegistry;
@@ -347,6 +348,7 @@ fn default_version() -> String {
         hb_arsbokslut_pdf_ep,
         k2_ep,
         k2_pdf_ep,
+        k2_ixbrl_ep,
         periodiseringsfonder_ep,
         periodisering_ep,
         genomgang_ep,
@@ -1793,6 +1795,28 @@ async fn k2_pdf_ep(
         [
             (header::CONTENT_TYPE, "application/pdf"),
             (header::CONTENT_DISPOSITION, "inline; filename=\"arsredovisning-k2.pdf\""),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Årsredovisningen som iXBRL-fil i Bolagsverkets format. Inget sparas och inget skickas in.
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/closing/k2/ixbrl", request_body = serde_json::Value, responses((status = 200), (status = 400)))]
+async fn k2_ixbrl_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+    Json(intyg): Json<ixbrl::Intyg>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let bytes = ixbrl::fil(&state.db, &ar, &intyg).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xhtml+xml; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"arsredovisning-{}-{}.xhtml\"", ar.start, ar.slut)),
         ],
         bytes,
     )
@@ -3747,6 +3771,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/k2/ixbrl", post(k2_ixbrl_ep))
         .route("/api/v1/companies/{company_id}/closing/accruals", get(periodisering_ep))
         .route("/api/v1/companies/{company_id}/closing/allocation-funds", get(periodiseringsfonder_ep))
         .route("/api/v1/companies/{company_id}/closing/review", get(genomgang_ep))

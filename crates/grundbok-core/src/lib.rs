@@ -32,6 +32,7 @@ pub mod ink2_rutor;
 pub mod ink4;
 pub mod ink4_rutor;
 pub mod inventarier;
+pub mod ixbrl;
 pub mod k2_ab;
 pub mod k2_poster;
 pub mod kontroll;

@@ -1,4 +1,4 @@
-import { hamta, laddaUpp, utfor } from "./api.js";
+import { hamta, laddaNer, laddaUpp, utfor } from "./api.js";
 import { el, falt, formular, idag, kr, lista, lokalDag, tidpunkt, tillOre } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
@@ -96,7 +96,7 @@ async function avslutat(s) {
   const sparade = (await hamta(`/companies/${foretag.id}/closing/statements`)).filter((b) => b.ar_id === ar.id);
   const namn = bolag ? "årsredovisning" : "årsbokslut";
   const undertecknat = sparade.find((b) => b.undertecknat_id);
-  const k2 = bolag && !undertecknat ? await s.las("k2") : null;
+  const k2 = bolag ? await s.las("k2") : null;
   let uppladdad;
   return [
     el("p", {}, "Året är avslutat."),
@@ -134,7 +134,7 @@ async function avslutat(s) {
         })),
     ] : []),
     ...(bolag ? await stamma(s) : []),
-    ...(bolag ? lamnaIn(s, Boolean(undertecknat)) : []),
+    ...(bolag ? lamnaIn(s, Boolean(undertecknat), k2) : []),
     ...(bolag ? [
       el("h2", {}, "Inkomstdeklaration 2"),
       el("p", {}, el("a", { href: s.till("ink2") }, "Visa blanketten ruta för ruta")),
@@ -148,7 +148,44 @@ async function avslutat(s) {
   ];
 }
 
-function lamnaIn({ foretag, ar }, undertecknat) {
+const ROLLER = ["Styrelseledamot", "Styrelsesuppleant", "Verkställande direktör", "Likvidator", "Likvidatorssuppleant"];
+
+/** Filen i Bolagsverkets format, eller varför den inte går att skapa. */
+function ixbrlFil({ foretag, ar }, k2, stamma) {
+  const inledning = [
+    el("h3", {}, "Som fil i Bolagsverkets format (iXBRL)"),
+    el("p", {}, "Filen har samma innehåll som årsredovisningen här, med fastställelseintyg. Jämför den med den undertecknade innan du använder den. Den är inte inlämnad när du har laddat ner den. Bolagsverket tar bara emot den genom ett program eller en tjänst som är ansluten till dem, och Grundbok är inte det. Använd filen om du har en sådan tjänst som tar emot färdiga filer. Efter uppladdningen skriver den som intygar under med e-legitimation hos Bolagsverket, som då sätter rätt datum på intyget."),
+  ];
+  if (ar.start < "2024-07-01" || ar.start > "2025-12-31") {
+    return [...inledning, el("p", { class: "obs" }, "Filen går att skapa för räkenskapsår som börjar 2024-07-01 till 2025-12-31. För det här året är Bolagsverkets begrepp inte inlagda.")];
+  }
+  if (!k2 || k2.fel.length > 0 || !stamma) {
+    return [...inledning, el("p", {}, "Fyll i årsredovisningen och registrera årsstämmans beslut först.")];
+  }
+  const personer = k2.uppgifter.underskrifter;
+  const namn = (personer[0]?.namn ?? "").trim().split(/\s+/);
+  const roll = ROLLER.find((r) => r.toLowerCase() === (personer[0]?.roll ?? "").trim().toLowerCase()) ?? ROLLER[0];
+  return [
+    ...inledning,
+    formular("Ladda ner filen", [
+      el("p", {}, "Vem intygar att stämman har fastställt årsredovisningen?"),
+      el("div", { class: "faltrad" },
+        falt("Förnamn", "tilltalsnamn", { required: true, value: namn.slice(0, -1).join(" ") }),
+        falt("Efternamn", "efternamn", { required: true, value: namn.at(-1) }),
+        lista("Roll", "roll", [roll, ...ROLLER.filter((r) => r !== roll)].map((r) => [r, r]))),
+      personer.map((p, i) => !p.datum && falt(`Dag då ${p.namn} skrev under årsredovisningen`, `skrev${i}`, { type: "date", required: true, max: idag() })),
+      el("div", { class: "val" }, el("label", {}, el("input", { type: "checkbox", name: "utan_revisor", required: true }), "Bolaget har ingen revisor")),
+    ], (data) => laddaNer(`/companies/${foretag.id}/closing/k2/ixbrl?ar_id=${ar.id}`, {
+      tilltalsnamn: data.get("tilltalsnamn"),
+      efternamn: data.get("efternamn"),
+      roll: data.get("roll"),
+      utan_revisor: data.has("utan_revisor"),
+      underskriftsdatum: personer.map((p, i) => p.datum || data.get(`skrev${i}`)),
+    }, `arsredovisning-${ar.start}-${ar.slut}.xhtml`)),
+  ];
+}
+
+function lamnaIn({ foretag, ar }, undertecknat, k2) {
   const stamma = JSON.parse(ar.uppgifter).stamma;
   return [
     el("h2", {}, "Lämna in årsredovisningen"),
@@ -163,6 +200,7 @@ function lamnaIn({ foretag, ar }, undertecknat) {
       el("li", {}, "Välj ny årsredovisning i Gredor och lägg in filen."),
       el("li", {}, "Fyll i det som inte finns i filen: verksamhet, äldre år i flerårsöversikten, förändringar i eget kapital, resultatdisposition, noter och underskrifter. Allt står i årsredovisningen som du har sparat här."),
       el("li", {}, "Jämför med årsredovisningen härifrån och följ sedan stegen i Gredor. Gredor avrundar varje post för sig och kan därför varna för avrundningsfel. Ändra då posten till samma krontal som i årsredovisningen.")),
+    ...ixbrlFil({ foretag, ar }, k2, stamma),
     el("h3", {}, "På papper"),
     el("p", {}, "Skicka en kopia av den undertecknade årsredovisningen med ifyllt och undertecknat fastställelseintyg till Bolagsverket."),
     (!undertecknat || !stamma) && el("p", {}, `Innan du lämnar in återstår: ${[!undertecknat && "ladda upp den undertecknade årsredovisningen", !stamma && "registrera årsstämmans beslut"].filter(Boolean).join(" och ")}.`),

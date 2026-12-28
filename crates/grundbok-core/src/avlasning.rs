@@ -27,7 +27,7 @@ const MAX_SIDA: u32 = 2200;
 /// Större PDF-filer ryms inte i ett anrop till Claude när de har kodats om till text.
 const MAX_PDF: usize = 20 * 1024 * 1024;
 /// En påbörjad avläsning spärrar nya försök så här länge. Ska vara längre än den längsta väntetiden på svar.
-const SPARR_MINUTER: i64 = 15;
+pub(crate) const SPARR_MINUTER: i64 = 15;
 
 pub const PROMPT_BAS: &str = r#"Du läser av svenska och utländska kvitton och fakturor för bokföring. Svara med JSON med fälten:
 - leverantor: butikens eller säljarens namn.

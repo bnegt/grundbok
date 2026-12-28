@@ -177,5 +177,15 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
       fel.textContent = e.message;
     }
   } }, "Ska inte bokföras");
-  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, varningar(u), formularet, bilaga, fel))];
+  const bort = !["bilaga", "obetald"].includes(u.status) && el("button", { type: "button", class: "lank", onclick: async () => {
+    if (!confirm("Ta bort kvittot och filen? Det går inte att ångra.")) return;
+    try {
+      await utfor(foretag.id, "ta_bort_underlag", { underlag_id: u.id });
+      gaTill(adress);
+    } catch (e) {
+      fel.textContent = e.message;
+    }
+  } }, "Ta bort kvittot");
+  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, varningar(u), formularet,
+    el("div", { class: "knappar" }, bilaga, bort), fel))];
 }

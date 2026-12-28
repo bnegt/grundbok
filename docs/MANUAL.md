@@ -49,7 +49,7 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 
 - Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
-- Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras".
+- Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
 - Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
@@ -349,6 +349,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 | `ta_tillbaka_forslag` | Tar tillbaka ett eget väntande förslag |
 | `koppla_bankrad` | Kopplar en bankrad till en verifikation som redan är bokförd, till exempel den andra sidan av en överföring mellan egna konton |
 | `betala_leverantorsfaktura` | Betalar hela eller en del av en obetald leverantörsfaktura från `bankkonto` eller en bankrad. `betalt_med: "privat"` väljer konto på samma sätt som i `bokfor_underlag` och kräver samma `person_id` eller `delagare_id` |
+| `ta_bort_underlag` | Tar bort ett underlag som laddats upp av misstag, och dess fil. Nekas om det är bilaga, godkänt som obetald faktura eller någon gång har varit kopplat till bokföringen. Går inte att ångra |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
 | `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |
 

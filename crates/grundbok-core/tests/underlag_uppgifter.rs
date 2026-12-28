@@ -702,3 +702,70 @@ async fn omvand_moms_faller_inte_bort_med_egna_rader() {
     m.spara(id, UnderlagUppgifter { omvand: Some(String::new()), ..Default::default() }).await.unwrap();
     boka_kvitto(&m, id, &KvittoBokforing { rader: egna, ..kvitto(10_000, 0) }).await.unwrap();
 }
+
+#[tokio::test]
+async fn bara_ett_underlag_som_aldrig_anvants_kan_tas_bort() {
+    let m = miljo(Metod::Kontant, true).await;
+    let ta_bort = |id| underlag::ta_bort(&m.db, &m.store, &m.ctx, id);
+    let fil = |id: i64| {
+        let db = &m.db;
+        async move {
+            let (fil,): (String,) =
+                sqlx::query_as("SELECT fil FROM underlag WHERE id = ?").bind(id).fetch_one(db.pool()).await.unwrap();
+            fil
+        }
+    };
+    let filer = |rel: &str| {
+        let mapp = m.store.root().join(rel);
+        std::fs::read_dir(mapp.parent().unwrap()).unwrap().count()
+    };
+
+    let id = m.ladda_upp(b"%PDF-1.4 misstag").await;
+    let rel = fil(id).await;
+    assert_eq!(filer(&rel), 1);
+    ta_bort(id).await.unwrap();
+    assert_eq!(filer(&rel), 0, "varken filen eller en undanlagd kopia ska vara kvar");
+    assert!(matches!(ta_bort(id).await, Err(grundbok_core::Fel::Saknas(_))));
+    // Samma fil kan laddas upp igen
+    let id = m.ladda_upp(b"%PDF-1.4 misstag").await;
+    std::fs::remove_file(m.store.root().join(fil(id).await)).unwrap();
+    ta_bort(id).await.expect("en fil som redan saknas hindrar inte");
+
+    let annat = foretag::skapa_foretag(
+        &m.db,
+        1,
+        NyttForetag {
+            namn: "Annat".into(),
+            orgnr: "559000-0002".into(),
+            form: Bolagsform::Enskild,
+            metod: Metod::Kontant,
+            momsregistrerad: false,
+            momsperiod: None,
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let id = m.ladda_upp(b"%PDF-1.4 bilaga").await;
+    let annan = ForetagCtx::new(annat.id, Actor::new(1, "karin", "test"));
+    assert!(underlag::ta_bort(&m.db, &m.store, &annan, id).await.is_err(), "ett annat företag når inte underlaget");
+    underlag::markera_bilaga(&m.db, &m.ctx, id, None).await.unwrap();
+    assert!(ta_bort(id).await.is_err(), "bilagor sparas");
+    assert!(m.store.root().join(fil(id).await).exists());
+
+    // Kopplat, och sedan makulerat när verifikationen rättas
+    let ver = m.boka(d(3, 1), &[(6110, 1000), (1930, -1000)]).await.verifikation.id;
+    let id = m.ladda_upp(b"%PDF-1.4 kopplat").await;
+    underlag::koppla_till_verifikation(&m.db, &m.ctx, ver, id).await.unwrap();
+    assert!(ta_bort(id).await.is_err());
+    tjanst::ratta(&m.db, &m.ctx, ver, Some(d(3, 2)), None, None).await.unwrap();
+    let (kvar,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM koppling WHERE underlag_id = ? AND makulerad = 0")
+        .bind(id)
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(kvar, 0, "rättelsen ska ha makulerat kopplingen");
+    let fel = ta_bort(id).await.unwrap_err().to_string();
+    assert!(fel.contains("måste sparas"), "{fel}");
+    assert!(m.store.root().join(fil(id).await).exists());
+}

@@ -2354,6 +2354,7 @@ async fn faktura_pdf_ep(
 
 #[derive(Deserialize)]
 struct PluginRepoReq {
+    #[serde(default)]
     repo: String,
     #[serde(default)]
     bekrafta_tredjepart: bool,

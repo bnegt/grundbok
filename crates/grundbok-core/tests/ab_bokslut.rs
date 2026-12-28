@@ -227,37 +227,6 @@ async fn genomgangen_och_protokollet() {
     assert_eq!(protokoll().await.datum, None);
 }
 
-#[tokio::test]
-async fn k2_not3_medelantal_anstallda() {
-    let m = miljo().await;
-    let ar = m.bokfor(2024, &[(1910, 50_000_000), (3004, -50_000_000)]).await;
-    // Utan lönekostnader: medelantalet blir 0 utan schablonformulering
-    let k2 = grundbok_core::k2_ab::berakna(&m.db, &ar).await.unwrap();
-    assert_eq!((k2.har_lonekostnader, k2.medelantal_anstallda), (false, Some(0)));
-    assert!(k2.noter[2].contains("0") && !k2.noter[2].contains("om inte annat"), "{}", k2.noter[2]);
-
-    // Med bokförda lönekostnader (7010): måste anges vid upprättande av årsredovisning
-    m.bokfor(2024, &[(7010, 10_000_000), (1910, -10_000_000)]).await;
-    let k2_lon = grundbok_core::k2_ab::berakna(&m.db, &ar).await.unwrap();
-    assert_eq!((k2_lon.har_lonekostnader, k2_lon.medelantal_anstallda), (true, None));
-
-    bokslut::arsavslut(&m.db, &m.ctx, ar.id).await.unwrap();
-    let ar = m.ar(ar.id).await;
-    let dir = tempfile::tempdir().unwrap();
-    let store = grundbok_core::FileStore::new(dir.path()).unwrap();
-    let fel = grundbok_core::arsbokslut::uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(fel.contains("medelantal_anstallda"), "{fel}");
-
-    let sparat = grundbok_core::arsbokslut::uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, Some(2))
-        .await
-        .unwrap();
-    let pdf = String::from_utf8_lossy(&store.read_verified(&sparat.pdf, Some(&sparat.pdf_sha256)).unwrap()).into_owned();
-    assert!(pdf.contains("uppg\\345tt till 2") || pdf.contains("uppgått till 2") || pdf.contains("till 2"), "{pdf}");
-}
-
 fn ruta<'a>(poster: &'a [ink2::Ink2Post], nr: &str) -> Option<&'a ink2::Ink2Post> {
     poster.iter().find(|p| p.ruta == nr)
 }
@@ -448,5 +417,342 @@ mod blankett {
         let b = hamta(&m, &ar).await;
         assert_eq!((med_kod(&b.resultat, 7416).kronor, med_kod(&b.resultat, 7520).kronor), (None, Some(500)));
         assert_eq!((b.start.as_str(), b.slut.as_str()), ("2024-07-01", "2025-06-30"));
+    }
+}
+
+mod k2 {
+    use super::*;
+    use grundbok_core::ab_bokslut::stammoprotokoll;
+    use grundbok_core::arsbokslut::uppratta_med_anstallda;
+    use grundbok_core::k2_ab::{self, K2Arsredovisning, K2Rad, K2Uppgifter, Slag, TidigareAr, Underskrift};
+    use grundbok_core::k2_poster::{self, Del, Omfang};
+    use grundbok_core::ink2_rutor;
+
+    async fn hamta(m: &Miljo, ar: &Rakenskapsar) -> K2Arsredovisning {
+        k2_ab::berakna(&m.db, &m.ar(ar.id).await).await.unwrap()
+    }
+
+    /// Allt som krävs utom det som beror på siffrorna.
+    fn ifyllt() -> K2Uppgifter {
+        let fragor = ["storre", "publikt", "koncern", "filial", "aktieersattning", "konvertibler", "krypto", "byggnader_skatt"];
+        K2Uppgifter {
+            hinder: fragor.iter().map(|f| (f.to_string(), false)).collect(),
+            verksamhet: "Bolaget säljer påhittade tjänster.".into(),
+            underskrifter: vec![Underskrift { namn: "Eva Test".into(), roll: "Styrelseledamot".into(), datum: "2026-03-01".into() }],
+            ..K2Uppgifter::default()
+        }
+    }
+
+    async fn sate(m: &Miljo) {
+        let mut tx = m.db.begin_handelse(&m.ctx, "prov").await.unwrap();
+        sqlx::query("UPDATE foretag SET sate = 'Umeå'").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn rad<'a>(rader: &'a [K2Rad], namn: &str) -> &'a K2Rad {
+        rader.iter().find(|r| r.namn == namn).unwrap_or_else(|| panic!("{namn} saknas"))
+    }
+
+    fn poster(rader: &[K2Rad]) -> i64 {
+        rader.iter().filter(|r| r.slag == Slag::Post).filter_map(|r| r.kronor).sum()
+    }
+
+    /// Alla konton K2 har en post för, också dem som står i råvaror eller handelsvaror efter eget val.
+    #[test]
+    fn varje_konto_har_hogst_en_post_som_passar_ink2r() {
+        let mut utan_ruta = Vec::new();
+        for nya in [false, true] {
+            let tabeller = [k2_poster::RESULTAT.to_vec(), k2_poster::tillgangar(nya), k2_poster::eget_kapital_och_skulder(nya)];
+            let ink2 = [ink2_rutor::RESULTAT, ink2_rutor::TILLGANGAR, ink2_rutor::EGET_KAPITAL_OCH_SKULDER];
+            for (tabell, rutor) in tabeller.iter().zip(ink2) {
+                let mut sedda = std::collections::BTreeSet::new();
+                let mut ids = std::collections::BTreeSet::new();
+                for d in tabell {
+                    let Del::Post(id, _, konton) = d else { continue };
+                    assert!(ids.insert(*id), "{id} finns två gånger");
+                    for konto in konton.iter().flat_map(|&(a, b)| a..=b) {
+                        assert!(sedda.insert(konto), "{konto} har två poster");
+                        if ink2_rutor::hitta(rutor, konto, 100).is_none() {
+                            utan_ruta.push(konto);
+                        }
+                    }
+                }
+                assert!(matches!(tabell.last(), Some(Del::Summa(_, Omfang::Allt))));
+            }
+        }
+        // Kopplingstabellen för INK2 har luckor där K2:s post är given av kontogruppen
+        utan_ruta.retain(|k| !matches!(k, 1670 | 2140..=2149 | 2473 | 2860..=2873 | 4921..=4929 | 8812..=8818));
+        assert_eq!(utan_ruta, Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn poster_summerar_till_bokforingen_aven_med_oren() {
+        let m = miljo().await;
+        for k in [1220, 1460, 1510, 2081, 2091, 2440, 4010, 5010, 6991, 7990, 8310, 8410] {
+            m.konto(k).await;
+        }
+        let ore = |rader: &[(u16, i64)]| rader.iter().map(|&(konto, o)| NyRad { konto, ore: Ore(o) }).collect::<Vec<_>>();
+        m.bokfor_med_bank(2024, ore(&[(2081, -2_500_000), (3004, -10_000_049), (5010, 3_333_333)])).await;
+        let ar = m
+            .bokfor_med_bank(
+                2025,
+                ore(&[(1220, 1_000_050), (1460, 300_049), (1510, 700_051), (2440, -400_050), (3004, -9_000_051), (4010, 1_234_550), (5010, 999_950), (6991, 50), (7990, 151), (8310, -50), (8410, 49)]),
+            )
+            .await;
+        let k2 = hamta(&m, &ar).await;
+        assert_eq!(poster(&k2.resultat), k2.arets_resultat_kr);
+        // 90 000,51 − 12 345,50 − 9 999,50 − 0,50 − 1,51 + 0,50 − 0,49 kronor
+        assert_eq!(k2.arets_resultat_kr, 67_654);
+        assert_eq!(rad(&k2.resultat, "Årets resultat").kronor, Some(67_654));
+        assert_eq!(rad(&k2.ek_och_skulder, "Årets resultat").kronor, Some(67_654));
+        assert_eq!((poster(&k2.tillgangar), poster(&k2.ek_och_skulder)), (k2.summa_tillgangar_kr, k2.summa_ek_skulder_kr));
+        assert_eq!(k2.summa_tillgangar_kr, k2.summa_ek_skulder_kr);
+        // Jämförelsetal på båda räkningarna
+        assert_eq!(rad(&k2.resultat, "Nettoomsättning").foregaende_kr, Some(100_000));
+        assert_eq!(rad(&k2.ek_och_skulder, "Aktiekapital").foregaende_kr, Some(25_000));
+        assert_eq!(rad(&k2.tillgangar, "Kundfordringar").foregaende_kr, Some(0));
+        // Inga tomma poster och inga rubriker utan poster
+        assert!(!k2.tillgangar.iter().any(|r| r.namn.contains("Goodwill") || r.namn.contains("Finansiella")));
+        assert!(!k2.fel.iter().any(|f| f.contains("går inte ihop") || f.contains("ingen post")), "{:?}", k2.fel);
+        // Stämmoprotokollet har samma belopp
+        assert_eq!(stammoprotokoll(&m.db, &ar).await.unwrap().till_forfogande_kr, k2.disposition.till_forfogande_kr);
+    }
+
+    #[tokio::test]
+    async fn lydelsen_foljer_rakenskapsaret() {
+        let m = miljo().await;
+        m.konto(1460).await;
+        m.konto(2330).await;
+        let rader = [(1460, 10_000), (2330, -10_000)];
+        let ar25 = m.bokfor(2025, &rader).await;
+        let ar26 = m.bokfor(2026, &rader).await;
+        let (g, n) = (hamta(&m, &ar25).await, hamta(&m, &ar26).await);
+        assert_eq!((g.fragor.len(), n.fragor.len()), (3, 8));
+        rad(&g.tillgangar, "Färdiga varor och handelsvaror");
+        rad(&g.ek_och_skulder, "Checkräkningskredit");
+        // Jämförelsetalen ställs upp som årets
+        assert_eq!(rad(&n.tillgangar, "Handelsvaror").foregaende_kr, Some(10_000));
+        assert_eq!(rad(&n.ek_och_skulder, "Kontokredit").kronor, Some(20_000));
+    }
+
+    #[tokio::test]
+    async fn arsredovisningen_nekas_tills_allt_finns() {
+        let m = miljo().await;
+        m.konto(1010).await;
+        let ar = m.bokfor(2026, &[(1930, 100_000), (3004, -100_000), (7010, 10_000), (1930, -10_000)]).await;
+        let k2 = hamta(&m, &ar).await;
+        assert_eq!((k2.har_lonekostnader, k2.medelantal_anstallda), (true, None));
+        for ord in ["Svara på alla frågor", "säte", "verksamhet", "medelantal_anstallda"] {
+            assert!(k2.fel.iter().any(|f| f.contains(ord)), "{ord}: {:?}", k2.fel);
+        }
+        sate(&m).await;
+        let mut u = K2Uppgifter { medelantal_anstallda: Some(2), ..ifyllt() };
+        assert_eq!(k2_ab::spara(&m.db, &m.ctx, ar.id, &u).await.unwrap().fel, Vec::<String>::new());
+
+        u.hinder.insert("krypto".into(), true);
+        let k2 = k2_ab::spara(&m.db, &m.ctx, ar.id, &u).await.unwrap();
+        assert!(k2.fel.len() == 1 && k2.fel[0].contains("får inte använda K2"), "{:?}", k2.fel);
+        u.hinder.insert("krypto".into(), false);
+
+        // Utdelningen måste rymmas i fritt eget kapital och motiveras
+        u.utdelning_kr = 90_001;
+        assert_eq!(k2_ab::spara(&m.db, &m.ctx, ar.id, &u).await.unwrap().fel.len(), 2);
+        u.utdelning_kr = 40_000;
+        u.yttrande_utdelning = "Utdelningen är försvarlig.".into();
+        let k2 = k2_ab::spara(&m.db, &m.ctx, ar.id, &u).await.unwrap();
+        assert_eq!((k2.fel.len(), k2.disposition.balanseras_kr), (0, 50_000));
+        assert_eq!(stammoprotokoll(&m.db, &m.ar(ar.id).await).await.unwrap().utdelning_kr, 40_000);
+
+        // Ett konto utan post i K2 stoppar
+        m.bokfor(2026, &[(1010, 5_000), (1930, -5_000)]).await;
+        let k2 = hamta(&m, &ar).await;
+        assert!(k2.fel.len() == 1 && k2.fel[0].contains("Konto 1010"), "{:?}", k2.fel);
+
+        for fel in [
+            K2Uppgifter { utdelning_kr: -1, ..ifyllt() },
+            K2Uppgifter { hinder: [("nej".to_string(), false)].into(), ..ifyllt() },
+            K2Uppgifter { nyttjandeperioder: [("kassa_bank".to_string(), "5 år".to_string())].into(), ..ifyllt() },
+            K2Uppgifter { datum: "1 mars".into(), ..ifyllt() },
+        ] {
+            assert!(k2_ab::spara(&m.db, &m.ctx, ar.id, &fel).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn upprattas_och_lases_nar_den_ar_undertecknad() {
+        let m = miljo().await;
+        sate(&m).await;
+        let ar = m.bokfor(2024, &[(1910, 50_000), (3004, -50_000), (7010, 10_000), (1910, -10_000)]).await;
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = grundbok_core::FileStore::new(store_dir.path()).unwrap();
+        bokslut::arsavslut(&m.db, &m.ctx, ar.id).await.unwrap();
+        // Uppgifterna går att spara när året är avslutat
+        k2_ab::spara(&m.db, &m.ctx, ar.id, &ifyllt()).await.unwrap();
+        let ar = m.ar(ar.id).await;
+        let fel = uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, None).await.unwrap_err().to_string();
+        assert!(fel.contains("medelantal_anstallda"), "{fel}");
+        let sparat = uppratta_med_anstallda(&m.db, &store, &m.ctx, &ar, None, Some(2)).await.unwrap();
+        let las = |s: &grundbok_core::arsbokslut::SparatArsbokslut| store.read_verified(&s.pdf, Some(&s.pdf_sha256)).unwrap();
+        let fore = las(&sparat);
+        assert!(!String::from_utf8_lossy(&fore).contains("UTKAST"));
+        // En ändring efteråt rör inte den som redan är upprättad
+        k2_ab::spara(&m.db, &m.ctx, ar.id, &K2Uppgifter { handelser: "Nytt kontor.".into(), ..ifyllt() }).await.unwrap();
+        assert_eq!(las(&sparat), fore);
+
+        let mut tx = m.db.begin_handelse(&m.ctx, "prov").await.unwrap();
+        let uid: i64 = sqlx::query_scalar("INSERT INTO underlag (foretag_id, fil, sha256, filnamn, mime, skapad_av_id) VALUES (?, 'x', 'x', 'x.pdf', 'application/pdf', ?) RETURNING id")
+            .bind(m.ctx.id())
+            .bind(m.ctx.actor.user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE arsbokslut SET undertecknat_id = ? WHERE id = ?").bind(uid).bind(sparat.id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(k2_ab::spara(&m.db, &m.ctx, ar.id, &ifyllt()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn flerarsoversikt_med_ar_fore_grundbok() {
+        let m = miljo().await;
+        let ar23 = m.bokfor(2023, &[(1930, 100_000), (3004, -100_000)]).await;
+        let mut tx = m.db.begin_handelse(&m.ctx, "prov").await.unwrap();
+        for (konto, kr) in [(1930, 25_000), (2081, -25_000)] {
+            sqlx::query("INSERT INTO ingaendebalans (ar_id, konto_id, ore) VALUES (?, ?, ?)").bind(ar23.id).bind(konto).bind(kr * 100).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        m.bokfor(2024, &[(1930, 120_000), (3004, -120_000)]).await;
+        let ar = m.bokfor(2025, &[(1930, 110_000), (3004, -110_000)]).await;
+        let k2 = hamta(&m, &ar).await;
+        assert_eq!(k2.flerarsoversikt.iter().map(|r| r.nettoomsattning_kr).collect::<Vec<_>>(), [110_000, 120_000, 100_000]);
+        assert!(k2.varningar.iter().any(|v| v.contains("sammanlagt fyra år")));
+
+        let tidigare = |kr| vec![TidigareAr { ar: "2022".into(), nettoomsattning_kr: kr, resultat_efter_fin_kr: 1, soliditet_procent: 40.0 }];
+        let k2 = k2_ab::spara(&m.db, &m.ctx, ar.id, &K2Uppgifter { tidigare_ar: tidigare(90_000), ..ifyllt() }).await.unwrap();
+        assert_eq!((k2.flerarsoversikt.len(), k2.flerarsoversikt[3].ar.as_str()), (4, "2022"));
+        assert!(!k2.fel.iter().any(|f| f.contains("30 %")));
+        let k2 = k2_ab::spara(&m.db, &m.ctx, ar.id, &K2Uppgifter { tidigare_ar: tidigare(70_000), ..ifyllt() }).await.unwrap();
+        assert!(k2.fel.iter().any(|f| f.contains("30 %")));
+
+        // Första året har jämförelsetal ur den ingående balansen
+        let forsta = hamta(&m, &ar23).await;
+        assert_eq!(rad(&forsta.ek_och_skulder, "Aktiekapital").foregaende_kr, Some(25_000));
+        assert!(forsta.varningar.iter().any(|v| v.contains("3 kap. 5 §")));
+    }
+
+    /// Exempel 5 a i vägledningen har 22 % skatt. Här samma räkning med 20,6 %.
+    #[tokio::test]
+    async fn soliditet_raknar_med_obeskattade_reserver() {
+        let m = miljo().await;
+        m.konto(2440).await;
+        let ar = m.bokfor(2025, &[(1930, 1_000_000), (2091, -305_000), (2150, -70_000), (2440, -625_000)]).await;
+        // (305 + 0,794 × 70) / 1 000
+        assert_eq!(hamta(&m, &ar).await.flerarsoversikt[0].soliditet_procent, 36.1);
+    }
+
+    #[tokio::test]
+    async fn forandringar_i_eget_kapital() {
+        let m = miljo().await;
+        for k in [2082, 2087, 2093, 2097] {
+            m.konto(k).await;
+        }
+        m.bokfor(2024, &[(1930, 100_000), (2081, -100_000)]).await;
+        let ar24 = m.bokfor(2024, &[(1930, 75_000), (3004, -75_000)]).await;
+        m.bokfor(2025, &[(1930, 130_000), (2081, -100_000), (2097, -30_000)]).await;
+        m.bokfor(2025, &[(1930, 5_000), (2093, -5_000)]).await;
+        let ar = m.bokfor(2025, &[(5010, 15_000), (1930, -15_000)]).await;
+        let k2 = hamta(&m, &ar).await;
+        let rader = |k2: &K2Arsredovisning| k2.eget_kapital.rader.iter().map(|(n, b)| (n.clone(), b.clone())).collect::<Vec<_>>();
+        assert_eq!(k2.eget_kapital.kolumner, ["Aktiekapital", "Fri överkursfond", "Balanserat resultat", "Årets resultat", "Totalt"]);
+        let vantat = |namn: &str, b: [i64; 5]| (namn.to_string(), b.to_vec());
+        // Före stämman förs resultatet över i ny räkning
+        assert_eq!(
+            rader(&k2),
+            [
+                vantat("Belopp vid årets ingång", [100_000, 0, 0, 75_000, 175_000]),
+                vantat("Balanseras i ny räkning", [0, 0, 75_000, -75_000, 0]),
+                vantat("Nyemission", [100_000, 30_000, 0, 0, 130_000]),
+                vantat("Erhållna aktieägartillskott", [0, 0, 5_000, 0, 5_000]),
+                vantat("Årets resultat", [0, 0, 0, -15_000, -15_000]),
+                vantat("Belopp vid årets utgång", [200_000, 30_000, 80_000, -15_000, 295_000]),
+            ]
+        );
+        let _ = ar24;
+        ab::bokfor_vinstdisposition(&m.db, &m.ctx, NaiveDate::from_ymd_opt(2025, 6, 1).unwrap(), None, Ore(4_500_000), "", "").await.unwrap();
+        let k2 = hamta(&m, &ar).await;
+        assert_eq!(rader(&k2)[1..3], [vantat("Utdelning enligt stämman", [0, 0, -45_000, 0, -45_000]), vantat("Balanseras i ny räkning", [0, 0, 75_000, -75_000, 0])]);
+        assert_eq!(rader(&k2).last().unwrap().1, [200_000, 30_000, 35_000, -15_000, 250_000]);
+        assert_eq!((k2.disposition.till_forfogande_kr, k2.disposition.balanseras_kr), (50_000, 50_000));
+    }
+
+    #[tokio::test]
+    async fn anlaggningsnoten_stammer_med_bokforingen() {
+        let m = miljo().await;
+        for k in [1110, 1119, 1220, 1229, 7820, 7832, 7973] {
+            m.konto(k).await;
+        }
+        m.bokfor(2024, &[(1220, 50_000), (1930, -50_000)]).await;
+        m.bokfor(2024, &[(7832, 10_000), (1229, -10_000)]).await;
+        // 2025: köp för 20 000, sålt för 30 000 (avskrivet 6 000), en rättad felbokning och årets avskrivning
+        m.bokfor(2025, &[(1220, 20_000), (1930, -20_000)]).await;
+        m.bokfor(2025, &[(1220, -30_000), (1229, 6_000), (1930, 24_000)]).await;
+        let ny = NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(2025, 5, 2).unwrap(),
+            text: "Fel".into(),
+            motpart: "Prov".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: vec![NyRad { konto: 1220, ore: Ore(999_900) }, NyRad { konto: 1930, ore: Ore(-999_900) }],
+            rattar_id: None,
+            i_last_period: false,
+        };
+        let fel = tjanst::bokfor(&m.db, &m.ctx, &ny).await.unwrap();
+        tjanst::ratta(&m.db, &m.ctx, fel.verifikation.id, Some(ny.datum), None, None).await.unwrap();
+        let ar = m.bokfor(2025, &[(7832, 8_000), (1229, -8_000), (1110, 500_000), (7820, 5_000), (1119, -5_000), (1930, -500_000)]).await;
+
+        let k2 = hamta(&m, &ar).await;
+        let not = k2.noter.iter().find(|n| n.rubrik.starts_with("Inventarier")).unwrap();
+        let belopp: Vec<(&str, i64)> = not.belopp.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+        assert_eq!(
+            belopp,
+            [
+                ("Ingående anskaffningsvärden", 50_000),
+                ("Inköp", 20_000),
+                ("Försäljningar och utrangeringar", -30_000),
+                ("Utgående anskaffningsvärden", 40_000),
+                ("Ingående avskrivningar", -10_000),
+                ("Återförda avskrivningar", 6_000),
+                ("Årets avskrivningar", -8_000),
+                ("Utgående avskrivningar", -12_000),
+                ("Redovisat värde", 28_000),
+            ]
+        );
+        let post = rad(&k2.tillgangar, "Inventarier, verktyg och installationer");
+        assert_eq!((post.kronor, post.not), (Some(28_000), Some(not.nr)));
+        // Nyttjandeperioden måste anges när den inte finns i registret
+        assert_eq!(k2.saknar_nyttjandeperiod.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["byggnader", "inventarier"]);
+        assert_eq!(k2.fel.iter().filter(|f| f.contains("nyttjandeperiod")).count(), 2);
+        let perioder = [("byggnader".to_string(), "50 år".to_string()), ("inventarier".to_string(), "5 år".to_string())].into();
+        let k2 = k2_ab::spara(&m.db, &m.ctx, ar.id, &K2Uppgifter { nyttjandeperioder: perioder, ..ifyllt() }).await.unwrap();
+        assert!(!k2.fel.iter().any(|f| f.contains("nyttjandeperiod")), "{:?}", k2.fel);
+        assert!(k2.noter[0].text.iter().any(|t| t.contains("byggnader och mark: 50 år")));
+    }
+
+    #[tokio::test]
+    async fn langa_texter_och_forslag_fran_forra_aret() {
+        let m = miljo().await;
+        let ar24 = m.bokfor(2024, &[(1930, 1_000), (3004, -1_000)]).await;
+        let ar25 = m.bokfor(2025, &[(1930, 1_000), (3004, -1_000)]).await;
+        let kort = pdf::k2_arsredovisning_pdf(&hamta(&m, &ar24).await).unwrap();
+        let u = K2Uppgifter { handelser: "En lång text om året. ".repeat(600), ..ifyllt() };
+        let lang = pdf::k2_arsredovisning_pdf(&k2_ab::spara(&m.db, &m.ctx, ar24.id, &u).await.unwrap()).unwrap();
+        let sidor = |p: &[u8]| String::from_utf8_lossy(p).matches("Sida ").count();
+        // Årtal och kolumnrubriker finns med
+        let innehall = String::from_utf8_lossy(&kort).into_owned();
+        assert!(innehall.contains("(2024)") && innehall.contains("(Totalt)") && innehall.contains("(2023-12-31)") == hamta(&m, &ar24).await.foregaende_ar.is_some());
+        assert!(sidor(&lang) > sidor(&kort) && String::from_utf8_lossy(&kort).contains("UTKAST"));
+
+        let k2 = hamta(&m, &ar25).await;
+        assert!(k2.uppgifter_foreslagna && k2.uppgifter.hinder.is_empty() && k2.uppgifter.handelser.is_empty());
+        assert_eq!((k2.uppgifter.verksamhet, k2.uppgifter.underskrifter[0].datum.as_str()), (u.verksamhet, ""));
     }
 }

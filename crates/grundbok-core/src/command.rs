@@ -79,12 +79,30 @@ pub enum Command {
         datum: NaiveDate,
         leverantor: String,
         text: String,
-        kostnadskonto: u16,
+        /// Utelämnas för att använda `rader`, eller det som sparats på kvittot
+        #[serde(default)]
+        kostnadskonto: Option<u16>,
+        /// Minus för en retur
         total_ore: Ore,
         #[serde(default)]
         moms_ore: Ore,
         #[serde(default)]
         motkonto: Option<u16>,
+        /// Bankraden som är betalningen
+        #[serde(default)]
+        bankrad_id: Option<i64>,
+        /// Egen kontering inklusive moms, utom betalningen
+        #[serde(default)]
+        rader: Option<Vec<NyRad>>,
+        /// `foretag` (standard) eller `privat`
+        #[serde(default)]
+        betalt_med: Option<String>,
+        /// Vem som gjorde utlägget i ett aktiebolag
+        #[serde(default)]
+        person_id: Option<i64>,
+        /// Vem som betalade i ett handels- eller kommanditbolag
+        #[serde(default)]
+        delagare_id: Option<i64>,
     },
     RattaVerifikation {
         verifikation_id: i64,
@@ -171,6 +189,15 @@ pub enum Command {
         slutbetalning: bool,
         #[serde(default)]
         kostnadskonto: Option<u16>,
+        /// `foretag` (standard) eller `privat`
+        #[serde(default)]
+        betalt_med: Option<String>,
+        /// Vem som gjorde utlägget i ett aktiebolag
+        #[serde(default)]
+        person_id: Option<i64>,
+        /// Vem som betalade i ett handels- eller kommanditbolag
+        #[serde(default)]
+        delagare_id: Option<i64>,
     },
     SkapaDokument {
         slag: String,
@@ -185,6 +212,10 @@ pub enum Command {
         motkonto: u16,
         text: Option<String>,
         motpart: String,
+    },
+    KopplaBankrad {
+        bankrad_id: i64,
+        verifikation_id: i64,
     },
     IgnoreraBankrad {
         bankrad_id: i64,
@@ -463,6 +494,7 @@ impl Command {
             Self::BetalaLeverantorsfaktura { .. } => "betala_leverantorsfaktura",
             Self::SkapaDokument { .. } => "skapa_dokument",
             Self::BokforBankrad { .. } => "bokfor_bankrad",
+            Self::KopplaBankrad { .. } => "koppla_bankrad",
             Self::IgnoreraBankrad { .. } => "ignorera_bankrad",
             Self::AterstallBankrad { .. } => "aterstall_bankrad",
             Self::AngraBankimport { .. } => "angra_bankimport",
@@ -720,36 +752,33 @@ pub async fn execute_med_filer(
             total_ore,
             moms_ore,
             motkonto,
+            bankrad_id,
+            rader,
+            betalt_med,
+            person_id,
+            delagare_id,
         } => {
+            let k = underlag::KvittoBokforing {
+                datum,
+                leverantor,
+                text,
+                kostnadskonto,
+                total_ore,
+                moms_ore,
+                motkonto,
+                bankrad_id,
+                rader,
+                betalt_med,
+                person_id,
+                delagare_id,
+            };
             if dry_run {
                 serde_json::to_value(
-                    underlag::provkor_bokfor_underlag(
-                        db,
-                        ctx,
-                        underlag_id,
-                        datum,
-                        &leverantor,
-                        &text,
-                        kostnadskonto,
-                        total_ore,
-                        moms_ore,
-                        motkonto,
-                    )
+                    underlag::provkor_bokfor_kvitto(db, ctx, underlag_id, &k)
                     .await?,
                 )?
             } else {
-                let ver = underlag::bokfor_underlag(
-                    db,
-                    ctx,
-                    underlag_id,
-                    datum,
-                    &leverantor,
-                    &text,
-                    kostnadskonto,
-                    total_ore,
-                    moms_ore,
-                    motkonto,
-                )
+                let ver = underlag::bokfor_kvitto(db, ctx, underlag_id, &k)
                 .await?;
                 moduler
                     .publicera(
@@ -915,20 +944,39 @@ pub async fn execute_med_filer(
             bankrad_id,
             slutbetalning,
             kostnadskonto,
-        } => serde_json::to_value(
-            betalning::betala_leverantorsfaktura(
+            betalt_med,
+            person_id,
+            delagare_id,
+        } => {
+            let kalla = match betalt_med.as_deref() {
+                None | Some("foretag") if person_id.is_none() && delagare_id.is_none() => {
+                    betalning::Betalkalla::Bank { konto: bankkonto, bankrad_id }
+                }
+                None | Some("foretag") => {
+                    return Err(Fel::regel("person_id och delagare_id gäller bara när fakturan är betald privat"));
+                }
+                Some("privat") if bankkonto.is_some() || bankrad_id.is_some() => {
+                    return Err(Fel::regel("En privat betalning har inget bankkonto och ingen bankrad"));
+                }
+                Some("privat") => betalning::Betalkalla::Privat { person_id, delagare_id },
+                Some(annat) => {
+                    return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat.")));
+                }
+            };
+            serde_json::to_value(
+            betalning::betala_leverantorsfaktura_fran(
                 db,
                 ctx,
                 underlag_id,
                 datum,
                 belopp,
-                bankkonto,
-                bankrad_id,
+                kalla,
                 slutbetalning,
                 kostnadskonto,
             )
             .await?,
-        )?,
+        )?
+        }
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
             let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
             moduler
@@ -956,6 +1004,9 @@ pub async fn execute_med_filer(
             serde_json::to_value(
                 bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
             )?
+        }
+        Command::KopplaBankrad { bankrad_id, verifikation_id } => {
+            serde_json::to_value(bank::koppla_bankrad(db, ctx, bankrad_id, verifikation_id).await?)?
         }
         Command::IgnoreraBankrad { bankrad_id } => {
             serde_json::to_value(bank::ignorera_bankrad(db, ctx, bankrad_id).await?)?

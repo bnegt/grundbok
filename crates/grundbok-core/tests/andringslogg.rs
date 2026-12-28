@@ -211,7 +211,8 @@ impl Miljo {
         self.kor(&c, "betala_leverantorsfaktura", json!({ "underlag_id": skuld, "datum": "2025-06-12", "belopp": 312_500 })).await;
         let ver = self.bokfor(&c, "2025-06-10", &[(6110, 1_000), (1930, -1_000)]).await["verifikation"]["id"].clone();
         let u = self.ladda_upp(&c, "a.pdf").await;
-        self.kor(&c, "koppla_underlag", json!({ "verifikation_id": ver, "underlag_id": u })).await;
+        let kid = self.kor(&c, "koppla_underlag", json!({ "verifikation_id": ver, "underlag_id": u })).await["koppling_id"].clone();
+        self.kor(&c, "makulera_koppling", json!({ "koppling_id": kid, "orsak": "Fel fil" })).await;
         self.kor(&c, "ratta_verifikation", json!({ "verifikation_id": ver, "datum": "2025-06-11" })).await;
         let u = self.ladda_upp(&c, "b.pdf").await;
         self.kor(&c, "markera_bilaga", json!({ "underlag_id": u })).await;

@@ -1146,6 +1146,213 @@ pub async fn lista(db: &Db, foretag_id: i64) -> Result<Vec<Underlag>> {
     Ok(rows)
 }
 
+/// En koppling mellan en verifikation och ett underlag (inklusive makulerade kopplingar för spårbarhet).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KopplingInfo {
+    pub id: i64,
+    pub underlag_id: i64,
+    pub filnamn: String,
+    pub makulerad: bool,
+    pub makulerad_orsak: String,
+    pub makulerad_av: Option<String>,
+    pub makulerad_tid: Option<String>,
+    pub kan_makuleras: bool,
+}
+
+async fn makuleringshinder(
+    conn: &mut sqlx::SqliteConnection,
+    koppling_id: i64,
+    verifikation_id: i64,
+    ver_kalla: &str,
+    faktura_id: Option<i64>,
+    underlag_id: Option<i64>,
+    ar_stangt: bool,
+) -> Result<Option<&'static str>> {
+    if ar_stangt {
+        return Ok(Some("Räkenskapsåret är stängt. Kopplingar i ett stängt år kan inte ändras."));
+    }
+    if faktura_id.is_some() {
+        return Ok(Some("Kopplingen hör till en faktura. Använd Rätta på verifikationen i stället."));
+    }
+    let Some(uid) = underlag_id else {
+        return Ok(Some("Kopplingen saknar underlag och kan inte markeras som felaktig."));
+    };
+    if ver_kalla == "kvitto" {
+        return Ok(Some("Verifikationen skapades från kvittot. Använd Rätta på verifikationen i stället."));
+    }
+    if matches!(ver_kalla, "utfardad" | "bokslut" | "arsavslut" | "moms") {
+        return Ok(Some("Kopplingen hör till en faktura eller bokslutspost. Använd Rätta på verifikationen i stället."));
+    }
+    let (har_levskuld, har_kvitto_moms, bokford_med_koppling): (bool, bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS (SELECT 1 FROM verifikationrad WHERE verifikation_id = ?1 AND konto_id = 2440), \
+           EXISTS (SELECT 1 FROM koppling k2 JOIN verifikation v2 ON v2.id = k2.verifikation_id \
+                   WHERE k2.underlag_id = ?2 AND k2.makulerad = 0 AND v2.kalla = 'kvitto'), \
+           EXISTS (SELECT 1 FROM andring a JOIN handelse h ON h.id = a.handelse_id \
+                   WHERE a.slag = 'Koppling' AND a.objekt = ?3 AND a.handling = 'ny' \
+                     AND h.kommando IN ('betala_leverantorsfaktura', 'bokfor_underlag', 'komplettera_kvitto', \
+                                        'utfarda_faktura', 'kreditera_faktura', 'bokfor_inbetalning'))",
+    )
+    .bind(verifikation_id)
+    .bind(uid)
+    .bind(koppling_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if har_levskuld || bokford_med_koppling {
+        return Ok(Some(
+            "Kopplingen hör till bokföringen av kvittot, en faktura eller en betalning. Använd Rätta på verifikationen i stället.",
+        ));
+    }
+    if har_kvitto_moms {
+        return Ok(Some(
+            "Kopplingen hör till bokförd moms från kvittot. Använd Rätta på verifikationen i stället.",
+        ));
+    }
+    Ok(None)
+}
+
+/// Markerar en felaktig tilläggskoppling mellan underlag och verifikation som makulerad.
+/// Filen och kopplingen ligger kvar i historiken, verifikationens rader ändras aldrig,
+/// och underlaget återgår till obokförda om det inte har någon annan giltig koppling.
+/// Tillåts i låst momsperiod (påverkar inte bokföringen), men nekas i stängt räkenskapsår.
+pub async fn makulera_koppling(
+    db: &Db,
+    ctx: &ForetagCtx,
+    koppling_id: i64,
+    orsak: &str,
+) -> Result<KopplingInfo> {
+    let orsak = orsak.trim();
+    if orsak.is_empty() {
+        return Err(Fel::regel("Ange en orsak till att kopplingen markeras som felaktig"));
+    }
+
+    let mut tx = db.begin_handelse(ctx, "makulera_koppling").await?;
+    #[allow(clippy::type_complexity)]
+    let rad: Option<(i64, i64, Option<i64>, Option<i64>, i64, String, i64)> = sqlx::query_as(
+        "SELECT k.id, k.verifikation_id, k.faktura_id, k.underlag_id, k.makulerad, v.kalla, a.stangt \
+         FROM koppling k \
+         JOIN verifikation v ON v.id = k.verifikation_id \
+         JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE k.id = ? AND a.foretag_id = ?",
+    )
+    .bind(koppling_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, ver_id, faktura_id, underlag_id, makulerad, ver_kalla, ar_stangt)) = rad else {
+        return Err(Fel::saknas("Kopplingen finns inte"));
+    };
+    if makulerad != 0 {
+        return Err(Fel::konflikt("Kopplingen är redan markerad som felaktig"));
+    }
+    if let Some(hinder) =
+        makuleringshinder(&mut tx, id, ver_id, &ver_kalla, faktura_id, underlag_id, ar_stangt != 0).await?
+    {
+        return Err(Fel::regel(hinder));
+    }
+    let uid = underlag_id.ok_or_else(|| Fel::regel("Kopplingen saknar underlag"))?;
+    let nu = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE koppling SET makulerad = 1, makulerad_orsak = ?, makulerad_av_id = ?, makulerad_tid = ? WHERE id = ?",
+    )
+    .bind(orsak)
+    .bind(ctx.actor.user_id)
+    .bind(&nu)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    let (har_annan,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM koppling WHERE underlag_id = ? AND makulerad = 0)",
+    )
+    .bind(uid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !har_annan {
+        sqlx::query(
+            "UPDATE underlag SET status = CASE \
+               WHEN total_ore IS NOT NULL OR datum IS NOT NULL OR leverantor != '' THEN 'klar' \
+               ELSE 'ny' END \
+             WHERE id = ? AND foretag_id = ? AND status = 'bokford'",
+        )
+        .bind(uid)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let (filnamn,): (String,) = sqlx::query_as("SELECT filnamn FROM underlag WHERE id = ?")
+        .bind(uid)
+        .fetch_one(&mut *tx)
+        .await?;
+    let av_namn: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(namn, ''), anvandarnamn) FROM anvandare WHERE id = ?",
+    )
+    .bind(ctx.actor.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(KopplingInfo {
+        id,
+        underlag_id: uid,
+        filnamn,
+        makulerad: true,
+        makulerad_orsak: orsak.to_string(),
+        makulerad_av: av_namn.or_else(|| Some(ctx.actor.username.clone())),
+        makulerad_tid: Some(nu),
+        kan_makuleras: false,
+    })
+}
+
+/// Listar alla underlagskopplingar (både aktiva och makulerade) för en verifikation.
+pub async fn kopplingar_for_verifikation(
+    db: &Db,
+    foretag_id: i64,
+    verifikation_id: i64,
+) -> Result<Vec<KopplingInfo>> {
+    let mut conn = db.pool().acquire().await?;
+    #[allow(clippy::type_complexity)]
+    let rader: Vec<(i64, i64, String, Option<i64>, i64, String, Option<String>, Option<String>, String, i64)> =
+        sqlx::query_as(
+            "SELECT k.id, u.id, u.filnamn, k.faktura_id, k.makulerad, k.makulerad_orsak, \
+                    COALESCE(NULLIF(anv.namn, ''), anv.anvandarnamn), k.makulerad_tid, v.kalla, a.stangt \
+             FROM koppling k \
+             JOIN underlag u ON u.id = k.underlag_id \
+             JOIN verifikation v ON v.id = k.verifikation_id \
+             JOIN rakenskapsar a ON a.id = v.ar_id \
+             LEFT JOIN anvandare anv ON anv.id = k.makulerad_av_id \
+             WHERE k.verifikation_id = ? AND u.foretag_id = ? \
+             ORDER BY k.id",
+        )
+        .bind(verifikation_id)
+        .bind(foretag_id)
+        .fetch_all(&mut *conn)
+        .await?;
+
+    let mut ut = Vec::with_capacity(rader.len());
+    for (id, uid, filnamn, faktura_id, makulerad, orsak, av, tid, ver_kalla, ar_stangt) in rader {
+        let kan_makuleras = if makulerad != 0 {
+            false
+        } else {
+            makuleringshinder(&mut conn, id, verifikation_id, &ver_kalla, faktura_id, Some(uid), ar_stangt != 0)
+                .await?
+                .is_none()
+        };
+        ut.push(KopplingInfo {
+            id,
+            underlag_id: uid,
+            filnamn,
+            makulerad: makulerad != 0,
+            makulerad_orsak: orsak,
+            makulerad_av: av,
+            makulerad_tid: tid,
+            kan_makuleras,
+        });
+    }
+    Ok(ut)
+}
+
 /// Listar alla aktivt kopplade underlag för en verifikation.
 pub async fn for_verifikation(
     db: &Db,

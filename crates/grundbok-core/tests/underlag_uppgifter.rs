@@ -769,3 +769,112 @@ async fn bara_ett_underlag_som_aldrig_anvants_kan_tas_bort() {
     assert!(fel.contains("måste sparas"), "{fel}");
     assert!(m.store.root().join(fil(id).await).exists());
 }
+
+#[tokio::test]
+async fn felaktig_koppling_kan_makuleras_med_orsak_och_sparbarhet() {
+    let m = miljo(Metod::Faktura, true).await;
+
+    // 1. Koppla ett kvitto till en vanlig bank-/manuell verifikation
+    let ver = m.boka(d(2, 10), &[(5460, 10_000), (1930, -10_000)]).await;
+    let uid = m.ladda_upp(b"%PDF-1.4 felkvitto").await;
+    let kid = underlag::koppla_till_verifikation(&m.db, &m.ctx, ver.verifikation.id, uid).await.unwrap();
+    assert_eq!(m.status(uid).await, "bokford");
+
+    // Orsak krävs
+    assert!(underlag::makulera_koppling(&m.db, &m.ctx, kid, "   ").await.is_err());
+
+    // Annat företag nekas
+    let annat = foretag::skapa_foretag(
+        &m.db,
+        1,
+        NyttForetag {
+            namn: "Annat Företag".into(),
+            orgnr: "559111-9988".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("kvartal".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let annan_ctx = ForetagCtx::new(annat.id, Actor::new(1, "karin", "test"));
+    assert!(matches!(
+        underlag::makulera_koppling(&m.db, &annan_ctx, kid, "Fel").await,
+        Err(grundbok_core::Fel::Saknas(_))
+    ));
+
+    // Makulera kopplingen med orsak
+    let info = underlag::makulera_koppling(&m.db, &m.ctx, kid, "Fel kvitto kopplat").await.unwrap();
+    assert!(info.makulerad);
+    assert_eq!(info.makulerad_orsak, "Fel kvitto kopplat");
+    assert!(info.makulerad_av.is_some());
+    assert!(info.makulerad_tid.is_some());
+
+    // Verifikationen visar det felkopplade underlaget i kopplingar, rader oförändrade, och underlag listan är tom
+    let detalj = tjanst::hamta_verifikation(&m.db, m.ctx.id(), ver.verifikation.id).await.unwrap();
+    assert!(detalj.underlag.is_empty());
+    assert_eq!(detalj.kopplingar.len(), 1);
+    assert!(detalj.kopplingar[0].makulerad);
+    assert_eq!(detalj.kopplingar[0].makulerad_orsak, "Fel kvitto kopplat");
+    assert_eq!(detalj.rader.len(), 2);
+
+    // Underlaget går tillbaka till obokförda men kan fortfarande inte raderas
+    assert_eq!(m.status(uid).await, "ny");
+    assert!(underlag::ta_bort(&m.db, &m.store, &m.ctx, uid).await.is_err());
+
+    // Markeringen kan inte tas tillbaka, och inte makuleras igen
+    assert!(underlag::makulera_koppling(&m.db, &m.ctx, kid, "Igen").await.is_err());
+    assert!(sqlx::query("UPDATE koppling SET makulerad = 0 WHERE id = ?")
+        .bind(kid)
+        .execute(m.db.pool())
+        .await
+        .is_err());
+
+    // Ändringsloggen har sparat händelsen
+    let andringar = m.db.lista_andringar(m.ctx.id(), Some("Koppling"), Some(20), None).await.unwrap();
+    assert!(andringar.iter().any(|a| a.falt.contains("makulerad_orsak")));
+
+    // Samma underlag kan kopplas igen (t.ex. till rätt verifikation)
+    let ratt_ver = m.boka(d(2, 11), &[(5460, 10_000), (1930, -10_000)]).await;
+    let kid2 = underlag::koppla_till_verifikation(&m.db, &m.ctx, ratt_ver.verifikation.id, uid).await.unwrap();
+    assert_eq!(m.status(uid).await, "bokford");
+
+    // 2. Låst momsperiod tillåter fortfarande makulering av tilläggskoppling (bokföringen ändras inte)
+    moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    underlag::makulera_koppling(&m.db, &m.ctx, kid2, "Fel igen i låst momsperiod").await.unwrap();
+    assert_eq!(m.status(uid).await, "ny");
+
+    // 3. Verifikation skapad från kvittot nekas med hänvisning till Rätta
+    let uid_bok = m.ladda_upp(b"%PDF-1.4 bokfort").await;
+    underlag::bokfor_underlag(&m.db, &m.ctx, uid_bok, d(4, 5), "Järnia", "Skruv", 5460, Ore(12_500), Ore(2_500), None)
+        .await
+        .unwrap();
+    let (kid_bok,): (i64,) = sqlx::query_as("SELECT id FROM koppling WHERE underlag_id = ?")
+        .bind(uid_bok)
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    let fel_bok = underlag::makulera_koppling(&m.db, &m.ctx, kid_bok, "Vill ta bort")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(fel_bok.contains("Rätta"), "ska hänvisa till Rätta: {fel_bok}");
+
+    // 4. Stängt räkenskapsår nekar makulering
+    let ver_stang = m.boka(d(4, 10), &[(5460, 5_000), (1930, -5_000)]).await;
+    let kid_stang = underlag::koppla_till_verifikation(&m.db, &m.ctx, ver_stang.verifikation.id, uid).await.unwrap();
+    let mut tx = m.db.begin_handelse(&m.ctx, "stang_ar_test").await.unwrap();
+    sqlx::query("UPDATE rakenskapsar SET stangt = 1 WHERE id = ?")
+        .bind(ver_stang.verifikation.ar_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let fel_stang = underlag::makulera_koppling(&m.db, &m.ctx, kid_stang, "För sent")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(fel_stang.contains("stängt"), "stängt år ska neka: {fel_stang}");
+}

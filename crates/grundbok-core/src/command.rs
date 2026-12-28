@@ -60,6 +60,10 @@ pub enum Command {
         verifikation_id: i64,
         underlag_id: i64,
     },
+    MakuleraKoppling {
+        koppling_id: i64,
+        orsak: String,
+    },
     LasAvUnderlag {
         underlag_id: i64,
     },
@@ -633,6 +637,7 @@ impl Command {
         match self {
             Self::BokforVerifikation { .. } => "bokfor_verifikation",
             Self::KopplaUnderlag { .. } => "koppla_underlag",
+            Self::MakuleraKoppling { .. } => "makulera_koppling",
             Self::LasAvUnderlag { .. } => "las_av_underlag",
             Self::SparaUnderlagUppgifter { .. } => "spara_underlag_uppgifter",
             Self::MarkeraBilaga { .. } => "markera_bilaga",
@@ -754,6 +759,7 @@ impl Command {
         &[
             CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
             CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Underlaget hör till en bokförd verifikation och måste bevaras."), beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
+            CommandSpec { command: "makulera_koppling", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En markerad koppling kan inte tas tillbaka, men samma underlag kan kopplas igen."), beskrivning: "Markera en felaktig tilläggskoppling mellan underlag och verifikation som makulerad" },
             CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avläsningen ändrar inget i bokföringen. Läs av igen eller ändra uppgifterna."), beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
             CommandSpec { command: "spara_underlag_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara eller rätta uppgifterna på ett obokfört underlag, och godkänn det som obetald faktura (kontantmetoden)" },
             CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
@@ -983,6 +989,9 @@ async fn kor(
         Command::KopplaUnderlag { verifikation_id, underlag_id } => {
             let kid = Box::pin(underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id)).await?;
             json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
+        }
+        Command::MakuleraKoppling { koppling_id, orsak } => {
+            serde_json::to_value(Box::pin(underlag::makulera_koppling(db, ctx, koppling_id, &orsak)).await?)?
         }
         Command::LasAvUnderlag { underlag_id } => {
             let store = store.ok_or_else(|| Fel::regel("las_av_underlag kräver tillgång till fillagringen"))?;

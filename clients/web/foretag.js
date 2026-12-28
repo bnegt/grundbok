@@ -13,8 +13,21 @@ export function saknas(f, kund) {
   ].filter(([, finns]) => !finns).map(([namn]) => namn);
 }
 
+/** Visas bara innan den första fakturan är utfärdad. Sedan är serien låst. */
+function nummerserie(foretag, nasta) {
+  const sparat = el("p", { role: "status" });
+  const form = formular("Spara nummer", [
+    falt("Din första faktura får nummer", "nummer", { type: "number", min: 1, max: 999999999, required: true, value: nasta },
+      "Har du fakturerat i ett annat program? Fortsätt med nästa nummer därifrån. Det går inte att ändra när den första fakturan är utfärdad."),
+  ], async (data) => {
+    const { nasta_nummer } = await utfor(foretag.id, "satt_nasta_nummer", { slag: "faktura", nummer: Number(data.get("nummer")) });
+    sparat.textContent = `Nästa faktura får nummer ${nasta_nummer}.`;
+  });
+  return el("section", {}, el("h2", {}, "Fakturanummer"), form, sparat);
+}
+
 export async function foretaget({ foretag, farAdministrera, bytNamn }) {
-  const f = await hamta(`/companies/${foretag.id}`);
+  const [f, fakturor] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`)]);
   const rubrik = el("h1", {}, "Företaget");
   if (!farAdministrera) {
     const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
@@ -55,5 +68,6 @@ export async function foretaget({ foretag, farAdministrera, bytNamn }) {
     sparat.textContent = "Uppgifterna är sparade.";
   });
   form.addEventListener("input", () => { sparat.textContent = ""; });
-  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."), form, sparat];
+  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."), form, sparat,
+    !fakturor.some((x) => x.nummer) && nummerserie(foretag, f.nasta_fakturanr)];
 }

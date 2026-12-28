@@ -159,6 +159,9 @@ pub struct Fakturatexter {
     /// Varför fakturan är utan moms
     #[serde(default)]
     pub momstext: String,
+    /// När varan eller tjänsten levererades, om det inte är på fakturadagen
+    #[serde(default)]
+    pub leveransdatum: Option<NaiveDate>,
 }
 
 /// Skapar ett fakturautkast (kan ändras tills det utfärdas).
@@ -186,10 +189,13 @@ pub async fn skapa_utkast_med_texter(
     }
     let mut tx = db.begin_handelse(ctx, "skapa_faktura_utkast").await?;
     let f = skapa_utkast_tx(&mut tx, ctx, kund_id, betalningsvillkor, rader).await?;
-    let f = sqlx::query_as("UPDATE faktura SET er_referens = ?, meddelande = ?, momstext = ? WHERE id = ? RETURNING *")
+    let f = sqlx::query_as(
+        "UPDATE faktura SET er_referens = ?, meddelande = ?, momstext = ?, leveransdatum = ? WHERE id = ? RETURNING *",
+    )
         .bind(texter.er_referens.trim())
         .bind(texter.meddelande.trim())
         .bind(texter.momstext.trim())
+        .bind(texter.leveransdatum.map(|d| d.format("%Y-%m-%d").to_string()))
         .bind(f.id)
         .fetch_one(&mut *tx)
         .await?;
@@ -337,6 +343,8 @@ pub struct UppdateraFakturaUtkast {
     pub meddelande: Option<String>,
     pub momsfritt: Option<String>,
     pub momstext: Option<String>,
+    /// ÅÅÅÅ-MM-DD. Tom sträng tar bort datumet.
+    pub leveransdatum: Option<String>,
     pub rader: Option<Vec<NyFakturaRad>>,
 }
 
@@ -407,10 +415,20 @@ pub async fn uppdatera_utkast(
         .as_deref()
         .map(str::trim)
         .unwrap_or(&fore.momstext);
+    let leveransdatum = match andring.leveransdatum.as_deref().map(str::trim) {
+        None => fore.leveransdatum.clone(),
+        Some("") => None,
+        Some(d) => {
+            let d = NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt leveransdatum. Skriv ÅÅÅÅ-MM-DD."))?;
+            Some(d.format("%Y-%m-%d").to_string())
+        }
+    };
 
     sqlx::query(
         "UPDATE faktura SET \
-         kund_id = ?, betalningsvillkor = ?, er_referens = ?, meddelande = ?, momsfritt = ?, momstext = ? \
+         kund_id = ?, betalningsvillkor = ?, er_referens = ?, meddelande = ?, momsfritt = ?, momstext = ?, \
+         leveransdatum = ? \
          WHERE id = ?",
     )
     .bind(kund_id)
@@ -419,6 +437,7 @@ pub async fn uppdatera_utkast(
     .bind(meddelande)
     .bind(momsfritt)
     .bind(momstext)
+    .bind(leveransdatum)
     .bind(fore.id)
     .execute(&mut *tx)
     .await?;

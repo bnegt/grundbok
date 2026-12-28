@@ -116,10 +116,11 @@ async fn fakturan_har_uppgifterna_som_lagen_kraver() {
         er_referens: "Rut Referens".into(),
         meddelande: "Tack för köpet".into(),
         momstext: "Omvänd betalningsskyldighet".into(),
+        leveransdatum: Some(dag(2, 27)),
     };
     let f = m.utfarda(&[rad("Arbete", 100_000, 25), rad("Resa", 20_000, 6), rad("Bygge", 50_000, 0)], &texter).await;
     let text = m.text(&f).await;
-    krav(&text, &["Faktura 1", "Datum: 2025-03-01", "Förfallodatum: 2025-03-31", "Er referens: Rut Referens"]);
+    krav(&text, &["Faktura 1", "Datum: 2025-03-01", "Leveransdatum: 2025-02-27", "Förfallodatum: 2025-03-31", "Er referens: Rut Referens"]);
     // Båda parternas namn, adress och momsnummer
     krav(&text, &["Säljaren & Söner Åkeri AB", "Säljargatan 1", "111 11 Säljstad", "Säte: Säljstad", "Momsreg.nr: SE000000000001"]);
     krav(&text, &["Köparen AB", "Köpgatan 2", "222 22 Köpstad", "Momsreg.nr: SE111111111101"]);

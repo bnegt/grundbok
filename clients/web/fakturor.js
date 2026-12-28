@@ -118,6 +118,8 @@ function utkastformular({ foretaget, kunder, vald, detalj, spara }) {
     el("div", { class: "faltrad" },
       falt("Betalningsvillkor i dagar", "villkor", { type: "number", min: 0, required: true, value: f?.betalningsvillkor ?? villkor(start) }),
       falt("Kundens referens", "referens", { value: f?.er_referens ?? kunder.find((k) => k.id === start)?.referens })),
+    falt("Leveransdatum", "leveransdatum", { type: "date", value: f?.leveransdatum ?? "" },
+      "När varan eller tjänsten levererades, om det inte är samma dag som fakturadatumet"),
     falt("Meddelande", "meddelande", { value: f?.meddelande }),
     foretaget.momsregistrerad && falt("Varför raden är utan moms", "momstext", { value: f?.momstext },
       "Krävs när en rad har 0 % moms, till exempel ”Omvänd betalningsskyldighet”"),
@@ -130,6 +132,8 @@ function utkastformular({ foretaget, kunder, vald, detalj, spara }) {
     await spara({
       kund_id: Number(data.get("kund")), betalningsvillkor: Number(data.get("villkor")), rader,
       er_referens: data.get("referens"), meddelande: data.get("meddelande"), momstext,
+      // Tomt tar bort datumet från ett sparat utkast
+      ...((f || data.get("leveransdatum")) && { leveransdatum: data.get("leveransdatum") }),
     });
   });
   return form;
@@ -199,7 +203,7 @@ async function visaFaktura(sida) {
 
   const kvar = f.nummer && !f.krediterar_id ? await hamtaKvar(foretag) : new Map();
   const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
-  const uppgifter = el("dl", {}, uppgift("Status", status(f, kvar)), uppgift("Datum", f.datum),
+  const uppgifter = el("dl", {}, uppgift("Status", status(f, kvar)), uppgift("Datum", f.datum), uppgift("Leveransdatum", f.leveransdatum),
     uppgift("Förfaller", f.forfallodatum), uppgift("Betalningsvillkor", !f.nummer && `${f.betalningsvillkor} dagar`),
     uppgift("Kvar att betala", kvar.has(f.id) && `${kr(kvar.get(f.id))} kr`),
     uppgift("Krediterar", f.krediterar_id && el("a", { href: `${adress}/${f.krediterar_id}` }, "Visa den ursprungliga fakturan")),

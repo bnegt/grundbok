@@ -300,3 +300,121 @@ async fn aldre_inventarie_skrivs_bara_av_med_det_som_ar_kvar() {
     let fel = inventarier::skapa_aldre_inventarie(&db, &ctx, "Gammal", 1220, dag(2021, 1, 1), Ore(1_000_000), None, "", Ore(5)).await;
     assert!(fel.unwrap_err().to_string().contains("ingående balansen"));
 }
+
+#[tokio::test]
+async fn underlag_kopplas_till_inventarium_blir_bilaga_och_loggas() {
+    use grundbok_core::filstore::FileStore;
+    use grundbok_core::inventarier::UppdateraInventarie;
+    use grundbok_core::{underlag, Fel};
+
+    let (db, ctx) = miljo(Bolagsform::Ab).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+
+    // Två fakturor i samma företag + en i ett annat företag
+    let u1 = underlag::spara(&db, &store, &ctx, "maskin1.pdf", "application/pdf", b"%PDF-1.4 maskin 1")
+        .await
+        .unwrap();
+    let u2 = underlag::spara(&db, &store, &ctx, "maskin2.pdf", "application/pdf", b"%PDF-1.4 maskin 2")
+        .await
+        .unwrap();
+    let f2 = foretag::skapa_foretag(
+        &db,
+        ctx.actor.user_id,
+        NyttForetag {
+            namn: "Annat AB".into(),
+            orgnr: "559111-9999".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: true,
+            momsperiod: Some("ar".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx2 = ForetagCtx::new(f2.id, ctx.actor.clone());
+    let u_annat = underlag::spara(&db, &store, &ctx2, "annat.pdf", "application/pdf", b"%PDF-1.4 annat")
+        .await
+        .unwrap();
+
+    // 1. Underlag från annat företag nekas vid skapande
+    let fel_skapa = inventarier::skapa_inventarie_med_underlag(
+        &db, &ctx, "Svarv", 1220, dag(2024, 5, 1), Ore(5_000_000), Some(5), "", Ore::ZERO, Some(u_annat.id),
+    )
+    .await;
+    assert!(matches!(fel_skapa, Err(Fel::Saknas(_))));
+
+    // 2. Koppla u1 när inventariet skapas -> u1 får status bilaga och ingen verifikation skapas
+    let inv = inventarier::skapa_inventarie_med_underlag(
+        &db, &ctx, "Svarv", 1220, dag(2024, 5, 1), Ore(5_000_000), Some(5), "", Ore::ZERO, Some(u1.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv.underlag_id, Some(u1.id));
+    let (status1,): (String,) = sqlx::query_as("SELECT status FROM underlag WHERE id = ?")
+        .bind(u1.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status1, "bilaga");
+    let (antal_ver,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(antal_ver, 0, "koppling till inventarium bokför inget");
+
+    // 3. Uppdatering utan underlag_id behåller kopplingen
+    let inv_behall = inventarier::uppdatera_inventarie(
+        &db,
+        &ctx,
+        inv.id,
+        &UppdateraInventarie { anteckning: Some("Serienr 42".into()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_behall.underlag_id, Some(u1.id));
+
+    // 4. Byt koppling till u2 -> u2 blir bilaga och bytet syns i ändringsloggen
+    let inv_bytt = inventarier::uppdatera_inventarie(
+        &db,
+        &ctx,
+        inv.id,
+        &UppdateraInventarie { underlag_id: Some(Some(u2.id)), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_bytt.underlag_id, Some(u2.id));
+    let (status2,): (String,) = sqlx::query_as("SELECT status FROM underlag WHERE id = ?")
+        .bind(u2.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status2, "bilaga");
+    let andringar = db.lista_andringar(ctx.id(), Some("Inventarie"), Some(10), None).await.unwrap();
+    assert!(
+        andringar.iter().any(|a| a.falt.contains("underlag_id")),
+        "ändringen av underlag_id ska synas i ändringsloggen: {andringar:?}"
+    );
+
+    // 5. Underlag från annat företag nekas även vid byte
+    let fel_byt = inventarier::uppdatera_inventarie(
+        &db,
+        &ctx,
+        inv.id,
+        &UppdateraInventarie { underlag_id: Some(Some(u_annat.id)), ..Default::default() },
+    )
+    .await;
+    assert!(matches!(fel_byt, Err(Fel::Saknas(_))));
+
+    // 6. Rensa koppling med Some(None)
+    let inv_rensad = inventarier::uppdatera_inventarie(
+        &db,
+        &ctx,
+        inv.id,
+        &UppdateraInventarie { underlag_id: Some(None), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_rensad.underlag_id, None);
+}

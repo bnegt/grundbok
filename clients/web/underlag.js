@@ -95,11 +95,15 @@ function betalsatt(foretaget, bankkonton, konton) {
 }
 
 async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
-  const [alla, foretaget, bankkonton, konton] = await Promise.all([
+  const [alla, foretaget, bankkonton, konton, inventarier] = await Promise.all([
     hamta(`/companies/${foretag.id}/receipts`), hamta(`/companies/${foretag.id}`),
-    hamta(`/companies/${foretag.id}/bank/accounts`), hamta(`/companies/${foretag.id}/accounts`)]);
+    hamta(`/companies/${foretag.id}/bank/accounts`), hamta(`/companies/${foretag.id}/accounts`),
+    hamta(`/companies/${foretag.id}/assets`)]);
   const u = alla.find((x) => x.id === Number(del));
   if (!u) throw new Error("Kvittot finns inte");
+
+  const koppladeInv = inventarier.filter((i) => i.underlag_id === u.id);
+  const invLankar = koppladeInv.flatMap((i, idx) => [idx > 0 && ", ", el("a", { href: `#/${foretag.id}/inventarier/${i.id}` }, i.namn)]);
 
   const huvud = [el("p", {}, el("a", { href: adress }, "Alla kvitton")), el("h1", { class: "bryt" }, u.leverantor || u.filnamn)];
   if (u.status === "bokford" || !farSkriva) {
@@ -107,7 +111,8 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
     return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("dl", {},
       uppgift("Status", STATUS[u.status]), uppgift("Datum", u.datum),
       uppgift("Belopp", u.total_ore !== null && `${kr(u.total_ore)} kr`),
-      uppgift("Varav moms", u.moms_ore > 0 && `${kr(u.moms_ore)} kr`), uppgift("Beskrivning", u.beskrivning)))];
+      uppgift("Varav moms", u.moms_ore > 0 && `${kr(u.moms_ore)} kr`), uppgift("Beskrivning", u.beskrivning),
+      uppgift("Inventarium", koppladeInv.length > 0 && invLankar)))];
   }
 
   const kop = await hamta(`/companies/${foretag.id}/receipts/${u.id}/bank-matches`);
@@ -175,6 +180,21 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
   namnge();
 
   const fel = el("p", { class: "fel", role: "alert" });
+  const invInfo = koppladeInv.length > 0 && el("div", { class: "obs" },
+    el("p", {}, "Hör till inventarium: ", invLankar, ". Underlaget sparas som bilaga och bokförs inte två gånger."));
+  const invSelect = inventarier.length > 0 && el("select", { "aria-label": "Välj inventarium" },
+    inventarier.map((i) => el("option", { value: i.id }, `${i.namn} (${i.anskaffad})`)));
+  const kopplaInv = inventarier.length > 0 && el("details", {},
+    el("summary", {}, "Hör till ett inventarium"),
+    el("p", {}, "Koppla fakturan till ett inventarium i förteckningen. Underlaget blir då bilaga och bokförs inte."),
+    el("div", { class: "filter" }, invSelect, el("button", { type: "button", onclick: async () => {
+      try {
+        await utfor(foretag.id, "uppdatera_inventarie", { inventarie_id: Number(invSelect.value), underlag_id: u.id });
+        gaTill(`${adress}/${u.id}`);
+      } catch (e) {
+        fel.textContent = e.message;
+      }
+    } }, "Koppla till inventarium")));
   const bilaga = u.status !== "bilaga" && el("button", { type: "button", class: "lank", onclick: async () => {
     try {
       await utfor(foretag.id, "markera_bilaga", { underlag_id: u.id });
@@ -192,6 +212,6 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
       fel.textContent = e.message;
     }
   } }, "Ta bort kvittot");
-  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, redanBokfort, varningar(u), formularet,
-    el("div", { class: "knappar" }, bilaga, bort), fel))];
+  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, invInfo, redanBokfort, varningar(u), formularet,
+    kopplaInv, el("div", { class: "knappar" }, bilaga, bort), fel))];
 }

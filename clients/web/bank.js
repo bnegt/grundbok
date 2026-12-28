@@ -58,7 +58,7 @@ async function importera({ foretag, adress, farSkriva }) {
     falt("Fil från banken", "fil", { type: "file", accept: ".csv,.txt,text/csv,text/plain" }, "En CSV-fil som du har laddat ner från internetbanken."),
     el("div", { class: "falt" }, el("label", { for: "bankrader" }, "Eller klistra in rader"), text,
       el("small", { id: "bankrader-hjalp" },
-        "Varje rad ska ha datum (ÅÅÅÅ-MM-DD), text, belopp och gärna saldo, i den ordningen.")),
+        "Klistra in direkt från internetbanken (t.ex. Swedbank) eller en rad per händelse med datum (ÅÅÅÅ-MM-DD), text, belopp och gärna saldo.")),
   ], async (data) => {
     const fil = data.get("fil");
     const harFil = fil.size > 0;

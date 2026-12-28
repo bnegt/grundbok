@@ -160,6 +160,48 @@ async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
     assert_eq!(mallar().await, 1);
 }
 
+#[tokio::test]
+async fn inklistrad_swedbank_flerradig_tolkas_med_bokforingsdatum_och_rubriker_hoppas_over() {
+    let m = miljo().await;
+    let text = "\
+TransaktionerTransaktioner
+TransaktionsdatumTransaktionsdatum
+BokföringsdatumBokföringsdatum
+BeloppBelopp
+SaldoSaldo
+Exempelbutiken
+2026-03-02
+2026-03-03
+-125,00
+1 875,00
+
+Kund AB
+2026-03-01
+2026-03-01
+2 000,00
+2 000,00
+
+Trasig rad som inte går att läsa
+";
+    let g = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, text).await.unwrap();
+    assert!(g.varningar.is_empty(), "saldona ska gå ihop: {:?}", g.varningar);
+    assert_eq!(g.rader.len(), 2);
+    // Första händelsen: bokföringsdatum (2026-03-03, samma som CSV) används, inte transaktionsdatum
+    assert_eq!(g.rader[0].data.text, "Exempelbutiken");
+    assert_eq!(g.rader[0].data.datum.to_string(), "2026-03-03");
+    assert_eq!(g.rader[0].data.ore.raw(), -12_500);
+    assert_eq!(g.rader[0].data.saldo_ore.map(|o| o.raw()), Some(187_500));
+
+    assert_eq!(g.rader[1].data.text, "Kund AB");
+    assert_eq!(g.rader[1].data.datum.to_string(), "2026-03-01");
+    assert_eq!(g.rader[1].data.ore.raw(), 200_000);
+    assert_eq!(g.rader[1].data.saldo_ore.map(|o| o.raw()), Some(200_000));
+
+    // Rubrikerna överst hamnar inte i olasta, men trasiga rader visas fortfarande
+    assert_eq!(g.olasta.len(), 1);
+    assert_eq!(g.olasta[0].text, "Trasig rad som inte går att läsa");
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
     let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None };

@@ -51,7 +51,7 @@ Filerna finns på [sidan för den senaste versionen](https://github.com/bnegt/gr
 cargo build --release -p grundbok-server
 install -Dm755 target/release/grundbok ~/.local/bin/grundbok
 install -Dm644 packaging/linux/grundbok.desktop ~/.local/share/applications/grundbok.desktop
-install -Dm644 clients/web/ikon.svg ~/.local/share/icons/hicolor/scalable/apps/grundbok.svg
+install -Dm644 clients/web/ikon.png ~/.local/share/icons/hicolor/256x256/apps/grundbok.png
 ```
 
 `~/.local/bin` behöver finnas i `PATH`. `grundbok --port` och `grundbok --data-dir` väljer en annan port eller mapp.

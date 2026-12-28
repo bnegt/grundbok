@@ -43,7 +43,7 @@ function visa(...innehall) {
 function ruta(rubrik, ...innehall) {
   document.title = `${rubrik} – Grundbok`;
   visa(el("main", { class: "smal" },
-    el("p", { class: "marke marke-stor" }, el("img", { src: "/webb/ikon.svg", alt: "", width: 36, height: 36 }), "Grundbok"),
+    el("p", { class: "marke marke-stor" }, el("img", { src: "/webb/ikon.png", alt: "", width: 36, height: 36 }), "Grundbok"),
     el("h1", {}, rubrik), innehall));
 }
 
@@ -195,7 +195,7 @@ function sidhuvud(foretag, vald, aktivaPlugin = [], valtPlugin = null) {
     }, p.installerat.titel));
   }
   return el("header", {},
-    el("a", { class: "marke", href: `#/${foretag.id}` }, el("img", { src: "/webb/ikon.svg", alt: "", width: 24, height: 24 }), "Grundbok"),
+    el("a", { class: "marke", href: `#/${foretag.id}` }, el("img", { src: "/webb/ikon.png", alt: "", width: 24, height: 24 }), "Grundbok"),
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
     el("nav", { "aria-label": "Sidor" }, navLankar),
     el("div", { class: "vem" },

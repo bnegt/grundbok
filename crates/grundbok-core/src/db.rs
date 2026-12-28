@@ -21,6 +21,7 @@ const MIGRERINGAR: &[&str] = &[
     include_str!("../migrations/sqlite/0002_handelselogg.sql"),
     include_str!("../migrations/sqlite/0003_logga_allt.sql"),
     include_str!("../migrations/sqlite/0004_nekade_och_rensning.sql"),
+    include_str!("../migrations/sqlite/0005_bfl_bilagor_och_dokument.sql"),
     include_str!("../migrations/sqlite/0006_fil_sha256.sql"),
 ];
 

@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/logo.svg" alt="Grundbok" width="220">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo.png" alt="Grundbok" width="220">
+  </picture>
 </p>
 
 # Grundbok

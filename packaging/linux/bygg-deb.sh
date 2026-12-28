@@ -12,7 +12,7 @@ rot="$bygge/debian/grundbok"
 install -Dm755 target/release/grundbok "$rot/usr/bin/grundbok"
 install -Dm755 target/release/grundbok-server "$rot/usr/bin/grundbok-server"
 install -Dm644 packaging/linux/grundbok.desktop "$rot/usr/share/applications/grundbok.desktop"
-install -Dm644 clients/web/ikon.svg "$rot/usr/share/icons/hicolor/scalable/apps/grundbok.svg"
+install -Dm644 clients/web/ikon.png "$rot/usr/share/icons/hicolor/256x256/apps/grundbok.png"
 install -Dm644 LICENSE "$rot/usr/share/doc/grundbok/copyright"
 
 # Vilken version av systembiblioteken programmen behöver

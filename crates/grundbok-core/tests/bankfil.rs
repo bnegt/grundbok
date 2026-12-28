@@ -163,6 +163,9 @@ async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
 #[tokio::test]
 async fn swedbank_referens_slas_ihop_med_beskrivning_och_gar_att_stanga_av() {
     let m = miljo().await;
+    // Rad som redan var inläst med den gamla texten (utan referens) men med samma saldo
+    assert_eq!(m.importera("2026-03-02\tÖverföring via internet\t-500,00\t1 000,00", None).await.1, 1);
+
     let csv = "Bokföringsdag,Referens,Beskrivning,Belopp,Bokfört saldo\n\
                2026-03-02,\"12345\",\"Överföring via internet\",-500.00,1000.00\n\
                2026-03-03,\"ICA Nära\",\"ICA Nära\",-120.00,880.00\n\
@@ -174,6 +177,7 @@ async fn swedbank_referens_slas_ihop_med_beskrivning_och_gar_att_stanga_av() {
         Some(Kolumner { datum: 0, text: 2, belopp: 3, saldo: Some(4), referens: Some(1) })
     );
     assert_eq!(g.rader[0].data.text, "12345 – Överföring via internet");
+    assert!(g.rader[0].finns, "rad som redan var inläst med den gamla texten ska inte bli ny");
     assert_eq!(g.rader[1].data.text, "ICA Nära");
     assert_eq!(g.rader[2].data.text, "Bankavgift");
 
@@ -183,6 +187,51 @@ async fn swedbank_referens_slas_ihop_med_beskrivning_och_gar_att_stanga_av() {
     let g2 = m.granska(csv).await;
     assert_eq!(g2.fil.unwrap().kolumner, Some(utan_ref));
     assert_eq!(g2.rader[0].data.text, "Överföring via internet");
+}
+
+#[tokio::test]
+async fn dubbletter_med_olika_text_och_samma_saldo_kanns_igen() {
+    let m = miljo().await;
+
+    // 1. Migrerad rad (med referens + beskrivning + saldo)
+    let migrerad = "2026-03-02\t12345 – Överföring via internet\t-500,00\t1 000,00";
+    assert_eq!(m.importera(migrerad, None).await.1, 1);
+
+    // 2. Samma händelse från CSV med annan text (utan referens) men samma belopp OCH saldo -> räknas som inläst
+    let csv = "Bokföringsdag,Beskrivning,Belopp,Bokfört saldo\n\
+               2026-03-02,\"Överföring via internet\",-500.00,1000.00\n";
+    let g_csv = m.granska(csv).await;
+    assert_eq!(g_csv.rader.len(), 1);
+    assert!(g_csv.rader[0].finns, "samma saldo och belopp räknas som redan inläst även med annan text");
+    assert_eq!(
+        g_csv.rader[0].liknar.as_ref().map(|l| l.text.as_str()),
+        Some("12345 – Överföring via internet")
+    );
+    // Även spara_bankimport hoppar över den som dubblett
+    let tolkad_csv = bankfil::las_csv(csv, b',', g_csv.fil.unwrap().kolumner.unwrap(), 1).valj(None).unwrap();
+    let (_, nya, dubb) = bank::spara_valda_bankrader(&m.db, &m.store, &m.ctx, "s.csv", 1930, csv.as_bytes(), &tolkad_csv, false)
+        .await
+        .unwrap();
+    assert_eq!((nya, dubb), (0, 1));
+
+    // 3. Inklistrad rad utan saldo men samma datum och belopp och annan text -> trolig dubblett (inte finns, men liknar)
+    let klistrad = "2026-03-02\tÖverföring\t-500,00";
+    let g_kl = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, klistrad).await.unwrap();
+    assert_eq!(g_kl.rader.len(), 1);
+    assert!(!g_kl.rader[0].finns);
+    assert_eq!(
+        g_kl.rader[0].liknar.as_ref().map(|l| l.text.as_str()),
+        Some("12345 – Överföring via internet")
+    );
+
+    // 4. Två verkliga köp samma dag med samma belopp: den ena finns redan, den andra är ny och går att läsa in
+    let tva_kop = "2026-03-02\tAnnan butik\t-500,00\n2026-03-02\tTredje butik\t-500,00";
+    let g_tva = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, tva_kop).await.unwrap();
+    assert_eq!(g_tva.rader.len(), 2);
+    assert!(!g_tva.rader[0].finns && g_tva.rader[0].liknar.is_some());
+    assert!(!g_tva.rader[1].finns && g_tva.rader[1].liknar.is_none());
+    // Användaren kan välja den andra raden (eller båda om det var verkliga köp)
+    assert_eq!(m.importera(tva_kop, Some(&[2])).await.1, 1);
 }
 
 #[test]

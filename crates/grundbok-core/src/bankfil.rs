@@ -1,12 +1,10 @@
 //! Tolkar bankfiler och inklistrad text, och visar hur de blir innan något importeras.
 
-use std::collections::HashMap;
-
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::bank::{finns_redan, ImporteradRad};
+use crate::bank::{klassificera_rader, DubblettStatus, ImporteradRad};
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::types::{Fel, Ore, Result};
@@ -259,6 +257,15 @@ pub struct Granskning<'a> {
     pub kolumner: Option<Kolumner>,
 }
 
+/// En redan inläst bankrad som den granskade raden liknar eller matchar med annan text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiknarRad {
+    pub id: i64,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saldo_ore: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GranskadRad {
     /// Radnumret i filen. Används i `valda` vid importen.
@@ -267,6 +274,9 @@ pub struct GranskadRad {
     pub data: ImporteradRad,
     /// Raden är redan importerad.
     pub finns: bool,
+    /// Befintlig rad med samma konto, datum och belopp men annan text (trolig dubblett, eller matchad via saldo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liknar: Option<LiknarRad>,
 }
 
 /// Hur en CSV-fil har tolkats.
@@ -391,19 +401,22 @@ pub async fn granska_klistrad(db: &Db, ctx: &ForetagCtx, konto: u16, text: &str)
 async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t: Tolkning) -> Result<Forhandsgranskning> {
     let varningar = saldovarningar(&t.rader);
     let mut conn = db.pool().acquire().await?;
-    let mut sedda: HashMap<_, (i64, i64)> = HashMap::new();
-    let mut rader = Vec::with_capacity(t.rader.len());
-    for LastRad { rad, data } in t.rader {
-        let nyckel = (data.datum, data.text.trim().to_lowercase(), data.ore.raw());
-        if !sedda.contains_key(&nyckel) {
-            sedda.insert(nyckel.clone(), (finns_redan(&mut conn, ctx.id(), konto, &data).await?, 0));
-        }
-        let finns = sedda.get_mut(&nyckel).is_some_and(|(fanns, antal)| {
-            *antal += 1;
-            *antal <= *fanns
-        });
-        rader.push(GranskadRad { rad, data, finns });
-    }
+    let refs: Vec<&ImporteradRad> = t.rader.iter().map(|r| &r.data).collect();
+    let statusar = klassificera_rader(&mut conn, ctx.id(), konto, &refs).await?;
+    let rader = t
+        .rader
+        .into_iter()
+        .zip(statusar)
+        .map(|(LastRad { rad, data }, status)| {
+            let (finns, liknar) = match status {
+                DubblettStatus::Ny => (false, None),
+                DubblettStatus::Finns(None) => (true, None),
+                DubblettStatus::Finns(Some(b)) => (true, Some(LiknarRad { id: b.id, text: b.text, saldo_ore: b.saldo_ore })),
+                DubblettStatus::Liknar(b) => (false, Some(LiknarRad { id: b.id, text: b.text, saldo_ore: b.saldo_ore })),
+            };
+            GranskadRad { rad, data, finns, liknar }
+        })
+        .collect();
     Ok(Forhandsgranskning { fil, rader, olasta: t.olasta, varningar })
 }
 

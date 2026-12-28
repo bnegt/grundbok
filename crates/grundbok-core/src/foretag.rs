@@ -688,9 +688,21 @@ async fn spara_delagare(
         return Err(Fel::regel("Andelen måste vara större än noll"));
     }
     let mut tx = db.begin_handelse(ctx, "lagg_till_delagare").await?;
-    let (form,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    let (form, ar_borjar, annat_ar): (String, i64, bool) = sqlx::query_as(
+        "SELECT f.form, f.ar_borjar, EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = f.id AND slut NOT LIKE '%-12-31') \
+         FROM foretag f WHERE f.id = ?",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
     if !matches!(form.as_str(), "hb" | "kb") {
         return Err(Fel::regel("Bara handels- och kommanditbolag har delägare"));
+    }
+    if slag == "person" && (ar_borjar != 1 || annat_ar) {
+        return Err(Fel::regel(
+            "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+             Ändra räkenskapsåret så att det slutar den 31 december först.",
+        ));
     }
     let res = sqlx::query(
         "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
@@ -1079,6 +1091,19 @@ pub async fn satt_forsta_rakenskapsar(
         sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
     if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
         return Err(Fel::regel("En enskild firma har kalenderår. Räkenskapsåret måste sluta den 31 december."));
+    }
+    if matches!(foretag.bolagsform(), Bolagsform::Hb | Bolagsform::Kb) && dagen_efter.month() != 1 {
+        let (fysisk,): (bool,) =
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ? AND slag = 'person')")
+                .bind(ctx.id())
+                .fetch_one(&mut *tx)
+                .await?;
+        if fysisk {
+            return Err(Fel::regel(
+                "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+                 Räkenskapsåret måste sluta den 31 december.",
+            ));
+        }
     }
     let befintliga: Vec<Rakenskapsar> =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? ORDER BY start")

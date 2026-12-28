@@ -12,6 +12,7 @@ lager = ["dep:grundbok-mod-lager"]
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 grundbok-core = { path = "../grundbok-core" }

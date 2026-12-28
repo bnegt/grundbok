@@ -55,7 +55,10 @@ async function importera({ foretag, adress, farSkriva }) {
   const text = el("textarea", { id: "bankrader", name: "innehall", rows: 8, "aria-describedby": "bankrader-hjalp" });
   const form = formular("Granska", [
     lista("Konto", "konto", bankkonton),
-    falt("Fil från banken", "fil", { type: "file", accept: ".csv,.txt,text/csv,text/plain" }, "En CSV-fil som du har laddat ner från internetbanken."),
+    falt("Fil från banken", "fil", {
+      type: "file",
+      accept: ".csv,.txt,.xlsx,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }, "En CSV- eller Excel-fil (.xlsx) som du har laddat ner från internetbanken."),
     el("div", { class: "falt" }, el("label", { for: "bankrader" }, "Eller klistra in rader"), text,
       el("small", { id: "bankrader-hjalp" },
         "Klistra in direkt från internetbanken (t.ex. Swedbank) eller en rad per händelse med datum (ÅÅÅÅ-MM-DD), text, belopp och gärna saldo.")),
@@ -64,8 +67,20 @@ async function importera({ foretag, adress, farSkriva }) {
     const harFil = fil.size > 0;
     if (harFil && text.value.trim()) throw new Error("Välj en fil eller klistra in rader, inte båda");
     if (!harFil && !text.value.trim()) throw new Error("Välj en fil eller klistra in rader");
-    const kalla = harFil
-      ? { format: "csv", filnamn: fil.name, innehall: await lasText(fil) } : { format: "klistrad", innehall: text.value };
+    let kalla;
+    if (harFil) {
+      const bytes = new Uint8Array(await fil.arrayBuffer());
+      const arZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+      if (arZip) {
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        kalla = { format: "xlsx", filnamn: fil.name, innehall: btoa(bin) };
+      } else {
+        kalla = { format: "csv", filnamn: fil.name, innehall: await lasText(fil) };
+      }
+    } else {
+      kalla = { format: "klistrad", innehall: text.value };
+    }
     await granska({ ...kalla, konto: Number(data.get("konto")) });
     form.hidden = true;
     granskning.hidden = false;

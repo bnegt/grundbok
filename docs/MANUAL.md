@@ -249,6 +249,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/bank/suggestions` | Förslag för ohanterade bankrader. `forslag` har `slag`, `id`, `konto` och `sakert`, de troligaste först. `slag` är `verifikation`, `kundfaktura`, `leverantorsfaktura`, `kvitto`, `flytt` eller `regel` |
 | `GET /api/v1/companies/{id}/bank/missing-receipts` | Köp som är bokförda från banken men saknar kvitto |
 | `GET /api/v1/companies/{id}/bank/recurring` | Återkommande bankrader som ingen regel passar |
+| `GET /api/v1/companies/{id}/bank/reconciliations?ar_id=...` | Årets avstämningar av bankkonton. `skapa_avstamning` kan provköras och visar då `bokfort_ore`, det bokförda saldot |
 | `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF. En faktura som flyttats hit från ett annat program visas som originalet |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |

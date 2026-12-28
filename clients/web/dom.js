@@ -91,3 +91,21 @@ export function formular(knapptext, faltlista, nar) {
   });
   return form;
 }
+
+/** Knapp som gör något direkt. Går det fel visas orsaken bredvid. Med `fraga` får användaren bekräfta först. */
+export function handling(text, nar, { klass = "lank", fraga } = {}) {
+  const fel = el("p", { class: "fel", role: "alert" });
+  const knapp = el("button", { type: "button", class: klass, onclick: async () => {
+    if (fraga && !confirm(fraga)) return;
+    fel.textContent = "";
+    knapp.disabled = true;
+    try {
+      await nar();
+    } catch (e) {
+      fel.textContent = e.message;
+    } finally {
+      knapp.disabled = false;
+    }
+  } }, text);
+  return el("div", {}, knapp, fel);
+}

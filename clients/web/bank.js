@@ -1,12 +1,18 @@
 import { hamta, skicka, utfor } from "./api.js";
+import { avstamning } from "./avstamning.js";
+import { bankregler } from "./bankregler.js";
 import { el, falt, formular, kr, lista } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
+import { kopkvitton } from "./kopkvitton.js";
 
 const URVAL = { ny: "Att göra", bokford: "Bokförda", ignorerad: "Överhoppade" };
 
 export function bank(sida) {
   if (sida.del === "importera") return importera(sida);
   if (sida.del === "importer") return importerna(sida);
+  if (sida.del === "regler") return bankregler(sida);
+  if (sida.del === "avstamning") return avstamning(sida);
+  if (sida.del === "kvitton") return kopkvitton(sida);
   return sida.del ? visaRad(sida) : listan(sida);
 }
 
@@ -20,7 +26,9 @@ async function listan({ foretag, fraga, adress, farSkriva }) {
   return [
     el("div", { class: "rubrikrad" }, el("h1", {}, "Bank"),
       farSkriva && el("a", { class: "knapp", href: `${adress}/importera` }, "Lägg in bankrader")),
-    el("p", {}, el("a", { href: `${adress}/importer` }, "Importer")),
+    el("nav", { class: "flikar", "aria-label": "Mer om banken" },
+      [["avstamning", "Avstämning"], ["kvitton", "Köp utan kvitto"], ["regler", "Regler"], ["importer", "Importer"]].map(([del, namn]) =>
+        el("a", { href: `${adress}/${del}` }, namn))),
     el("nav", { class: "flikar", "aria-label": "Urval" }, Object.entries(URVAL).map(([nyckel, namn]) =>
       el("a", { href: `${adress}?visa=${nyckel}`, "aria-current": nyckel === urval && "page" },
         `${namn} (${alla.filter((r) => r.status === nyckel).length})`))),
@@ -34,7 +42,7 @@ async function listan({ foretag, fraga, adress, farSkriva }) {
   ];
 }
 
-async function hamtaBankkonton(foretag) {
+export async function hamtaBankkonton(foretag) {
   const [bankkonton, konton] = await Promise.all([
     hamta(`/companies/${foretag.id}/bank/accounts`), hamta(`/companies/${foretag.id}/accounts`)]);
   return bankkonton.map((b) => [b.konto_id, `${b.konto_id} ${konton.find((k) => k.nummer === b.konto_id)?.namn ?? "Bankkonto"}`]);

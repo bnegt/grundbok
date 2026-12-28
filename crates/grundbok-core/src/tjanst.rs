@@ -907,8 +907,35 @@ pub struct VerifikationDetalj {
     pub rattas_av: Vec<VerifikationRef>,
 }
 
+/// En verifikation i en lista.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct VerifikationListrad {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub verifikation: Verifikation,
+    #[sqlx(default)]
+    pub nr: String,
+    pub omslutning: i64,
+    pub antal_underlag: i64,
+}
+
+/// Ett belopp i en sökning, till exempel `1 250,50` eller `1250 kr`. Tecknet spelar ingen roll.
+fn sokt_belopp(sok: &str) -> Option<i64> {
+    let s: String = sok.chars().filter(|c| !c.is_whitespace()).collect();
+    let s = s.strip_suffix("kr").unwrap_or(&s);
+    let s = s.strip_prefix(['-', '−']).unwrap_or(s);
+    let (kronor, oren) = s.split_once([',', '.']).unwrap_or((s, "0"));
+    let siffror = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !siffror(kronor) || !siffror(oren) || oren.len() > 2 {
+        return None;
+    }
+    let oren = oren.parse::<i64>().ok()? * if oren.len() == 1 { 10 } else { 1 };
+    kronor.parse::<i64>().ok()?.checked_mul(100)?.checked_add(oren)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VerifikationFilter {
+    /// Söker i text, motpart, hänvisning och nummer, och bland radernas belopp.
     pub sok: Option<String>,
     pub fran: Option<NaiveDate>,
     pub tom: Option<NaiveDate>,
@@ -1028,13 +1055,12 @@ pub async fn hamta_verifikation(
     })
 }
 
+/// Samma etikett som [`Rakenskapsar::etikett`]: "2025", eller "2025/26" för ett brutet år.
 fn ar_etikett_fran_str(start: &str, slut: &str) -> String {
     let s = start.get(..4).unwrap_or(start);
-    let e = slut.get(..4).unwrap_or(slut);
-    if s == e {
-        s.to_string()
-    } else {
-        format!("{s}/{e}")
+    match slut.get(..4) {
+        Some(e) if e != s => format!("{s}/{}", &slut[2..4]),
+        _ => s.to_string(),
     }
 }
 
@@ -1043,9 +1069,17 @@ pub async fn lista_verifikationer(
     db: &Db,
     ar_id: i64,
     filter: &VerifikationFilter,
-) -> Result<Vec<Verifikation>> {
+) -> Result<Vec<VerifikationListrad>> {
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar_id).fetch_one(db.pool()).await?;
     let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
-        sqlx::QueryBuilder::new("SELECT * FROM verifikation WHERE ar_id = ");
+        sqlx::QueryBuilder::new(
+            "SELECT verifikation.*, \
+             (SELECT COALESCE(SUM(MAX(ore, 0)), 0) FROM verifikationrad WHERE verifikation_id = verifikation.id) AS omslutning, \
+             (SELECT COUNT(*) FROM koppling WHERE verifikation_id = verifikation.id AND makulerad = 0 \
+              AND underlag_id IS NOT NULL) AS antal_underlag \
+             FROM verifikation WHERE ar_id = ",
+        );
     qb.push_bind(ar_id);
 
     if let Some(fran) = filter.fran {
@@ -1067,6 +1101,11 @@ pub async fn lista_verifikationer(
                     "REPLACE(REPLACE(REPLACE(REPLACE(LOWER({falt}), 'Å', 'å'), 'Ä', 'ä'), 'Ö', 'ö'), 'É', 'é') LIKE "
                 ));
                 qb.push_bind(monster.clone());
+            }
+            if let Some(ore) = sokt_belopp(sok) {
+                qb.push(" OR id IN (SELECT verifikation_id FROM verifikationrad WHERE ABS(ore) = ");
+                qb.push_bind(ore);
+                qb.push(")");
             }
             qb.push(")");
         }
@@ -1092,6 +1131,9 @@ pub async fn lista_verifikationer(
         (None, None) => {}
     }
 
-    let vers: Vec<Verifikation> = qb.build_query_as().fetch_all(db.pool()).await?;
+    let mut vers: Vec<VerifikationListrad> = qb.build_query_as().fetch_all(db.pool()).await?;
+    for v in &mut vers {
+        v.nr = format!("{}-{}{}", ar.etikett(), v.verifikation.serie, v.verifikation.nummer);
+    }
     Ok(vers)
 }

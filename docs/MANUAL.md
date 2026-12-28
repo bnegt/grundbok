@@ -186,7 +186,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
 | `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
 | `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |
-| `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer |
+| `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer. `q` söker i text, motpart, hänvisning, nummer och belopp (`1 250,50`). Varje rad har `nr`, `omslutning` och `antal_underlag` |
 | `GET /api/v1/companies/{id}/vouchers/{vid}` | En verifikation med rader, underlag och rättelser |
 | `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
 | `GET/POST /api/v1/companies/{id}/receipts` | Lista och ladda upp kvitton/underlag (sparas av Grundbok med SHA-256) |
@@ -362,7 +362,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 ## 5. Använda från Python / Django
 
-Vill du ha färdiga sidor i ett Django-projekt, använd appen i [`clients/django`](../clients/django/README.md). Den visar resultaträkning, balansräkning och huvudbok.
+Vill du ha färdiga sidor i ett Django-projekt, använd appen i [`clients/django`](../clients/django/README.md). Den visar verifikationer med underlag, resultaträkning, balansräkning och huvudbok.
 
 Annars, eller för att bokföra, använd den beroendefria klienten i `clients/python/grundbok_client.py`:
 

@@ -47,7 +47,7 @@ use grundbok_core::planenlig;
 use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
-use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
+use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
 use grundbok_core::underlag;
 use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
@@ -707,7 +707,7 @@ async fn lista_verifikationer_ep(
     headers: HeaderMap,
     Path(company_id): Path<i64>,
     Query(q): Query<VerifikationQuery>,
-) -> ApiResult<Json<Vec<Verifikation>>> {
+) -> ApiResult<Json<Vec<VerifikationListrad>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let fran = match q.fran.as_deref() {

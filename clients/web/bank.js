@@ -76,7 +76,7 @@ async function importera({ foretag, adress, farSkriva }) {
     const svar = await skicka(`/companies/${foretag.id}/bank/import/preview`, {
       format: kalla.format, innehall: kalla.innehall, konto: kalla.konto, kolumner });
     const { fil, rader, olasta, varningar } = svar;
-    const rutor = rader.map((r) => el("input", { type: "checkbox", value: r.rad, checked: !r.finns, disabled: r.finns,
+    const rutor = rader.map((r) => el("input", { type: "checkbox", value: r.rad, checked: !r.finns && !r.liknar, disabled: r.finns,
       "aria-label": `Lägg in ${r.datum} ${r.text}` }));
     const spara = rader.some((r) => !r.finns) && formular("Lägg in valda rader", [], async () => {
       const valda = rutor.filter((r) => r.checked).map((r) => Number(r.value));
@@ -88,11 +88,14 @@ async function importera({ foretag, adress, farSkriva }) {
       el("a", { class: "knapp", href: adress }, "Visa bankraderna"));
     });
     const finns = rader.filter((r) => r.finns).length;
+    const troliga = rader.filter((r) => !r.finns && r.liknar).length;
     granskning.replaceChildren(...[
       el("h2", { tabindex: -1 }, `${antalRader(rader.length)} hittades`),
       fil && kolumnval(fil, (nya) => granska(kalla, nya)),
       ...varningar.map((v) => el("p", { class: "obs" }, v)),
       finns > 0 && el("p", {}, `${antalRader(finns)} är redan inlagda och hoppas över.`),
+      troliga > 0 && el("p", { class: "obs" },
+        `${antalRader(troliga)} liknar redan inlagda rader (samma datum och belopp) och är inte förvalda. Kryssa i om det är en ny händelse.`),
       olasta.length > 0 && el("details", { class: "obs" },
         el("summary", {}, `${antalRader(olasta.length)} kunde inte läsas och kommer inte med`),
         el("ul", {}, olasta.map((o) => el("li", {}, `Rad ${o.rad}: ${o.orsak}`, o.text && el("br"), o.text)))),
@@ -100,7 +103,10 @@ async function importera({ foretag, adress, farSkriva }) {
         el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Lägg in"), el("th", { scope: "col" }, "Datum"),
           el("th", { scope: "col" }, "Text"), el("th", { scope: "col", class: "tal" }, "Belopp"))),
         el("tbody", {}, rader.map((r, i) => el("tr", {}, el("td", {}, r.finns ? "Finns" : rutor[i]),
-          el("td", { class: "datum" }, r.datum), el("td", {}, r.text), el("td", { class: "tal" }, kr(r.ore))))))),
+          el("td", { class: "datum" }, r.datum),
+          el("td", {}, r.text, r.liknar && [el("br"), el("small", {},
+            r.finns ? `Samma saldo som: ${r.liknar.text}` : `Trolig dubblett — liknar: ${r.liknar.text}`)]),
+          el("td", { class: "tal" }, kr(r.ore))))))),
       spara,
       el("button", { type: "button", class: "lank", onclick: () => {
         granskning.hidden = true;

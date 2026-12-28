@@ -90,8 +90,14 @@ pub async fn exportera_pc8(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Resu
     Ok(koda_cp437(&text))
 }
 
-/// Exporterar ett räkenskapsår som SIE 4E-text (CRLF-radslut).
-pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<String> {
+/// Exporterar bara årets och förra årets saldon (SIE typ 1) i PC8. Verifikationer och användarnamn följer inte med.
+pub async fn exportera_saldon_pc8(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<Vec<u8>> {
+    let rader = huvud_och_saldon(db, ctx, ar, 1).await?;
+    Ok(koda_cp437(&(rader.join("\r\n") + "\r\n")))
+}
+
+/// Allt i filen före verifikationerna.
+async fn huvud_och_saldon(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar, sietyp: u8) -> Result<Vec<String>> {
     let foretag = hamta_foretag(db, ctx.id()).await?;
     let fore = tjanst::foregaende_ar(db, ar).await?;
     let ftyp = match foretag.bolagsform() {
@@ -101,12 +107,14 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         Bolagsform::Enskild => "E",
     };
 
+    // Användarnamnet hör till verifikationerna
+    let signatur = if sietyp == 4 { format!(" {}", sie_text(&ctx.actor.username)) } else { String::new() };
     let mut ut = vec![
         "#FLAGGA 0".to_string(),
         "#PROGRAM \"Grundbok\" 0.1".to_string(),
         "#FORMAT PC8".to_string(),
-        format!("#GEN {} {}", sie_datum(crate::types::idag()), sie_text(&ctx.actor.username)),
-        "#SIETYP 4".to_string(),
+        format!("#GEN {}{signatur}", sie_datum(crate::types::idag())),
+        format!("#SIETYP {sietyp}"),
         format!("#FTYP {ftyp}"),
     ];
     let org = sie_orgnr(&foretag.orgnr);
@@ -138,7 +146,13 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         ut.push(format!("#KONTO {} {}", k.nummer, sie_text(&k.namn)));
     }
 
-    for (nr, a) in [(0, Some(ar)), (-1, fore.as_ref())] {
+    let mut aren = [(0, Some(ar)), (-1, fore.as_ref())];
+    if sietyp == 1 {
+        // Gredor tar förra årets balans från det som står först: #UB -1, eller #IB 0 där förra årets resultat
+        // redan är omfört. Med förra året först hamnar det under Årets resultat.
+        aren.reverse();
+    }
+    for (nr, a) in aren {
         if let Some(a) = a {
             for (k, v) in tjanst::ingaende(db, a).await? {
                 ut.push(format!("#IB {nr} {k} {}", v.decimal_str()));
@@ -154,6 +168,12 @@ pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<S
         }
     }
 
+    Ok(ut)
+}
+
+/// Exporterar ett räkenskapsår som SIE 4E-text (CRLF-radslut).
+pub async fn exportera(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<String> {
+    let mut ut = huvud_och_saldon(db, ctx, ar, 4).await?;
     let vers: Vec<Verifikation> = sqlx::query_as(
         "SELECT * FROM verifikation WHERE ar_id = ? ORDER BY serie, nummer",
     )

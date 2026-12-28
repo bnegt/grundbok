@@ -76,6 +76,7 @@ async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen
         ["hb", "kb"].includes(foretaget.form) && lank(`foretag/delagare?ar=${ar.id}`, "Delägare")),
     ]),
     el("p", {}, utkast),
+    bolag && el("p", {}, "När året är avslutat visar den här sidan hur du lämnar in årsredovisningen till Bolagsverket."),
   ];
 }
 
@@ -124,10 +125,32 @@ async function avslutat(s) {
         })),
     ] : []),
     ...(bolag ? await stamma(s) : []),
+    ...(bolag ? lamnaIn(s, Boolean(undertecknat)) : []),
     ...(bolag ? [
       el("h2", {}, "Inkomstdeklaration 2"),
       el("p", {}, el("a", { href: s.till("ink2") }, "Visa blanketten ruta för ruta")),
     ] : []),
+  ];
+}
+
+function lamnaIn({ foretag, ar }, undertecknat) {
+  const stamma = JSON.parse(ar.uppgifter).stamma;
+  return [
+    el("h2", {}, "Lämna in årsredovisningen"),
+    el("p", {}, "Årsredovisningen ska vara hos Bolagsverket senast en månad efter att årsstämman har fastställt den. Kommer den in senare än sju månader efter räkenskapsårets slut blir det en förseningsavgift. Grundbok skickar inte in något själv. Du väljer hur du lämnar in den:"),
+    el("h3", {}, "Digitalt med Gredor"),
+    el("p", {}, el("a", { href: "https://gredor.se", target: "_blank", rel: "noopener noreferrer" }, "Gredor"),
+      " är en gratis och fristående tjänst som gör årsredovisningen i Bolagsverkets format. Den passar aktiebolag som följer K2 och inte har revisor. Har bolaget revisor, följer K3 eller gör koncernredovisning behöver du ett annat program."),
+    ar.start > "2025-12-31" && el("p", { class: "obs" }, "K2 har nya regler för år som börjar efter 2025-12-31. När det här skrevs hade Gredor bara de äldre posterna. Kontrollera att året stöds innan du lämnar in."),
+    el("ol", {},
+      el("li", {}, el("a", { href: `/api/v1/companies/${foretag.id}/reports/sie4?ar_id=${ar.id}&bara_saldon=true`, download: `gredor-${ar.start}-${ar.slut}.se` }, "Ladda ner filen till Gredor"),
+        ". Den har bara kontonas saldon, inga verifikationer eller namn på kunder."),
+      el("li", {}, "Välj ny årsredovisning i Gredor och lägg in filen."),
+      el("li", {}, "Fyll i det som inte finns i filen: verksamhet, äldre år i flerårsöversikten, förändringar i eget kapital, resultatdisposition, noter och underskrifter. Allt står i årsredovisningen som du har sparat här."),
+      el("li", {}, "Jämför med årsredovisningen härifrån och följ sedan stegen i Gredor. Gredor avrundar varje post för sig och kan därför varna för avrundningsfel. Ändra då posten till samma krontal som i årsredovisningen.")),
+    el("h3", {}, "På papper"),
+    el("p", {}, "Skicka en kopia av den undertecknade årsredovisningen med ifyllt och undertecknat fastställelseintyg till Bolagsverket."),
+    (!undertecknat || !stamma) && el("p", {}, `Innan du lämnar in återstår: ${[!undertecknat && "ladda upp den undertecknade årsredovisningen", !stamma && "registrera årsstämmans beslut"].filter(Boolean).join(" och ")}.`),
   ];
 }
 

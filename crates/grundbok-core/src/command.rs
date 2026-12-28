@@ -70,6 +70,10 @@ pub enum Command {
         #[serde(default)]
         beskrivning: Option<String>,
     },
+    /// Ta bort ett underlag som laddats upp av misstag
+    TaBortUnderlag {
+        underlag_id: i64,
+    },
     KompletteraKvitto {
         underlag_id: i64,
         verifikation_id: i64,
@@ -502,6 +506,7 @@ impl Command {
             Self::LasAvUnderlag { .. } => "las_av_underlag",
             Self::SparaUnderlagUppgifter { .. } => "spara_underlag_uppgifter",
             Self::MarkeraBilaga { .. } => "markera_bilaga",
+            Self::TaBortUnderlag { .. } => "ta_bort_underlag",
             Self::KompletteraKvitto { .. } => "komplettera_kvitto",
             Self::BokforUnderlag { .. } => "bokfor_underlag",
             Self::RattaVerifikation { .. } => "ratta_verifikation",
@@ -596,6 +601,7 @@ impl Command {
             CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avläsningen ändrar inget i bokföringen. Läs av igen eller ändra uppgifterna."), beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
             CommandSpec { command: "spara_underlag_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara eller rätta uppgifterna på ett obokfört underlag, och godkänn det som obetald faktura (kontantmetoden)" },
             CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
+            CommandSpec { command: "ta_bort_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Filen är borttagen. Ladda upp den igen."), beskrivning: "Ta bort ett underlag som aldrig har bokförts, och dess fil" },
             CommandSpec { command: "komplettera_kvitto", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Koppla ett kvitto till ett köp som bokförts från banken och bokför momsen" },
             CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
@@ -806,6 +812,11 @@ async fn kor(
         }
         Command::MarkeraBilaga { underlag_id, beskrivning } => {
             serde_json::to_value(underlag::markera_bilaga(db, ctx, underlag_id, beskrivning.as_deref()).await?)?
+        }
+        Command::TaBortUnderlag { underlag_id } => {
+            let store = store.ok_or_else(|| Fel::regel("ta_bort_underlag kräver tillgång till fillagringen"))?;
+            underlag::ta_bort(db, store, ctx, underlag_id).await?;
+            json!({ "borttaget_underlag_id": underlag_id })
         }
         Command::KompletteraKvitto { underlag_id, verifikation_id, datum } => {
             if dry_run {

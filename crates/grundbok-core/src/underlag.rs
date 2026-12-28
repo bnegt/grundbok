@@ -874,6 +874,50 @@ pub(crate) async fn markera_bilaga_tx(
     Ok(u)
 }
 
+/// Tar bort ett underlag som laddats upp av misstag, och dess fil. Det som har varit bokfört måste sparas enligt
+/// bokföringslagen, även om kopplingen är makulerad.
+pub async fn ta_bort(db: &Db, store: &FileStore, ctx: &ForetagCtx, underlag_id: i64) -> Result<()> {
+    let mut tx = db.begin_handelse(ctx, "ta_bort_underlag").await?;
+    let u = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
+    match u.status.as_str() {
+        "bilaga" => return Err(Fel::regel("Underlaget är sparat som bilaga och kan inte tas bort")),
+        "obetald" => {
+            return Err(Fel::regel("Underlaget är godkänt som obetald faktura. Ta tillbaka godkännandet innan du tar bort det."));
+        }
+        _ => {}
+    }
+    let (har_anvants, lases_av, delad_fil): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM koppling WHERE underlag_id = ?1) \
+                OR EXISTS (SELECT 1 FROM inventarie WHERE underlag_id = ?1), \
+                EXISTS (SELECT 1 FROM avlasning WHERE underlag_id = ?1 AND status = 'vantar' \
+                        AND skapad >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)), \
+                EXISTS (SELECT 1 FROM underlag WHERE fil = ?3 AND id <> ?1)",
+    )
+    .bind(u.id)
+    .bind(format!("-{} minutes", crate::avlasning::SPARR_MINUTER))
+    .bind(&u.fil)
+    .fetch_one(&mut *tx)
+    .await?;
+    if har_anvants {
+        return Err(Fel::regel("Underlaget har varit kopplat till bokföringen och måste sparas. Markera det som bilaga i stället."));
+    }
+    if lases_av {
+        return Err(Fel::konflikt("Underlaget läses av just nu. Vänta tills det är klart."));
+    }
+    sqlx::query("DELETE FROM underlag WHERE id = ?").bind(u.id).execute(&mut *tx).await?;
+
+    // Filen döps om medan databasen är låst, så att en ny uppladdning av samma fil inte tas bort
+    let fil = if delad_fil { None } else { store.lagg_undan(&u.fil)? };
+    let sparat = tx.commit().await;
+    if let Some(fil) = fil {
+        let resultat = if sparat.is_ok() { fil.ta_bort() } else { fil.lagg_tillbaka() };
+        if let Err(e) = resultat {
+            tracing::error!(underlag = u.id, fil = %u.fil, "Filen till ett borttaget underlag kunde inte hanteras: {e}");
+        }
+    }
+    sparat
+}
+
 /// Resultatet när ett kvitto kompletterar ett köp som redan bokförts från banken.
 #[derive(Debug, Serialize)]
 pub struct Komplettering {

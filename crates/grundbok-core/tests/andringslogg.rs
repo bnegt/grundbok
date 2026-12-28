@@ -205,6 +205,8 @@ impl Miljo {
         self.kor(&c, "ratta_verifikation", json!({ "verifikation_id": ver, "datum": "2025-06-11" })).await;
         let u = self.ladda_upp(&c, "b.pdf").await;
         self.kor(&c, "markera_bilaga", json!({ "underlag_id": u })).await;
+        let u = self.ladda_upp(&c, "misstag.pdf").await;
+        self.kor(&c, "ta_bort_underlag", json!({ "underlag_id": u })).await;
         let u = self.ladda_upp(&c, "c.pdf").await;
         self.kor(
             &c,

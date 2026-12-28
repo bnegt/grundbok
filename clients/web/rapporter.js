@@ -1,5 +1,5 @@
 import { hamta } from "./api.js";
-import { el, kr } from "./dom.js";
+import { el, kr, tidpunkt } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 import { reskontra } from "./reskontra.js";
@@ -10,6 +10,7 @@ const MED_PERIOD = ["resultat", "balans", "huvudbok"];
 const RAPPORTER = {
   resultat: ["Resultaträkning", resultat],
   balans: ["Balansräkning", balans],
+  grundbok: ["Grundbok", grundbok],
   huvudbok: ["Huvudbok", huvudbok],
   reskontra: ["Reskontra", reskontra],
   moms: ["Moms", moms],
@@ -158,6 +159,57 @@ async function balans({ foretag, ar, till, period }) {
     Boolean(inteBokfort(b) || inteBokfort(f)) && slutrad("Årets resultat, inte bokfört på eget kapital än", inteBokfort(b), inteBokfort(f)));
 }
 
+async function grundbok({ foretag, ar }) {
+  const g = await hamta(`/companies/${foretag.id}/reports/journal?ar_id=${ar.id}`);
+  const pdfLank = el("p", {},
+    el("a", {
+      class: "knapp",
+      href: `/api/v1/companies/${foretag.id}/reports/journal/pdf?ar_id=${ar.id}`,
+      download: `grundbok-${ar.start}-${ar.slut}.pdf`,
+    }, "Ladda ner grundbok (PDF)"),
+    " ",
+    `${g.antal} verifikationer · Omslutning ${kr(g.summa_debet)} kr`);
+
+  if (g.poster.length === 0) {
+    return [pdfLank, el("p", {}, "Inget är bokfört det här året.")];
+  }
+
+  const PER_SIDA = 100;
+  let visade = 0;
+  const behallare = el("div", {});
+
+  const byggPost = (p) => el("div", { class: "rulla" }, el("table", {},
+    el("caption", { class: "konto" },
+      el("a", { href: `#/${foretag.id}/verifikationer/${p.verifikation_id}` }, p.nr),
+      ` · ${p.datum} · ${p.text}`,
+      p.motpart ? ` (${p.motpart})` : "",
+      " ",
+      el("small", {}, `Registrerad ${tidpunkt(p.skapad)}`)),
+    el("thead", {}, el("tr", {},
+      el("th", { scope: "col" }, "Konto"),
+      el("th", { scope: "col", class: "tal" }, "Debet"),
+      el("th", { scope: "col", class: "tal" }, "Kredit"))),
+    el("tbody", {}, p.rader.map((r) => el("tr", {},
+      el("th", { scope: "row" }, `${r.konto} ${r.namn}`),
+      el("td", { class: "tal" }, r.ore > 0 ? kr(r.ore) : ""),
+      el("td", { class: "tal" }, r.ore < 0 ? kr(-r.ore) : ""))))));
+
+  const visaFler = () => {
+    const nasta = g.poster.slice(visade, visade + PER_SIDA);
+    behallare.append(...nasta.map(byggPost));
+    visade += nasta.length;
+    flerKnapp.hidden = visade >= g.poster.length;
+    if (!flerKnapp.hidden) {
+      flerKnapp.textContent = `Visa fler (${visade} av ${g.poster.length} visade)`;
+    }
+  };
+
+  const flerKnapp = el("button", { type: "button", onclick: visaFler }, "Visa fler");
+  visaFler();
+
+  return [pdfLank, behallare, el("p", {}, flerKnapp)];
+}
+
 async function huvudbok({ foretag, ar, fraga, till, gaTill, period }) {
   const konto = /^\d{4}$/.test(fraga.get("konto") ?? "") ? fraga.get("konto") : "";
   const konton = await hamta(`/companies/${foretag.id}/reports/general-ledger?ar_id=${ar.id}&${period}${konto && `&konto=${konto}`}`);
@@ -201,9 +253,44 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
   // Den första perioden som inte är redovisad, annars den sista
   const vald = perioder.find((p) => p.start === fraga.get("period")) ?? perioder.find((p) => !p.redovisad_id) ?? perioder.at(-1);
   const redovisad = redovisade.find((p) => p.id === vald.redovisad_id);
+  const senasteRedovisad = redovisade.filter((p) => !p.aterkallad).reduce((b, p) => (!b || p.slut > b.slut ? p : b), null);
+  const arSenaste = redovisad && senasteRedovisad && redovisad.id === senasteRedovisad.id;
   const varden = redovisad ? JSON.parse(redovisad.rutor)
     : await hamta(`/companies/${foretag.id}/reports/vat?${new URLSearchParams({ fran: vald.start, tom: vald.slut })}`);
   const period = { start: vald.start, slut: vald.slut };
+
+  let aterkallaDel = [];
+  if (redovisad) {
+    if (ar.stangt) {
+      aterkallaDel = [el("p", {}, "Räkenskapsåret är stängt, så momsperioden går inte att återkalla.")];
+    } else if (!arSenaste) {
+      aterkallaDel = [el("p", {},
+        `Äldre momsperioder kan inte återkallas direkt. Återkalla den senaste redovisade perioden (${senasteRedovisad.start} – ${senasteRedovisad.slut}) först.`)];
+    } else if (farSkriva) {
+      aterkallaDel = [
+        el("details", {},
+          el("summary", {}, "Återkalla momsperiod"),
+          el("p", {},
+            "Återkallelse låser upp den senaste momsperioden med en vändande verifikation. ",
+            "Har du redan lämnat in momsdeklarationen måste du själv skicka in en rättad deklaration hos Skatteverket."),
+          ...medGranskning({
+            foretag,
+            kommando: "aterkalla_momsperiod",
+            rubrik: "Så här återkallas momsperioden",
+            knapp: "Återkalla momsperiod",
+            faltlista: [],
+            uppgifter: () => ({ momsperiod_id: redovisad.id }),
+            visa: (p) => [
+              el("p", { class: "fel" }, "Kom ihåg: om momsdeklarationen redan har lämnats in måste den rättas hos Skatteverket."),
+              ...(p.verifikation ? forhandsvisning("Vändande verifikation", p.verifikation)
+                : [el("p", {}, "Ingen ny verifikation behövs. Perioden låses upp.")]),
+            ],
+            klar: () => gaTill(till("moms", { period: vald.start })),
+          })),
+      ];
+    }
+  }
+
   return [
     el("p", {}, el("select", { "aria-label": "Period", onchange: (e) => gaTill(till("moms", { period: e.target.value })) },
       perioder.map((p) => el("option", { value: p.start, selected: p === vald },
@@ -211,6 +298,20 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
     rutor(varden),
     redovisad && el("p", {}, "Perioden är redovisad och låst. ", redovisad.verifikation_id
       && el("a", { href: `#/${foretag.id}/verifikationer/${redovisad.verifikation_id}` }, "Visa verifikationen")),
+    redovisad && (foretaget.orgnr?.trim()
+      ? el("p", {},
+        el("a", {
+          class: "knapp",
+          href: `/api/v1/companies/${foretag.id}/vat-periods/${redovisad.id}/eskd`,
+          download: `momsdeklaration-${vald.start}-${vald.slut}.xml`,
+        }, "Ladda ner fil till Skatteverket"),
+        " ",
+        "Filen är inte en inlämnad deklaration. Ladda upp den i Skatteverkets e-tjänst för momsdeklaration, kontrollera rutorna och skriv under där.")
+      : el("p", { class: "fel" },
+        "Organisationsnummer saknas. Fyll i det under ",
+        el("a", { href: `#/${foretag.id}/foretag` }, "Företaget"),
+        " innan du laddar ner momsfilen.")),
+    ...aterkallaDel,
     !redovisad && !vald.passerad && el("p", {}, "Perioden är inte slut än, så siffrorna kan ändras."),
     ...(!redovisad && vald.passerad && farSkriva ? [
       el("p", {}, "När du har kontrollerat rutorna bokför du momsen. Då låses perioden. Deklarationen lämnar du själv hos Skatteverket."),

@@ -362,3 +362,80 @@ async fn eget_uttag_ger_ratt_konto_kopplar_bankrad_och_nekar_ogiltiga() {
     .to_string();
     assert!(fel.contains("lön"), "AB ska hänvisa till lön: {fel}");
 }
+
+#[tokio::test]
+async fn ink4_har_alla_belopp_och_gar_ihop() {
+    let m = miljo(Bolagsform::Hb).await;
+    for plats in 1..=3 {
+        m.delagare(plats, 1, 3).await;
+    }
+    for konto in [1380, 1470, 2420, 3800, 4010, 4990, 8070, 8210] {
+        foretag::spara_kontoval(&m.db, &m.ctx, konto, "Eget konto", None, None, Some(true)).await.unwrap();
+    }
+    let forra = m.bokfor("2024-03-01", &[(1910, 1_000_050), (2010, -500_025), (2020, -500_025)]).await;
+    delagare::bekrafta_fordelning(&m.db, &m.ctx, forra, None).await.unwrap();
+    m.bokfor("2024-04-01", &[(1910, 100_000), (3004, -100_000)]).await;
+    delagare::bekrafta_fordelning(&m.db, &m.ctx, forra, None).await.unwrap();
+    bokslut::arsavslut(&m.db, &m.ctx, forra).await.unwrap();
+
+    let ar = m.bokfor("2025-02-01", &[(1380, 200_033), (1470, 50_033), (1910, -250_066)]).await;
+    for rader in [
+        vec![(1910, 1_000_049), (3004, -900_016), (3800, -100_033)],
+        vec![(4010, 100_049), (4990, 20_049), (6072, 10_000), (8070, 30_000), (1910, -160_098)],
+        vec![(1910, 5_000), (8314, -5_000)],
+        vec![(1910, 40_000), (8210, -40_000)],
+        vec![(2013, 70_000), (1910, -70_000)],
+        vec![(1910, 25_000), (2028, -25_000)],
+        vec![(1910, 60_000), (2420, -60_000)],
+    ] {
+        m.bokfor("2025-06-01", &rader).await;
+    }
+
+    let kontrollera = |u: &ink4::Ink4Underlag| {
+        let i = |poster: &[ink4::Ink4Post]| poster.iter().map(|p| (p.ruta.clone(), p.kod.unwrap(), p.kronor)).collect::<Vec<_>>();
+        let rutor = |v: &[(&str, u16, i64)]| v.iter().map(|&(r, k, b)| (r.to_string(), k, b)).collect::<Vec<_>>();
+        assert_eq!(u.varningar, Vec::<String>::new());
+        assert_eq!(i(&u.skulder), rutor(&[("2.31", 7362, 600)]));
+        assert_eq!(i(&u.resultat), rutor(&[
+            ("3.1", 7410, 9_000), ("3.2", 7510, -200), ("3.3", 7412, 1_000), ("3.6", 7512, 1_000), ("3.7", 7513, 100),
+            ("3.13", 7416, 400), ("3.14", 7417, 50), ("3.15", 7521, 300), ("3.18", 7450, 8_850),
+        ]));
+        // Intäkter 10 450,49 minus kostnader 1 600,98. Öresskillnaden i kapitalet hamnar i 2.20.
+        assert_eq!(i(&u.eget_kapital), rutor(&[
+            ("2.19", 7310, 11_001), ("2.20", 7311, -451), ("2.21", 7312, 8_850), ("2.23", 7314, 19_400),
+        ]));
+        let tillgangar: i64 = u.tillgangar.iter().map(|p| p.kronor).sum();
+        assert_eq!(tillgangar, 20_000);
+        assert!(u.tillgangar.iter().any(|p| p.ruta == "2.10" && p.konton == [1380]));
+        assert!(u.tillgangar.iter().any(|p| p.ruta == "2.12"));
+
+        let just: Vec<_> = u.justeringar.iter().map(|j| (j.ruta.as_str(), j.kod, j.tecken * j.kronor)).collect();
+        assert_eq!(just, [("4.1", 7650, 8_850), ("4.3a", 7652, 300), ("4.3b", 7653, 100), ("4.5b", 7754, -50), ("4.12", 7670, 9_200)]);
+        // 9 200 kr går inte jämnt upp på tre delägare
+        assert_eq!(u.delagare.iter().map(|d| d.skattemassigt_resultat_kr).sum::<i64>(), 9_200);
+        assert_eq!(u.delagare.iter().map(|d| (d.tillskott_kr, d.uttag_kr)).collect::<Vec<_>>(), [(0, 700), (250, 0), (0, 0)]);
+    };
+    kontrollera(&ink4::berakna(&m.db, &m.ar(ar).await).await.unwrap());
+    // Samma rutor när året är avslutat
+    delagare::bekrafta_fordelning(&m.db, &m.ctx, ar, None).await.unwrap();
+    bokslut::arsavslut(&m.db, &m.ctx, ar).await.unwrap();
+    kontrollera(&ink4::berakna(&m.db, &m.ar(ar).await).await.unwrap());
+}
+
+#[tokio::test]
+async fn ink4_forlust_och_konto_utan_ruta() {
+    let m = miljo(Bolagsform::Hb).await;
+    m.delagare(1, 1, 2).await;
+    m.delagare(2, 1, 2).await;
+    let ar = m.bokfor("2025-03-01", &[(5410, 30_000), (1910, -30_000)]).await;
+    let u = ink4::berakna(&m.db, &m.ar(ar).await).await.unwrap();
+    assert_eq!((u.resultat[1].ruta.as_str(), u.resultat[1].kod, u.resultat[1].kronor), ("3.19", Some(7550), 300));
+    assert!(u.eget_kapital.iter().any(|p| p.ruta == "2.22" && p.kod == Some(7313) && p.kronor == 300));
+    let just: Vec<_> = u.justeringar.iter().map(|j| (j.ruta.as_str(), j.tecken * j.kronor)).collect();
+    assert_eq!(just, [("4.2", -300), ("4.13", -300)]);
+    assert_eq!(u.delagare.iter().map(|d| d.skattemassigt_resultat_kr).collect::<Vec<_>>(), [-150, -150]);
+
+    m.bokfor("2025-04-01", &[(8910, 10_000), (1910, -10_000)]).await;
+    let u = ink4::berakna(&m.db, &m.ar(ar).await).await.unwrap();
+    assert!(u.varningar.len() == 1 && u.varningar[0].contains("8910") && u.varningar[0].contains("100,00"), "{:?}", u.varningar);
+}

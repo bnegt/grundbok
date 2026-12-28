@@ -582,3 +582,188 @@ async fn aterkalla_period_tx(
         verifikation: ver,
     })
 }
+
+/// Organisations- eller personnumret så som Skatteverket vill ha det: tio siffror, `NNNNNN-NNNN`.
+/// Ett personnummer med sekel kortas.
+fn normalisera_eskd_orgnr(orgnr: &str) -> Result<String> {
+    let siffror: String = orgnr.chars().filter(char::is_ascii_digit).collect();
+    let tio = match siffror.len() {
+        10 => &siffror[..],
+        12 => &siffror[2..],
+        0 => {
+            return Err(Fel::regel(
+                "Organisationsnummer saknas. Ange det under Företaget innan du laddar ner momsfilen.",
+            ))
+        }
+        _ => return Err(Fel::regel(format!("Ogiltigt organisationsnummer '{orgnr}' (ange 10 eller 12 siffror)"))),
+    };
+    Ok(format!("{}-{}", &tio[..6], &tio[6..]))
+}
+
+/// Skapar en XML-fil i Skatteverkets format **eSKDUpload Version 6.0** för en redovisad momsperiod (#320).
+///
+/// Källa: "Lämna momsdeklaration via fil i e-tjänsten", läst 2026-12-28:
+/// <https://www.skatteverket.se/foretag/moms/deklareramoms/lamnamomsdeklarationviafilietjansten.4.2fb39afe18dabf1e4d223cc.html>.
+/// Taggarna står i den ordning som sidans radnummer anger. Exemplen på sidan har ingen DOCTYPE.
+/// Perioden anges som `ÅÅÅÅMM` utifrån redovisningsperiodens slutmånad (gäller månad, kvartal och helår).
+/// Beloppen anges i hela svenska kronor; rutor med 0 utelämnas utom ruta 49 (`<MomsBetala>`).
+pub fn skapa_eskd_xml(orgnr: &str, period: &Momsperiod) -> Result<String> {
+    if period.aterkallad != 0 {
+        return Err(Fel::regel("En återkallad momsperiod kan inte laddas ner som eSKD-fil"));
+    }
+    let norm_orgnr = normalisera_eskd_orgnr(orgnr)?;
+    let slut = NaiveDate::parse_from_str(&period.slut, "%Y-%m-%d")
+        .map_err(|_| Fel::regel(format!("Ogiltigt slutdatum för momsperioden: {}", period.slut)))?;
+    let period_kod = slut.format("%Y%m").to_string();
+
+    let rutor: BTreeMap<String, i64> = serde_json::from_str(&period.rutor)
+        .map_err(|_| Fel::regel("Momsperiodens sparade rutor kunde inte tolkas"))?;
+
+    // Kontrollera att ruta 49 stämmer med utgående minus ingående moms.
+    let utgaende: i64 = ["10", "11", "12", "30", "31", "32"]
+        .iter()
+        .map(|k| rutor.get(*k).copied().unwrap_or(0))
+        .sum();
+    let ingaende = rutor.get("48").copied().unwrap_or(0);
+    let ruta_49 = rutor.get("49").copied().unwrap_or(utgaende - ingaende);
+    if ruta_49 != utgaende - ingaende {
+        return Err(Fel::regel(format!(
+            "Ruta 49 ({ruta_49} kr) stämmer inte med utgående ({utgaende} kr) minus ingående ({ingaende} kr) moms"
+        )));
+    }
+
+    // Mappning mellan Skatteverkets rutnummer och XML-element (i radordning).
+    const RUT_TAGGAR: &[(&str, &str)] = &[
+        ("05", "ForsMomsEjAnnan"),
+        ("10", "MomsUtgHog"),
+        ("11", "MomsUtgMedel"),
+        ("12", "MomsUtgLag"),
+        ("20", "InkopVaruAnnatEg"),
+        ("21", "InkopTjanstAnnatEg"),
+        ("22", "InkopTjanstUtomEg"),
+        ("23", "InkopVaruSverige"),
+        ("24", "InkopTjanstSverige"),
+        ("30", "MomsInkopUtgHog"),
+        ("31", "MomsInkopUtgMedel"),
+        ("32", "MomsInkopUtgLag"),
+        ("35", "ForsVaruAnnatEg"),
+        ("36", "ForsVaruUtomEg"),
+        ("39", "ForsTjSkskAnnatEg"),
+        ("40", "ForsTjOvrUtomEg"),
+        ("41", "ForsKopareSkskSverige"),
+        ("42", "ForsOvrigt"),
+        ("48", "MomsIngAvdr"),
+    ];
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n");
+    xml.push_str("<eSKDUpload Version=\"6.0\">\n");
+    xml.push_str(&format!("  <OrgNr>{norm_orgnr}</OrgNr>\n"));
+    xml.push_str("  <Moms>\n");
+    xml.push_str(&format!("    <Period>{period_kod}</Period>\n"));
+    for &(ruta, tagg) in RUT_TAGGAR {
+        let varde = rutor.get(ruta).copied().unwrap_or(0);
+        if varde != 0 {
+            xml.push_str(&format!("    <{tagg}>{varde}</{tagg}>\n"));
+        }
+    }
+    xml.push_str(&format!("    <MomsBetala>{ruta_49}</MomsBetala>\n"));
+    xml.push_str("  </Moms>\n");
+    xml.push_str("</eSKDUpload>\n");
+    Ok(xml)
+}
+
+#[cfg(test)]
+mod eskd_tests {
+    use super::*;
+
+    fn test_period(start: &str, slut: &str, rutor: serde_json::Value) -> Momsperiod {
+        Momsperiod {
+            id: 1,
+            foretag_id: 1,
+            start: start.to_string(),
+            slut: slut.to_string(),
+            verifikation_id: Some(10),
+            rutor: rutor.to_string(),
+            aterkallad: 0,
+            skapad_av_id: 1,
+            skapad: "2026-04-01T10:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn eskd_xml_stammer_med_skatteverkets_exempel_for_manad_kvartal_och_helar() {
+        // Kvartal Q1 2026 (2026-01-01 – 2026-03-31) -> Period 202603
+        let p_q1 = test_period(
+            "2026-01-01",
+            "2026-03-31",
+            serde_json::json!({
+                "05": 200000,
+                "10": 50000,
+                "11": 1200,
+                "48": 15000,
+                "49": 36200
+            }),
+        );
+        let xml = skapa_eskd_xml("5560000175", &p_q1).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"));
+        assert!(xml.contains("<eSKDUpload Version=\"6.0\">"));
+        assert!(xml.contains("<OrgNr>556000-0175</OrgNr>"));
+        assert!(xml.contains("<Period>202603</Period>"));
+        assert!(xml.contains("<ForsMomsEjAnnan>200000</ForsMomsEjAnnan>"));
+        assert!(xml.contains("<MomsUtgHog>50000</MomsUtgHog>"));
+        assert!(xml.contains("<MomsUtgMedel>1200</MomsUtgMedel>"));
+        assert!(xml.contains("<MomsIngAvdr>15000</MomsIngAvdr>"));
+        assert!(xml.contains("<MomsBetala>36200</MomsBetala>"));
+        assert!(!xml.contains("<MomsUtgLag>")); // 0 utelämnas
+
+        // Månad (januari 2026) -> Period 202601, negativ ruta 49 (moms att få tillbaka)
+        let p_man = test_period("2026-01-01", "2026-01-31", serde_json::json!({ "48": 5000, "49": -5000 }));
+        let xml_man = skapa_eskd_xml("556000-0175", &p_man).unwrap();
+        assert!(xml_man.contains("<Period>202601</Period>"));
+        assert!(xml_man.contains("<MomsBetala>-5000</MomsBetala>"));
+
+        // Helår -> Period 202612. Personnumret kortas till tio siffror
+        let p_ar = test_period("2026-01-01", "2026-12-31", serde_json::json!({ "49": 0 }));
+        let xml_ar = skapa_eskd_xml("19800101-1234", &p_ar).unwrap();
+        assert!(xml_ar.contains("<OrgNr>800101-1234</OrgNr>"));
+        assert!(xml_ar.contains("<Period>202612</Period>"));
+        assert!(xml_ar.contains("<MomsBetala>0</MomsBetala>"));
+    }
+
+    /// Alla rutor som Grundbok räknar ut ska med, med Skatteverkets taggar i radnummerordning.
+    #[test]
+    fn alla_rutor_har_ratt_tagg_och_ordning() {
+        let rutor: BTreeMap<&str, i64> = kontoplan::RUTOR.iter().map(|&(ruta, _)| (ruta, 100)).collect();
+        let mut rutor = serde_json::json!(rutor);
+        rutor["49"] = serde_json::json!(500);
+        let xml = skapa_eskd_xml("556000-0175", &test_period("2026-01-01", "2026-03-31", rutor)).unwrap();
+        let taggar: Vec<&str> = xml
+            .lines()
+            .skip_while(|r| !r.contains("<Period>"))
+            .skip(1)
+            .filter_map(|r| r.trim().strip_prefix('<')?.split('>').next())
+            .filter(|t| !t.starts_with('/'))
+            .collect();
+        assert_eq!(
+            taggar,
+            [
+                "ForsMomsEjAnnan", "MomsUtgHog", "MomsUtgMedel", "MomsUtgLag", "InkopVaruAnnatEg", "InkopTjanstAnnatEg",
+                "InkopTjanstUtomEg", "InkopVaruSverige", "InkopTjanstSverige", "MomsInkopUtgHog", "MomsInkopUtgMedel",
+                "MomsInkopUtgLag", "ForsVaruAnnatEg", "ForsVaruUtomEg", "ForsTjSkskAnnatEg", "ForsTjOvrUtomEg",
+                "ForsKopareSkskSverige", "ForsOvrigt", "MomsIngAvdr", "MomsBetala"
+            ]
+        );
+        assert_eq!(taggar.len(), kontoplan::RUTOR.len());
+        assert!(!xml.contains("DOCTYPE"));
+    }
+
+    #[test]
+    fn eskd_xml_nekar_saknat_orgnr_och_aterkallad_period() {
+        let p = test_period("2026-01-01", "2026-03-31", serde_json::json!({ "49": 0 }));
+        assert!(skapa_eskd_xml("", &p).is_err());
+        let mut ater = p;
+        ater.aterkallad = 1;
+        assert!(skapa_eskd_xml("556000-0175", &ater).is_err());
+    }
+}

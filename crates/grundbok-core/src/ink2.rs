@@ -122,7 +122,7 @@ struct Arsjustering {
     varningar: Vec<String>,
 }
 
-fn kronor(ore: i64) -> i64 {
+pub(crate) fn kronor(ore: i64) -> i64 {
     avrunda_kvot(i128::from(ore), 100)
 }
 
@@ -285,7 +285,7 @@ async fn justeringar(db: &Db, ar: &Rakenskapsar) -> Result<Arsjustering> {
 /// `varuinkop` är rutan för 4000–4799.
 ///
 /// Rutorna avrundas så att de tillsammans blir den avrundade summan: kronan läggs på rutan som avrundats mest åt andra hållet.
-fn summera(
+pub(crate) fn summera(
     tabell: &[Ruta],
     konton: impl Iterator<Item = (u16, i64)>,
     kredit: bool,

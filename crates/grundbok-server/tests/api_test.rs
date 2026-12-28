@@ -3,9 +3,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grundbok_core::auth::hash_token;
+use grundbok_core::dokument;
+use grundbok_core::faktura::{self, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::modul::ModulRegistry;
-use grundbok_core::{Bolagsform, Db, FileStore, Metod};
+use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod};
 use grundbok_server::events::EventBus;
 use grundbok_server::{build_router, AppState};
 use tower::ServiceExt;
@@ -2453,4 +2455,79 @@ async fn bankfil_granskas_och_valda_rader_importeras_via_api() {
 
     let fel = serde_json::json!({ "format": "csv", "innehall": innehall, "delimiter": "ab" });
     assert_eq!(anropa("POST", "import/preview", fel).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn en_sparad_pdf_visas_som_originalet() {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "bengt", "Bengt", "", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Flyttade AB".into(),
+        orgnr: "559000-0001".into(),
+        form: Bolagsform::Enskild,
+        metod: Metod::Kontant,
+        momsregistrerad: true,
+        momsperiod: Some("ar".into()),
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "bengt", "test"));
+    let kund = faktura::skapa_kund(&db, &ctx, "Köparen AB", "Köpgatan 2", "Köpstad", "").await.unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Arbete".into(),
+        antal_tusendelar: 1000,
+        enhet: "tim".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let utkast = faktura::skapa_utkast(&db, &ctx, kund.id, 30, std::slice::from_ref(&rad)).await.unwrap();
+    let datum = chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap();
+    let offert = dokument::skapa_och_numrera(&db, &ctx, "offert", kund.id, datum, 30, &[rad]).await.unwrap();
+
+    let original = b"%PDF-1.4 originalet";
+    let sparad = store.write_atomic("bokforing/faktura/1.pdf", original).unwrap();
+    let mut tx = db.begin_handelse(&ctx, "prov").await.unwrap();
+    sqlx::query("UPDATE faktura SET pdf = ?, pdf_sha256 = ? WHERE id = ?")
+        .bind(&sparad.rel_path)
+        .bind(&sparad.sha256)
+        .bind(utkast.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dokument SET pdf = ? WHERE id = ?").bind(&sparad.rel_path).bind(offert.id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let token = "gb_test_service_token".to_string();
+    let app = build_router(Arc::new(AppState {
+        db,
+        store: store.clone(),
+        moduler: ModulRegistry::new(),
+        events: EventBus::new(),
+        service_token_hash: hash_token(&token),
+        local_mode: true,
+        sessioner: Default::default(),
+    }));
+    let hamta = |adress: String| {
+        let req = Request::builder()
+            .uri(format!("/api/v1/companies/{}/{adress}", f.id))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            (r.status(), axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+        }
+    };
+    let fakturan = format!("invoices/{}/pdf", utkast.id);
+    for adress in [fakturan.clone(), format!("documents/{}/pdf", offert.id)] {
+        let (st, bytes) = hamta(adress).await;
+        assert_eq!((st, &bytes[..]), (StatusCode::OK, &original[..]));
+    }
+    // En ändrad fil visas inte som om den vore originalet
+    store.write_atomic("bokforing/faktura/1.pdf", b"%PDF-1.4 manipulerad").unwrap();
+    assert_eq!(hamta(fakturan).await.0, StatusCode::CONFLICT);
 }

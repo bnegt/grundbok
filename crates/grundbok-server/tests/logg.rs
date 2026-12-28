@@ -60,6 +60,7 @@ async fn server() -> (Router, Db, tempfile::TempDir) {
         local_mode: true,
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }));
     (app, db, dir)
 }

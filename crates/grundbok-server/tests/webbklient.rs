@@ -9,6 +9,7 @@ use grundbok_core::auth::hash_token;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::{foretag, underlag, Actor, Db, FileStore, ForetagCtx};
 use grundbok_server::events::EventBus;
+use grundbok_server::losenord::Aterstallning;
 use grundbok_server::{build_router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -52,6 +53,7 @@ impl Server {
             local_mode,
             sessioner: Default::default(),
             avslut: Default::default(),
+            aterstallning: Aterstallning::i_katalog(dir.path()),
         }));
         Self { app, db, store, _dir: dir }
     }
@@ -295,4 +297,110 @@ async fn bara_den_inloggade_far_avsluta_och_bara_pa_skrivbordet() {
     let cookie = inloggad.cookie();
     assert_eq!(post(vec![("cookie", cookie.clone()), ("origin", "http://127.0.0.1:9999".into())]).await, StatusCode::FORBIDDEN);
     assert_eq!(post(vec![("cookie", cookie), ("origin", HAR.into())]).await, StatusCode::BAD_REQUEST);
+}
+
+const LOSENORD: &str = "/api/v1/auth/password";
+const KOD: &str = "/api/v1/auth/recovery";
+const ATERSTALL: &str = "/api/v1/auth/recovery/password";
+
+#[tokio::test]
+async fn byta_losenord_loggar_ut_andra_webblasare() {
+    let s = Server::ny(true).await;
+    let har = s.skicka(SETUP, "", anna()).await.cookie();
+    let annan = s.logga_in("anna", "ett-langt-losenord").await.cookie();
+    let byt = |nuvarande: &str, nytt: &str| json!({ "nuvarande": nuvarande, "nytt": nytt });
+
+    assert_eq!(s.skicka(LOSENORD, "", byt("ett-langt-losenord", "ett-nytt-losenord")).await.status, StatusCode::UNAUTHORIZED);
+    for (nuvarande, nytt) in [("fel-losenord", "ett-nytt-losenord"), ("ett-langt-losenord", "kort"), ("ett-langt-losenord", "ett-langt-losenord")] {
+        assert_eq!(s.skicka(LOSENORD, &har, byt(nuvarande, nytt)).await.status, StatusCode::BAD_REQUEST, "{nuvarande} {nytt}");
+    }
+    assert_eq!(s.hamta(SESSION, &annan).await.kropp["inloggad"], json!(true), "inget är bytt än");
+
+    let svar = s.skicka(LOSENORD, &har, byt("ett-langt-losenord", "ett-nytt-losenord")).await;
+    assert_eq!(svar.status, StatusCode::OK, "{}", svar.kropp);
+    assert_eq!(s.hamta(SESSION, &svar.cookie()).await.kropp["inloggad"], json!(true));
+    for gammal in [&har, &annan] {
+        assert_eq!(s.hamta(SESSION, gammal).await.kropp["inloggad"], json!(false));
+    }
+    assert_eq!(s.logga_in("anna", "ett-langt-losenord").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.logga_in("anna", "ett-nytt-losenord").await.status, StatusCode::OK);
+
+    let c = svar.cookie();
+    for _ in 0..5 {
+        s.skicka(LOSENORD, &c, byt("gissning", "ett-tredje-losenord")).await;
+    }
+    assert_eq!(s.skicka(LOSENORD, &c, byt("gissning", "ett-tredje-losenord")).await.status, StatusCode::TOO_MANY_REQUESTS);
+    inget_losenord_i_loggen(&s, "byt_losenord").await;
+}
+
+async fn inget_losenord_i_loggen(s: &Server, kommando: &str) {
+    let falt: Vec<String> = sqlx::query_scalar(
+        "SELECT a.falt FROM andring a JOIN handelse h ON h.id = a.handelse_id WHERE h.kommando = ? AND h.anvandare_id = 1",
+    )
+    .bind(kommando)
+    .fetch_all(s.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(falt.len(), 1, "ändringen ska synas i loggen");
+    assert!(falt[0].contains("dolt") && !falt[0].contains("argon2"), "{}", falt[0]);
+}
+
+#[tokio::test]
+async fn glomt_losenord_aterstalls_med_koden_i_datakatalogen() {
+    let s = Server::ny(true).await;
+    let gammal = s.skicka(SETUP, "", anna()).await.cookie();
+    let nytt = |kod: &str, namn: &str, losenord: &str| json!({ "kod": kod, "anvandarnamn": namn, "losenord": losenord });
+    assert_eq!(s.skicka(ATERSTALL, "", nytt("", "anna", "ett-nytt-losenord")).await.status, StatusCode::UNAUTHORIZED, "ingen kod är begärd");
+    let utifran = s.anropa(Method::POST, KOD, &[("origin", "https://example.com")], None).await;
+    assert_eq!(utifran.status, StatusCode::FORBIDDEN);
+
+    let svar = s.anropa(Method::POST, KOD, &[("origin", HAR)], None).await;
+    assert_eq!(svar.status, StatusCode::OK, "{}", svar.kropp);
+    let fil = std::path::PathBuf::from(svar.kropp["fil"].as_str().unwrap());
+    let text = std::fs::read_to_string(&fil).unwrap();
+    let kod = text.lines().find_map(|r| r.strip_prefix("    ")).unwrap().trim();
+    assert!(text.contains("anna") && !svar.kropp.to_string().contains(kod), "koden får bara stå i filen");
+
+    // Ett fel i uppgifterna förbrukar inte koden
+    assert_eq!(s.skicka(ATERSTALL, "", nytt(kod, "bo", "ett-nytt-losenord")).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.skicka(ATERSTALL, "", nytt(kod, "anna", "kort")).await.status, StatusCode::BAD_REQUEST);
+    let klar = s.skicka(ATERSTALL, "", nytt(kod, " anna ", "ett-nytt-losenord")).await;
+    assert_eq!(klar.status, StatusCode::OK, "{}", klar.kropp);
+    assert_eq!(s.hamta(SESSION, &klar.cookie()).await.kropp["inloggad"], json!(true));
+    assert_eq!(s.hamta(SESSION, &gammal).await.kropp["inloggad"], json!(false));
+    assert!(!fil.exists());
+    assert_eq!(s.logga_in("anna", "ett-nytt-losenord").await.status, StatusCode::OK);
+    inget_losenord_i_loggen(&s, "aterstall_losenord").await;
+
+    // Koden gäller en gång, och gissningar bromsas
+    for _ in 0..5 {
+        assert_eq!(s.skicka(ATERSTALL, "", nytt(kod, "anna", "ett-tredje-losenord")).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(s.skicka(ATERSTALL, "", nytt(kod, "anna", "ett-tredje-losenord")).await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn den_som_flyttats_utan_losenord_kan_valja_ett() {
+    let s = Server::ny(true).await;
+    let c = s.skicka(SETUP, "", anna()).await.cookie();
+    s.skicka("/api/v1/companies", &c, foretaget(1)).await;
+    let mut tx = s.db.begin_handelse(&ForetagCtx::new(1, Actor::new(1, "anna", "test")), "test").await.unwrap();
+    sqlx::query("UPDATE anvandare SET losenord_hash = '' WHERE id = 1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(s.logga_in("anna", "").await.status, StatusCode::UNAUTHORIZED, "ett tomt lösenord släpper inte in någon");
+
+    let svar = s.anropa(Method::POST, KOD, &[("origin", HAR)], None).await;
+    let text = std::fs::read_to_string(svar.kropp["fil"].as_str().unwrap()).unwrap();
+    let kod = text.lines().find_map(|r| r.strip_prefix("    ")).unwrap();
+    let nytt = json!({ "kod": kod, "anvandarnamn": "anna", "losenord": "ett-nytt-losenord" });
+    assert_eq!(s.skicka(ATERSTALL, "", nytt).await.status, StatusCode::OK);
+    assert_eq!(s.logga_in("anna", "ett-nytt-losenord").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn pa_en_server_gar_losenord_inte_att_aterstalla_over_natet() {
+    let s = Server::ny(false).await;
+    assert_eq!(s.hamta(SESSION, "").await.kropp["kan_aterstalla"], json!(false));
+    assert_eq!(s.anropa(Method::POST, KOD, &[("origin", HAR)], None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(std::fs::read_dir(s._dir.path()).unwrap().filter(|f| f.as_ref().unwrap().file_name() == "aterstall-losenord.txt").count(), 0);
 }

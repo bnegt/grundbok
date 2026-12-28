@@ -29,6 +29,8 @@ const VANTETID: Duration = Duration::from_secs(60);
 
 struct Session {
     anvandare_id: i64,
+    /// Lösenordets hash när sessionen skapades, hashad igen. Byts lösenordet slutar sessionen gälla.
+    losenord: String,
     senast: Instant,
 }
 
@@ -47,21 +49,21 @@ struct Inre {
 }
 
 impl Sessioner {
-    fn skapa(&self, anvandare_id: i64) -> String {
+    fn skapa(&self, anvandare_id: i64, losenord_hash: &str) -> String {
         let mut bytes = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         let nyckel = hex::encode(bytes);
         let mut alla = self.0.sessioner.lock().unwrap();
         alla.retain(|_, s| s.senast.elapsed() < GILTIGHET);
-        alla.insert(hash_token(&nyckel), Session { anvandare_id, senast: Instant::now() });
+        alla.insert(hash_token(&nyckel), Session { anvandare_id, losenord: hash_token(losenord_hash), senast: Instant::now() });
         nyckel
     }
 
-    fn anvandare(&self, nyckel: &str) -> Option<i64> {
+    fn anvandare(&self, nyckel: &str) -> Option<(i64, String)> {
         let mut alla = self.0.sessioner.lock().unwrap();
         let s = alla.get_mut(&hash_token(nyckel)).filter(|s| s.senast.elapsed() < GILTIGHET)?;
         s.senast = Instant::now();
-        Some(s.anvandare_id)
+        Some((s.anvandare_id, s.losenord.clone()))
     }
 
     fn avsluta(&self, nyckel: &str) {
@@ -69,7 +71,7 @@ impl Sessioner {
     }
 
     /// Räknar försöket innan lösenordet kontrolleras, så att många samtidiga försök inte slipper förbi.
-    fn far_forsoka(&self, namn: &str) -> bool {
+    pub(crate) fn far_forsoka(&self, namn: &str) -> bool {
         let mut alla = self.0.forsok.lock().unwrap();
         alla.retain(|_, (_, senast)| senast.elapsed() < VANTETID);
         let (antal, senast) = alla.entry(namn.to_string()).or_insert((0, Instant::now()));
@@ -81,8 +83,12 @@ impl Sessioner {
         true
     }
 
-    fn lyckades(&self, namn: &str) {
+    pub(crate) fn lyckades(&self, namn: &str) {
         self.0.forsok.lock().unwrap().remove(namn);
+    }
+
+    pub(crate) async fn en_i_taget(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.kontroll.lock().await
     }
 }
 
@@ -102,7 +108,7 @@ fn cookie(state: &AppState, varde: &str, max_age: u64) -> [(header::HeaderName, 
 }
 
 /// Sant om anropet kommer från en sida som den här servern själv har visat.
-fn samma_ursprung(headers: &HeaderMap) -> bool {
+pub(crate) fn samma_ursprung(headers: &HeaderMap) -> bool {
     let vard = headers.get(header::HOST).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<Authority>().ok());
     let ursprung = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<Uri>().ok());
     match (vard, ursprung.as_ref().and_then(Uri::authority)) {
@@ -111,7 +117,12 @@ fn samma_ursprung(headers: &HeaderMap) -> bool {
     }
 }
 
-fn nekat_ursprung() -> Response {
+pub(crate) fn for_manga_forsok() -> Response {
+    let fel = "För många försök. Vänta en minut och försök igen.".to_string();
+    (StatusCode::TOO_MANY_REQUESTS, Json(FelSvar::ny(fel))).into_response()
+}
+
+pub(crate) fn nekat_ursprung() -> Response {
     let fel = "Anropet kom från en annan webbplats".to_string();
     (StatusCode::FORBIDDEN, Json(FelSvar::ny(fel))).into_response()
 }
@@ -132,17 +143,18 @@ pub(crate) async fn sessionsskydd(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Den inloggade användaren enligt cookien. `None` om sessionen har upphört eller användaren är inaktiv.
+/// Den inloggade användaren enligt cookien. `None` om sessionen har upphört, lösenordet är bytt eller användaren
+/// är inaktiv.
 pub(crate) async fn session_actor(state: &AppState, headers: &HeaderMap) -> ApiResult<Option<Actor>> {
-    let Some(id) = sessionsnyckel(headers).and_then(|n| state.sessioner.anvandare(n)) else {
+    let Some((id, losenord)) = sessionsnyckel(headers).and_then(|n| state.sessioner.anvandare(n)) else {
         return Ok(None);
     };
-    let rad: Option<(String,)> = sqlx::query_as("SELECT anvandarnamn FROM anvandare WHERE id = ? AND aktiv = 1")
+    let rad: Option<(String, String)> = sqlx::query_as("SELECT anvandarnamn, losenord_hash FROM anvandare WHERE id = ? AND aktiv = 1")
         .bind(id)
         .fetch_optional(state.db.pool())
         .await
         .map_err(Fel::Databas)?;
-    Ok(rad.map(|(namn,)| Actor::new(id, namn, "webb")))
+    Ok(rad.filter(|(_, hash)| hash_token(hash) == losenord).map(|(namn, _)| Actor::new(id, namn, "webb")))
 }
 
 /// Användarens rättigheter i företaget. `None` om användaren inte hör till företaget.
@@ -187,6 +199,8 @@ pub struct SessionSvar {
     pub far_skapa_foretag: bool,
     /// Programmet är startat från skrivbordet och kan avslutas med `POST /api/v1/app/quit`.
     pub kan_avslutas: bool,
+    /// Ett glömt lösenord kan återställas med `POST /api/v1/auth/recovery`.
+    pub kan_aterstalla: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -236,11 +250,29 @@ async fn sessionssvar(state: &AppState, anvandare_id: i64) -> ApiResult<SessionS
             .collect(),
         far_skapa_foretag: far_skapa_foretag(state, anvandare_id).await?,
         kan_avslutas: state.avslut.gar(),
+        kan_aterstalla: state.local_mode && state.aterstallning.gar(),
     })
 }
 
-async fn logga_in(state: &AppState, anvandare_id: i64) -> ApiResult<Response> {
-    let nyckel = state.sessioner.skapa(anvandare_id);
+pub(crate) async fn losenordshash(state: &AppState, anvandare_id: i64) -> ApiResult<String> {
+    Ok(sqlx::query_scalar("SELECT losenord_hash FROM anvandare WHERE id = ?")
+        .bind(anvandare_id)
+        .fetch_one(state.db.pool())
+        .await
+        .map_err(Fel::Databas)?)
+}
+
+/// Skapar en ny session, som ersätter den webbläsaren hade.
+pub(crate) async fn logga_in(
+    state: &AppState,
+    headers: &HeaderMap,
+    anvandare_id: i64,
+    losenord_hash: &str,
+) -> ApiResult<Response> {
+    if let Some(gammal) = sessionsnyckel(headers) {
+        state.sessioner.avsluta(gammal);
+    }
+    let nyckel = state.sessioner.skapa(anvandare_id, losenord_hash);
     Ok((cookie(state, &nyckel, GILTIGHET.as_secs()), Json(sessionssvar(state, anvandare_id).await?)).into_response())
 }
 
@@ -257,6 +289,7 @@ pub(crate) async fn hamta_session_ep(State(state): State<Arc<AppState>>, headers
         foretag: Vec::new(),
         far_skapa_foretag: false,
         kan_avslutas: state.avslut.gar(),
+        kan_aterstalla: state.local_mode && state.aterstallning.gar(),
     }))
 }
 
@@ -278,8 +311,7 @@ pub(crate) async fn logga_in_ep(
     }
     let namn = req.anvandarnamn.trim().to_string();
     if !state.sessioner.far_forsoka(&namn) {
-        let fel = "För många försök. Vänta en minut och försök igen.".to_string();
-        return Ok((StatusCode::TOO_MANY_REQUESTS, Json(FelSvar::ny(fel))).into_response());
+        return Ok(for_manga_forsok());
     }
     let rad: Option<(i64, String)> =
         sqlx::query_as("SELECT id, losenord_hash FROM anvandare WHERE anvandarnamn = ? AND aktiv = 1")
@@ -287,10 +319,10 @@ pub(crate) async fn logga_in_ep(
             .fetch_optional(state.db.pool())
             .await
             .map_err(Fel::Databas)?;
-    let id = {
-        let _en_i_taget = state.sessioner.0.kontroll.lock().await;
+    let traff = {
+        let _en_i_taget = state.sessioner.en_i_taget().await;
         tokio::task::spawn_blocking(move || match rad {
-            Some((id, hash)) => verify_password(&req.losenord, &hash).then_some(id),
+            Some((id, hash)) => verify_password(&req.losenord, &hash).then_some((id, hash)),
             None => {
                 // Lika långsamt som ett fel lösenord, så att svarstiden inte avslöjar vilka namn som finns
                 let _ = hash_password("inget-sådant-konto");
@@ -301,14 +333,11 @@ pub(crate) async fn logga_in_ep(
         .ok()
         .flatten()
     };
-    let Some(id) = id else {
+    let Some((id, hash)) = traff else {
         return Err(Fel::obehorig("Fel användarnamn eller lösenord").into());
     };
     state.sessioner.lyckades(&namn);
-    if let Some(gammal) = sessionsnyckel(&headers) {
-        state.sessioner.avsluta(gammal);
-    }
-    logga_in(&state, id).await
+    logga_in(&state, &headers, id, &hash).await
 }
 
 /// Loggar ut webbläsaren.
@@ -349,7 +378,7 @@ pub(crate) async fn forsta_start_ep(
     let id =
         foretag::skapa_forsta_anvandare(&state.db, &req.anvandarnamn, &req.namn, &req.epost, &req.losenord).await?;
     tracing::info!(anvandare = id, "Första användaren skapad i webbklienten");
-    logga_in(&state, id).await
+    logga_in(&state, &headers, id, &losenordshash(&state, id).await?).await
 }
 
 /// Avslutar programmet när det är startat från skrivbordet. Pågående anrop får bli klara.
@@ -439,8 +468,8 @@ mod tests {
     #[test]
     fn sessionen_upphor_efter_en_tid_utan_anrop() {
         let s = Sessioner::default();
-        let nyckel = s.skapa(7);
-        assert_eq!(s.anvandare(&nyckel), Some(7));
+        let nyckel = s.skapa(7, "hash");
+        assert_eq!(s.anvandare(&nyckel), Some((7, hash_token("hash"))));
         assert_eq!(s.anvandare("gissning"), None);
         let Some(gammal) = Instant::now().checked_sub(GILTIGHET) else { return };
         s.0.sessioner.lock().unwrap().values_mut().for_each(|s| s.senast = gammal);

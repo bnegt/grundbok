@@ -36,6 +36,8 @@ const OVRIGA: &[(&str, &str, Angra)] = &[
     ("ladda_upp_underlag", "skriv", Angra::Nej("En uppladdad fil tas inte bort. Markera den som bilaga i stället.")),
     ("skapa_foretag", "admin", Angra::Nej("Ett företag kan inte tas bort.")),
     ("skapa_anvandare", "admin", Angra::Nej("En användare kan inte tas bort.")),
+    ("byt_losenord", "admin", Angra::Nej("Ett lösenord kan inte återställas från loggen. Välj ett nytt.")),
+    ("aterstall_losenord", "admin", Angra::Nej("Ett lösenord kan inte återställas från loggen. Välj ett nytt.")),
     ("skapa_api_nyckel", "admin", Angra::Aterstall),
 ];
 

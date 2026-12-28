@@ -50,6 +50,7 @@ impl Prov {
             local_mode: true,
             sessioner: Default::default(),
             avslut: Default::default(),
+            aterstallning: Default::default(),
         }));
         Self { app, db, store, ctx: ForetagCtx::new(f.id, Actor::new(uid, "anna", "test")), _dir: dir }
     }

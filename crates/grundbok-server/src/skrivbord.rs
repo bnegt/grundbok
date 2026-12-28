@@ -69,7 +69,7 @@ async fn ar_grundbok(adress: SocketAddr) -> std::io::Result<bool> {
 pub async fn kor(listener: TcpListener, data_dir: &Path, redo: impl FnOnce()) -> Result<()> {
     let (db, store) = start::oppna(data_dir).await?;
     let avslut = Avslut::mojligt();
-    let state = start::tillstand(db.clone(), store, &start::slumpad_token(), true, avslut.clone()).await?;
+    let state = start::tillstand(db.clone(), store, data_dir, &start::slumpad_token(), true, avslut.clone()).await?;
     let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     tracing::info!("Grundbok är igång på http://{}", listener.local_addr()?);
     redo();

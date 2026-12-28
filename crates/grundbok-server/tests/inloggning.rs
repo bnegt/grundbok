@@ -28,6 +28,7 @@ async fn tom_server() -> (Router, Db, tempfile::TempDir) {
         local_mode: true,
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }));
     (app, db, dir)
 }
@@ -80,7 +81,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
     let (app, _db, _dir) = tom_server().await;
     let oppna = ["/", "/webb/1", "/health", "/docs", "/openapi.json", "/api/v1/commands"];
     // Själva inloggningen provas i `webbklient.rs`
-    let inloggningen = ["/api/v1/auth/session", "/api/v1/auth/setup"];
+    let inloggningen = ["/api/v1/auth/session", "/api/v1/auth/setup", "/api/v1/auth/recovery", "/api/v1/auth/recovery/password"];
     let ver = json!({"datum": "2025-01-01", "text": "t", "motpart": "m", "rader": []});
     let alla = adresser();
     assert!(alla.len() > 60, "routern lästes inte rätt: {} adresser", alla.len());
@@ -93,6 +94,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
         let body = match adress.rsplit('/').next().unwrap() {
             "commands" => json!({"command": "arsavslut", "payload": {"ar_id": 1}}),
             "users" => anvandare("inkraktare"),
+            "password" => json!({"nuvarande": "x", "nytt": "y"}),
             "companies" => foretaget(1),
             "vouchers" => ver.clone(),
             "proposals" => json!({"motivering": "m", "verifikation": ver}),

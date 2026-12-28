@@ -37,6 +37,7 @@ fn starta(db: &Db, dir: &tempfile::TempDir) -> axum::Router {
         local_mode: true,
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }))
 }
 

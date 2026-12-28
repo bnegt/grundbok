@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
     };
 
     let token = cli.token.unwrap_or_else(start::slumpad_token);
-    let state = start::tillstand(db, store, &token, cli.local, Default::default()).await?;
+    let state = start::tillstand(db, store, if cli.demo { &cli.demo_dir } else { &cli.data_dir }, &token, cli.local, Default::default()).await?;
 
     let app = build_router(state);
     tracing::info!("Grundbok-server lyssnar på http://{}", cli.bind);

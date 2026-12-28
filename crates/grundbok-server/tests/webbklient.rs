@@ -41,6 +41,10 @@ impl Svar {
 
 impl Server {
     async fn ny(local_mode: bool) -> Self {
+        Self::med_namn(if local_mode { &[] } else { &["bok.example.se"] }).await
+    }
+
+    async fn med_namn(servernamn: &[&str]) -> Self {
         let db = Db::connect_memory().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = FileStore::new(dir.path()).unwrap();
@@ -50,7 +54,8 @@ impl Server {
             moduler: ModulRegistry::new(),
             events: EventBus::new(),
             service_token_hash: hash_token(TOKEN),
-            local_mode,
+            local_mode: servernamn.is_empty(),
+            servernamn: servernamn.iter().map(|s| s.to_string()).collect(),
             sessioner: Default::default(),
             avslut: Default::default(),
             aterstallning: Aterstallning::i_katalog(dir.path()),
@@ -403,4 +408,38 @@ async fn pa_en_server_gar_losenord_inte_att_aterstalla_over_natet() {
     assert_eq!(s.hamta(SESSION, "").await.kropp["kan_aterstalla"], json!(false));
     assert_eq!(s.anropa(Method::POST, KOD, &[("origin", HAR)], None).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(std::fs::read_dir(s._dir.path()).unwrap().filter(|f| f.as_ref().unwrap().file_name() == "aterstall-losenord.txt").count(), 0);
+}
+
+#[tokio::test]
+async fn en_server_godtar_bara_sitt_eget_namn_och_krypterat() {
+    let s = Server::ny(false).await;
+    foretag::skapa_anvandare(&s.db, "anna", "Anna", "", "ett-langt-losenord").await.unwrap();
+    let prova = async |host: &str, origin: &str, proto: Option<&str>| {
+        let mut req = Request::builder().method(Method::POST).uri(SESSION).header(header::HOST, host).header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(p) = proto {
+            req = req.header("x-forwarded-proto", p);
+        }
+        let kropp = json!({ "anvandarnamn": "anna", "losenord": "ett-langt-losenord" }).to_string();
+        s.app.clone().oneshot(req.body(Body::from(kropp)).unwrap()).await.unwrap().status()
+    };
+    let https = Some("https");
+    assert_eq!(prova("bok.example.se", "https://bok.example.se", https).await, StatusCode::OK);
+    assert_eq!(prova("BOK.example.se:8443", "https://bok.example.se:8443", None).await, StatusCode::OK);
+    assert_eq!(prova("127.0.0.1:8100", HAR, None).await, StatusCode::OK, "på serverns egen dator");
+    for (host, origin, proto) in [
+        ("bok.example.se", "https://bok.example.se", Some("http")),
+        ("bok.example.se", "http://bok.example.se", https),
+        ("bok.example.se", "https://annan.example.se", https),
+        ("bok.example.se", HAR, https),
+        ("annan.example.se", "https://annan.example.se", https),
+        ("bok.example.se.annan.se", "https://bok.example.se.annan.se", https),
+        ("192.168.1.10:8100", "http://192.168.1.10:8100", None),
+    ] {
+        assert_eq!(prova(host, origin, proto).await, StatusCode::FORBIDDEN, "{host} {origin} {proto:?}");
+    }
+    // Utan inställt namn nås servern inte alls utifrån
+    let lokal = Server::ny(true).await;
+    let svar = lokal.anropa(Method::GET, "/", &[("host", "bok.example.se")], None).await;
+    assert_eq!(svar.status, StatusCode::FORBIDDEN);
 }

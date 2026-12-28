@@ -39,7 +39,8 @@ async function oversikt(s) {
 async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen }) {
   const [{ hinder, kan_stangas }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
   const lank = (sida, text) => el("a", { href: `#/${foretag.id}/${sida}` }, text);
-  const utkast = pdf(foretag, `${bolag ? "k2" : "k1"}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
+  const utkastVag = bolag ? "k2" : foretaget.form === "enskild" ? "k1" : "hb-arsbokslut";
+  const utkast = pdf(foretag, `${utkastVag}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
   return [
     ...(bolag ? [
       el("h2", {}, "Förbered"),
@@ -108,13 +109,16 @@ async function avslutat(s) {
         formular("Spara som PDF", bolag
           ? [falt("Medelantal anställda", "medelantal_anstallda", { type: "number", min: 0, step: 1 },
             "Lämna tomt om bolaget inte haft några lönekostnader under året.")]
-          : [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
-            UPPLYSNINGAR.map(([id, text]) => el("div", { class: "falt" }, el("label", { for: `uppl-${id}` }, text), el("textarea", { id: `uppl-${id}`, name: id, rows: 2 })))],
+          : s.foretaget.form === "enskild"
+            ? [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
+              UPPLYSNINGAR.map(([id, text]) => el("div", { class: "falt" }, el("label", { for: `uppl-${id}` }, text), el("textarea", { id: `uppl-${id}`, name: id, rows: 2 })))]
+            : [],
         async (data) => {
           const anstallda = data.get("medelantal_anstallda")?.trim();
           await utfor(foretag.id, "uppratta_arsbokslut", {
             ar_id: ar.id,
-            ...(bolag ? anstallda && { medelantal_anstallda: Number(anstallda) } : { upplysningar: Object.fromEntries(data) }),
+            ...(bolag ? anstallda && { medelantal_anstallda: Number(anstallda) }
+              : s.foretaget.form === "enskild" ? { upplysningar: Object.fromEntries(data) } : {}),
           });
           igen();
         })),

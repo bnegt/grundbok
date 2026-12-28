@@ -410,8 +410,10 @@ const FILER: &[(&str, &str, &str)] = &[
     ("fakturor.js", JS, include_str!("../../../clients/web/fakturor.js")),
     ("offerter.js", JS, include_str!("../../../clients/web/offerter.js")),
     ("inventarier.js", JS, include_str!("../../../clients/web/inventarier.js")),
+    ("kundimport.js", JS, include_str!("../../../clients/web/kundimport.js")),
     ("kunder.js", JS, include_str!("../../../clients/web/kunder.js")),
     ("foretag.js", JS, include_str!("../../../clients/web/foretag.js")),
+    ("export.js", JS, include_str!("../../../clients/web/export.js")),
     ("mall.js", JS, include_str!("../../../clients/web/mall.js")),
     ("bank.js", JS, include_str!("../../../clients/web/bank.js")),
     ("bankregler.js", JS, include_str!("../../../clients/web/bankregler.js")),
@@ -429,7 +431,7 @@ const FILER: &[(&str, &str, &str)] = &[
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self' blob:; \
 form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-fn fil(typ: &'static str, innehall: &'static str) -> Response {
+fn fil(typ: &'static str, innehall: impl IntoResponse) -> Response {
     let huvuden = [
         (header::CONTENT_TYPE, typ),
         (header::CONTENT_SECURITY_POLICY, CSP),
@@ -441,13 +443,22 @@ fn fil(typ: &'static str, innehall: &'static str) -> Response {
     (huvuden, innehall).into_response()
 }
 
+/// En egen sida med samma skydd som webbklienten.
+pub(crate) fn sida(html: String) -> Response {
+    fil("text/html; charset=utf-8", html)
+}
+
+pub(crate) async fn stilmall() -> Response {
+    webbfil(Path("style.css".into())).await
+}
+
 pub(crate) async fn startsida() -> Response {
     fil("text/html; charset=utf-8", include_str!("../../../clients/web/index.html"))
 }
 
 pub(crate) async fn webbfil(Path(namn): Path<String>) -> Response {
     match FILER.iter().find(|(n, ..)| *n == namn) {
-        Some((_, typ, innehall)) => fil(typ, innehall),
+        Some((_, typ, innehall)) => fil(typ, *innehall),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

@@ -12,11 +12,16 @@ use grundbok_server::{build_router, logg, start};
 #[command(name = "grundbok-server", about = "Fristående bokföringstjänst med OpenAPI 3.1",
     after_help = "Miljövariabler:\n  RUST_LOG  Hur mycket som loggas: error, warn, info (standard), debug eller trace. Loggen skrivs till standard ut.")]
 struct Cli {
-    /// Lokalt läge (binder strikt till 127.0.0.1 med Origin-skydd).
-    #[arg(long, default_value_t = true)]
+    /// Gör ingen skillnad. Lokalt läge gäller alltid utan --server-name.
+    #[arg(long, hide = true)]
     local: bool,
 
-    /// Adress att lyssna på.
+    /// Namnet som andra datorer når servern på genom en proxy med HTTPS, till exempel bokforing.example.se.
+    /// Kan anges flera gånger. Utan det tas bara anrop från den egna datorn emot.
+    #[arg(long, env = "GRUNDBOK_SERVER_NAME", value_delimiter = ',', value_parser = start::tolka_servernamn, conflicts_with = "demo")]
+    server_name: Vec<String>,
+
+    /// Adress att lyssna på. Måste vara på den egna datorn.
     #[arg(long, default_value = "127.0.0.1:8100")]
     bind: SocketAddr,
 
@@ -48,8 +53,11 @@ async fn main() -> Result<()> {
         .with_env_filter(logg::niva(std::env::var("RUST_LOG").ok().as_deref())?)
         .init();
 
-    if cli.local && !cli.bind.ip().is_loopback() {
-        anyhow::bail!("I lokalt läge (--local) får servern endast binda till 127.0.0.1 / ::1");
+    if !cli.bind.ip().is_loopback() {
+        anyhow::bail!(
+            "Grundbok lyssnar bara på den egna datorn (127.0.0.1 eller ::1), eftersom trafiken annars hade varit okrypterad. \
+             Låt en proxy med HTTPS ta emot andra datorer och ange namnet med --server-name. Se manualen."
+        );
     }
 
     // Porten tas först, så att en server som redan är igång inte får sin demo återställd
@@ -61,11 +69,14 @@ async fn main() -> Result<()> {
     };
 
     let token = cli.token.unwrap_or_else(start::slumpad_token);
-    let state = start::tillstand(db, store, if cli.demo { &cli.demo_dir } else { &cli.data_dir }, &token, cli.local, Default::default()).await?;
+    let state = start::tillstand(db, store, if cli.demo { &cli.demo_dir } else { &cli.data_dir }, &token, cli.server_name.clone(), Default::default()).await?;
 
     let app = build_router(state);
     tracing::info!("Grundbok-server lyssnar på http://{}", cli.bind);
     println!("Öppna http://{} i webbläsaren", cli.bind);
+    for namn in &cli.server_name {
+        println!("Andra datorer når servern på https://{namn} genom din proxy");
+    }
     tracing::info!("OpenAPI-dokumentation: http://{}/docs", cli.bind);
     if std::env::var("GRUNDBOK_TOKEN").is_err() {
         println!("Lokal start-token (Authorization: Bearer): {token}");

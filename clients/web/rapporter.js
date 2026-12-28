@@ -124,7 +124,7 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
   // Den första perioden som inte är redovisad, annars den sista
   const vald = perioder.find((p) => p.start === fraga.get("period")) ?? perioder.find((p) => !p.redovisad_id) ?? perioder.at(-1);
   const redovisad = redovisade.find((p) => p.id === vald.redovisad_id);
-  const senasteRedovisad = redovisade.reduce((b, p) => (!b || p.slut > b.slut ? p : b), null);
+  const senasteRedovisad = redovisade.filter((p) => !p.aterkallad).reduce((b, p) => (!b || p.slut > b.slut ? p : b), null);
   const arSenaste = redovisad && senasteRedovisad && redovisad.id === senasteRedovisad.id;
   const varden = redovisad ? JSON.parse(redovisad.rutor)
     : await hamta(`/companies/${foretag.id}/reports/vat?${new URLSearchParams({ fran: vald.start, tom: vald.slut })}`);

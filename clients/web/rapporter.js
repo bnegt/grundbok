@@ -134,6 +134,19 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
     rutor(varden),
     redovisad && el("p", {}, "Perioden är redovisad och låst. ", redovisad.verifikation_id
       && el("a", { href: `#/${foretag.id}/verifikationer/${redovisad.verifikation_id}` }, "Visa verifikationen")),
+    redovisad && (foretaget.orgnr?.trim()
+      ? el("p", {},
+        el("a", {
+          class: "knapp",
+          href: `/api/v1/companies/${foretag.id}/vat-periods/${redovisad.id}/eskd`,
+          download: `momsdeklaration-${vald.start}-${vald.slut}.xml`,
+        }, "Ladda ner eSKD-fil till Skatteverket"),
+        " ",
+        "Filen måste lämnas in och skrivas under i Skatteverkets e-tjänst.")
+      : el("p", { class: "fel" },
+        "Organisationsnummer saknas. Fyll i det under ",
+        el("a", { href: `#/${foretag.id}/foretag` }, "Företaget"),
+        " innan du laddar ner momsfilen.")),
     !redovisad && !vald.passerad && el("p", {}, "Perioden är inte slut än, så siffrorna kan ändras."),
     ...(!redovisad && vald.passerad && farSkriva ? [
       el("p", {}, "När du har kontrollerat rutorna bokför du momsen. Då låses perioden. Deklarationen lämnar du själv hos Skatteverket."),

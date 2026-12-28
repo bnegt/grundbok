@@ -7,7 +7,7 @@ const UPPLYSNINGAR = [["u1", "Upplysning U1"], ["u2", "Upplysning U2"], ["u3", "
 // Skatten räknas ur bokföringen och kan inte ändras här
 const BOKFORD_SKATT = "4.3a";
 
-const PERIOD = { periodisering: ["Periodisering", periodisering] };
+const PERIOD = { periodisering: ["Periodisering", periodisering], sru: ["Filer till Skatteverket", sru] };
 const DELAR_AB = { ...PERIOD, skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], arsredovisning: ["Årsredovisning", arsredovisning], genomgang: ["Genomgång före årsavslutet", genomgang] };
 const DELAR_HB = { ...PERIOD, ink4: ["Inkomstdeklaration 4", ink4] };
 const DELAR = { ab: DELAR_AB, hb: DELAR_HB, kb: DELAR_HB };
@@ -143,6 +143,8 @@ async function avslutat(s) {
       el("h2", {}, "Inkomstdeklaration 4"),
       el("p", {}, el("a", { href: s.till("ink4") }, "Visa blanketten ruta för ruta")),
     ] : []),
+    !bolag && !s.handelsbolag && el("h2", {}, "Bilagan NE till deklarationen"),
+    el("p", {}, el("a", { href: s.till("sru") }, "Ladda ner som filer till Skatteverket")),
   ];
 }
 
@@ -514,6 +516,29 @@ async function ink4(s) {
           [`${d.andel_t}/${d.andel_n}`, tal(Math.max(d.skattemassigt_resultat_kr, 0)), tal(Math.max(-d.skattemassigt_resultat_kr, 0)), tal(d.tillskott_kr), tal(d.uttag_kr)]
             .map((t) => el("td", { class: "tal" }, t))))))),
     el("p", {}, "Överskottet beskattas hos delägarna, inte hos bolaget. Varje delägare tar upp sin del i sin egen deklaration."),
+  ];
+}
+
+async function sru({ foretag, ar, bolag, las }) {
+  const u = await las("sru");
+  const fil = (namn) => el("a", { class: "knapp", href: `/api/v1/companies/${foretag.id}/closing/sru/${namn}?ar_id=${ar.id}`, download: namn }, `Ladda ner ${namn}`);
+  const blanketter = [...new Set(u.blanketter.map((b) => b.typ.split("-")[0]))].join(", ");
+  return [
+    el("p", {}, `Filerna innehåller ${blanketter} för perioden ${u.period}. Grundbok skickar inte in något.`),
+    u.hinder.length > 0 && el("section", { "aria-label": "Det här behöver göras först" },
+      el("h2", {}, "Det här behöver göras först"), el("ul", {}, u.hinder.map((h) => el("li", {}, h))),
+      el("p", {}, el("a", { href: `#/${foretag.id}/foretag` }, "Företaget"))),
+    attKontrollera(u.varningar),
+    el("h2", {}, "Det här följer inte med"),
+    el("p", {}, "Grundbok kan inte räkna ut de här uppgifterna. Fyll i dem som gäller dig hos Skatteverket."),
+    el("ul", {}, u.saknas.map((t) => el("li", {}, t))),
+    u.hinder.length === 0 && [
+      el("h2", {}, "Ladda ner"),
+      el("p", {}, "Skatteverket vill ha båda filerna. Byt inte namn på dem."),
+      el("p", { class: "knappar" }, fil("INFO.SRU"), fil("BLANKETTER.SRU")),
+      el("p", {}, "Lämna dem i Skatteverkets e-tjänst Filöverföring. ", bolag && "Inkomstdeklaration 2 blir då ett utkast som måste skrivas under på Mina sidor. ",
+        "Kontrollera alla belopp där innan du skriver under."),
+    ],
   ];
 }
 

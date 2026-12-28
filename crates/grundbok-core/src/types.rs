@@ -376,8 +376,12 @@ fn ar_svensk_sommartid(utc: DateTime<Utc>) -> bool {
 
 /// Konverterar en UTC-tidpunkt till svenskt lokaldatum (`Europe/Stockholm`, CET/CEST).
 pub fn svenskt_datum(utc: DateTime<Utc>) -> NaiveDate {
+    svensk_tid(utc).date()
+}
+
+fn svensk_tid(utc: DateTime<Utc>) -> chrono::NaiveDateTime {
     let offset_secs = if ar_svensk_sommartid(utc) { 7200 } else { 3600 };
-    (utc + chrono::Duration::seconds(offset_secs)).date_naive()
+    (utc + chrono::Duration::seconds(offset_secs)).naive_utc()
 }
 
 /// Styr klockan (i UTC) för tester. Skicka `None` för att återgå till systemklockan.
@@ -388,13 +392,18 @@ pub fn satt_test_tid(utc: Option<DateTime<Utc>>) {
 
 /// Returnerar dagens datum i svensk tid (`Europe/Stockholm`).
 pub fn idag() -> NaiveDate {
+    nu_i_sverige().date()
+}
+
+/// Datum och klockslag just nu i svensk tid (`Europe/Stockholm`).
+pub fn nu_i_sverige() -> chrono::NaiveDateTime {
     let override_secs = TEST_KLOCKA_UTC_SECS.load(Ordering::SeqCst);
     let nu = if override_secs == i64::MIN {
         Utc::now()
     } else {
         DateTime::from_timestamp(override_secs, 0).unwrap_or_else(Utc::now)
     };
-    svenskt_datum(nu)
+    svensk_tid(nu)
 }
 
 #[cfg(test)]

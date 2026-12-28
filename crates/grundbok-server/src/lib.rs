@@ -357,6 +357,8 @@ fn default_version() -> String {
         ink2_ep,
         ink2_blankett_ep,
         ink4_ep,
+        sru_ep,
+        sru_fil_ep,
         ab_agarskuld_ep,
         avskrivning_ep,
         reskontra_ep,
@@ -1943,6 +1945,44 @@ async fn ink4_ep(
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let ink = ink4::berakna(&state.db, &ar).await?;
     Ok(Json(serde_json::to_value(ink).map_err(Fel::Json)?))
+}
+
+/// Vad SRU-filerna till Skatteverket innehåller, vad som saknas och vad som hindrar nedladdningen.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/sru", responses((status = 200)))]
+async fn sru_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<grundbok_core::sru::SruUnderlag>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(grundbok_core::sru::underlag(&state.db, &ar).await?))
+}
+
+/// `INFO.SRU` eller `BLANKETTER.SRU`. Skatteverket vill ha båda.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/sru/{file}", responses((status = 200)))]
+async fn sru_fil_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, file)): Path<(i64, String)>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    if !matches!(file.as_str(), "INFO.SRU" | "BLANKETTER.SRU") {
+        return Err(Fel::saknas("Filen heter INFO.SRU eller BLANKETTER.SRU").into());
+    }
+    let (info, blanketter) = grundbok_core::sru::filer(&state.db, &ar, grundbok_core::types::nu_i_sverige()).await?;
+    let innehall = if file == "INFO.SRU" { info } else { blanketter };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=ISO-8859-1".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}\"")),
+        ],
+        innehall,
+    )
+        .into_response())
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/depreciation", responses((status = 200)))]
@@ -3723,6 +3763,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
         .route("/api/v1/companies/{company_id}/closing/ink2/form", get(ink2_blankett_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
+        .route("/api/v1/companies/{company_id}/closing/sru", get(sru_ep))
+        .route("/api/v1/companies/{company_id}/closing/sru/{file}", get(sru_fil_ep))
         .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))
         .route("/api/v1/companies/{company_id}/depreciation", get(avskrivning_ep))
         .route("/api/v1/companies/{company_id}/ledger/reconcile", get(reskontra_avstamning_ep))

@@ -684,3 +684,30 @@ async fn direktbokfort_kvitto_i_januari_behaller_bankbetalningen() {
         assert_eq!(saldo_ar(&db, konto, "2026").await, i_2026, "{konto} 2026");
     }
 }
+
+/// Nettoomsättning över 3 miljoner kronor ger varningar för kontantmetoden och K1, och hindrar byte till kontantmetoden.
+#[tokio::test]
+async fn tre_miljoner_gransen_varnar_och_hindrar_byte_till_kontantmetoden() {
+    let (db, ctx) = miljo(Bolagsform::Enskild, Metod::Kontant).await;
+    // Under gränsen: inga varningar
+    let ar = boka(&db, &ctx, dag(2024, 3, 1), &[(1910, 200_000_000), (3004, -200_000_000)]).await;
+    assert!(bokslut::arsavslut_varningar(&db, ctx.id(), ar.id).await.unwrap().is_empty());
+    assert!(arsbokslut::berakna(&db, &ar).await.unwrap().varningar.is_empty());
+
+    // Passerar 3 000 000 kr (3 100 000 kr totalt)
+    boka(&db, &ctx, dag(2024, 6, 1), &[(1910, 110_000_000), (3004, -110_000_000)]).await;
+    let varningar = bokslut::arsavslut_varningar(&db, ctx.id(), ar.id).await.unwrap();
+    assert_eq!(varningar.len(), 2, "{varningar:?}");
+    assert!(varningar.iter().any(|v| v.contains("5 kap. 2")));
+    assert!(varningar.iter().any(|v| v.contains("6 kap. 3")));
+
+    let k1 = arsbokslut::berakna(&db, &ar).await.unwrap();
+    assert!(k1.varningar.iter().any(|v| v.contains("6 kap. 3")), "{:?}", k1.varningar);
+
+    // Avsluta året, byt till fakturametoden och kontrollera att byte tillbaka till kontantmetoden nekas
+    moms::bokfor_period(&db, &ctx, dag(2024, 1, 1), dag(2024, 12, 31)).await.unwrap();
+    bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap();
+    foretag::byt_bokforingsmetod(&db, &ctx, Metod::Faktura).await.unwrap();
+    let fel = foretag::byt_bokforingsmetod(&db, &ctx, Metod::Kontant).await.unwrap_err().to_string();
+    assert!(fel.contains("3 000 000") && fel.contains("5 kap. 2"), "{fel}");
+}

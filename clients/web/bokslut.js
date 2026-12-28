@@ -37,10 +37,12 @@ async function oversikt(s) {
 /* Före årsavslutet */
 
 async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen }) {
-  const [{ hinder, kan_stangas }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
+  const [{ hinder, kan_stangas, varningar = [] }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
   const lank = (sida, text) => el("a", { href: `#/${foretag.id}/${sida}` }, text);
   const utkast = pdf(foretag, `${bolag ? "k2" : "k1"}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
   return [
+    varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" },
+      el("h2", {}, "Kontrollera själv"), el("ul", {}, varningar.map((v) => el("li", {}, v)))),
     ...(bolag ? [
       el("h2", {}, "Förbered"),
       el("dl", {},

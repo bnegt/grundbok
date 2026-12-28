@@ -47,6 +47,8 @@ pub struct ForenklatArsbokslut {
     pub konton: BTreeMap<String, Vec<K1KontoPost>>,
     pub fel: Vec<String>,
     #[serde(default)]
+    pub varningar: Vec<String>,
+    #[serde(default)]
     pub upplysningar: UpplysningarK1,
 }
 
@@ -227,11 +229,22 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<ForenklatArsbokslut> 
 
     konton.retain(|_, v| !v.is_empty());
 
+    let mut varningar = Vec::new();
+    let oms = crate::bokslut::nettoomsattning(db, ar.id).await?;
+    if oms.raw() > crate::bokslut::TRE_MILJONER_ORE {
+        varningar.push(format!(
+            "Årets nettoomsättning ({} kr) överstiger 3 000 000 kr. Förenklat årsbokslut (K1) får bara \
+             upprättas när nettoomsättningen normalt uppgår till högst 3 miljoner kronor (6 kap. 3 § BFL).",
+            oms.kr()
+        ));
+    }
+
     Ok(ForenklatArsbokslut {
         ar: ar.etikett(),
         rutor,
         konton,
         fel,
+        varningar,
         upplysningar: UpplysningarK1::default(),
     })
 }

@@ -4,6 +4,7 @@ import { bokslut } from "./bokslut.js";
 import { el, falt, formular, lista } from "./dom.js";
 import { fakturor } from "./fakturor.js";
 import { foretaget } from "./foretag.js";
+import { forslag } from "./forslag.js";
 import { inventarier } from "./inventarier.js";
 import { kunder } from "./kunder.js";
 import { offerter } from "./offerter.js";
@@ -18,6 +19,7 @@ let visning = 0;
 
 const SIDOR = {
   oversikt: ["Översikt", oversikt],
+  forslag: ["Förslag", forslag],
   verifikationer: ["Verifikationer", verifikationer],
   underlag: ["Kvitton", underlag],
   bank: ["Bank", bank],

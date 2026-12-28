@@ -890,7 +890,7 @@ pub async fn execute_med_filer(
     }
     // Allt kommandot sparar hör till samma rad i händelseloggen
     let ctx = &if dry_run { ctx.for_prov(cmd_name.as_str()) } else { ctx.for_kommando(cmd_name.as_str()) };
-    match kor(db, store, moduler, ctx, cmd, dry_run).await {
+    match Box::pin(kor(db, store, moduler, ctx, cmd, dry_run)).await {
         Ok(result) => Ok(CommandResponse { command: cmd_name, dry_run, handelse_id: ctx.handelse_id(), result }),
         Err(fel) => {
             if !dry_run {
@@ -908,6 +908,8 @@ pub async fn execute_med_filer(
     }
 }
 
+/// Kör kommandot. Funktionen är stor, så anropen läggs på heapen med `Box::pin`. Annars räcker inte trådens
+/// stack (2 MB) i en utvecklingsbyggd server.
 async fn kor(
     db: &Db,
     store: Option<&FileStore>,
@@ -929,9 +931,9 @@ async fn kor(
                 i_last_period: false,
             };
             if dry_run {
-                serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
+                serde_json::to_value(Box::pin(tjanst::provkor(db, ctx, &indata)).await?)?
             } else {
-                let ver = tjanst::bokfor_med_underlag(db, ctx, &indata, &underlag_ids).await?;
+                let ver = Box::pin(tjanst::bokfor_med_underlag(db, ctx, &indata, &underlag_ids)).await?;
                 moduler
                     .publicera(
                         db,
@@ -946,31 +948,31 @@ async fn kor(
             }
         }
         Command::KopplaUnderlag { verifikation_id, underlag_id } => {
-            let kid = underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id).await?;
+            let kid = Box::pin(underlag::koppla_till_verifikation(db, ctx, verifikation_id, underlag_id)).await?;
             json!({ "koppling_id": kid, "verifikation_id": verifikation_id, "underlag_id": underlag_id })
         }
         Command::LasAvUnderlag { underlag_id } => {
             let store = store.ok_or_else(|| Fel::regel("las_av_underlag kräver tillgång till fillagringen"))?;
-            serde_json::to_value(avlasning::las_av(db, store, ctx, underlag_id).await?)?
+            serde_json::to_value(Box::pin(avlasning::las_av(db, store, ctx, underlag_id)).await?)?
         }
         Command::SparaUnderlagUppgifter { underlag_id, uppgifter } => {
-            serde_json::to_value(underlag::spara_uppgifter(db, ctx, underlag_id, &uppgifter).await?)?
+            serde_json::to_value(Box::pin(underlag::spara_uppgifter(db, ctx, underlag_id, &uppgifter)).await?)?
         }
         Command::MarkeraBilaga { underlag_id, beskrivning } => {
-            serde_json::to_value(underlag::markera_bilaga(db, ctx, underlag_id, beskrivning.as_deref()).await?)?
+            serde_json::to_value(Box::pin(underlag::markera_bilaga(db, ctx, underlag_id, beskrivning.as_deref())).await?)?
         }
         Command::TaBortUnderlag { underlag_id } => {
             let store = store.ok_or_else(|| Fel::regel("ta_bort_underlag kräver tillgång till fillagringen"))?;
-            underlag::ta_bort(db, store, ctx, underlag_id).await?;
+            Box::pin(underlag::ta_bort(db, store, ctx, underlag_id)).await?;
             json!({ "borttaget_underlag_id": underlag_id })
         }
         Command::KompletteraKvitto { underlag_id, verifikation_id, datum } => {
             if dry_run {
                 serde_json::to_value(
-                    underlag::provkor_komplettera(db, ctx, underlag_id, verifikation_id, datum).await?,
+                    Box::pin(underlag::provkor_komplettera(db, ctx, underlag_id, verifikation_id, datum)).await?,
                 )?
             } else {
-                let k = underlag::komplettera(db, ctx, underlag_id, verifikation_id, datum).await?;
+                let k = Box::pin(underlag::komplettera(db, ctx, underlag_id, verifikation_id, datum)).await?;
                 if let Some(ver) = &k.ny {
                     moduler
                         .publicera(
@@ -1017,11 +1019,11 @@ async fn kor(
             };
             if dry_run {
                 serde_json::to_value(
-                    underlag::provkor_bokfor_kvitto(db, ctx, underlag_id, &k)
+                    Box::pin(underlag::provkor_bokfor_kvitto(db, ctx, underlag_id, &k))
                     .await?,
                 )?
             } else {
-                let ver = underlag::bokfor_kvitto(db, ctx, underlag_id, &k)
+                let ver = Box::pin(underlag::bokfor_kvitto(db, ctx, underlag_id, &k))
                 .await?;
                 moduler
                     .publicera(
@@ -1038,10 +1040,10 @@ async fn kor(
         }
         Command::RattaVerifikation { verifikation_id, datum, nya_rader, text } => {
             if dry_run {
-                let (vandning, ny) = tjanst::provkor_ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
+                let (vandning, ny) = Box::pin(tjanst::provkor_ratta(db, ctx, verifikation_id, datum, nya_rader, text)).await?;
                 json!({ "vandning": vandning, "ny": ny })
             } else {
-                let (vandning, ny) = tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text).await?;
+                let (vandning, ny) = Box::pin(tjanst::ratta(db, ctx, verifikation_id, datum, nya_rader, text)).await?;
                 json!({ "vandning": vandning, "ny": ny })
             }
         }
@@ -1056,7 +1058,7 @@ async fn kor(
             momsregnr,
             referens,
         } => {
-            let k = faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr).await?;
+            let k = Box::pin(faktura::skapa_kund(db, ctx, &namn, &adress, &ort, &orgnr)).await?;
             let k = if !postnr.is_empty()
                 || !epost.is_empty()
                 || !land.is_empty()
@@ -1083,27 +1085,27 @@ async fn kor(
             serde_json::to_value(k)?
         }
         Command::UppdateraKund { kund_id, andring } => {
-            serde_json::to_value(faktura::uppdatera_kund(db, ctx, kund_id, &andring).await?)?
+            serde_json::to_value(Box::pin(faktura::uppdatera_kund(db, ctx, kund_id, &andring)).await?)?
         }
         Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader, texter } => {
-            let f = faktura::skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, &rader, &texter).await?;
+            let f = Box::pin(faktura::skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, &rader, &texter)).await?;
             serde_json::to_value(f)?
         }
         Command::UppdateraFakturaUtkast { faktura_id, andring } => {
-            serde_json::to_value(faktura::uppdatera_utkast(db, ctx, faktura_id, &andring).await?)?
+            serde_json::to_value(Box::pin(faktura::uppdatera_utkast(db, ctx, faktura_id, &andring)).await?)?
         }
         Command::TaBortFakturaUtkast { faktura_id } => {
-            faktura::ta_bort_utkast(db, ctx, faktura_id).await?;
+            Box::pin(faktura::ta_bort_utkast(db, ctx, faktura_id)).await?;
             json!({ "borttagen": faktura_id })
         }
         Command::UtfardaFaktura { faktura_id, datum } => {
-            let u = faktura::utfarda_med_verifikation(db, ctx, faktura_id, datum).await?;
-            fakturasvar(db, ctx, moduler, u, datum, dry_run).await?
+            let u = Box::pin(faktura::utfarda_med_verifikation(db, ctx, faktura_id, datum)).await?;
+            Box::pin(fakturasvar(db, ctx, moduler, u, datum, dry_run)).await?
         }
         Command::KrediteraFaktura { faktura_id, datum, rader, meddelande } => {
             let u =
-                faktura::kreditera_med_verifikation(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande).await?;
-            fakturasvar(db, ctx, moduler, u, datum, dry_run).await?
+                Box::pin(faktura::kreditera_med_verifikation(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande)).await?;
+            Box::pin(fakturasvar(db, ctx, moduler, u, datum, dry_run)).await?
         }
         Command::BetalaKundfaktura { faktura_id, datum, belopp, bankkonto, bankrad_id, slutbetalning } => {
             let ver = betalning::betala_kundfaktura(
@@ -1117,11 +1119,11 @@ async fn kor(
                 slutbetalning,
             )
             .await?;
-            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+            Box::pin(verifikationssvar(db, ctx, ver, datum, dry_run)).await?
         }
         Command::BokforKundforlust { faktura_id, datum, belopp, anledning } => {
-            let ver = betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning).await?;
-            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+            let ver = Box::pin(betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning)).await?;
+            Box::pin(verifikationssvar(db, ctx, ver, datum, dry_run)).await?
         }
         Command::BetalaLeverantorsfaktura {
             underlag_id,
@@ -1147,44 +1149,44 @@ async fn kor(
                 kostnadskonto,
             )
             .await?;
-            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+            Box::pin(verifikationssvar(db, ctx, ver, datum, dry_run)).await?
         }
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader, texter } => {
             let ny = dokument::NyttDokument { slag, kund_id, datum: Some(datum), giltig_till: None, rader, texter };
-            let dok = dokument::skapa_numrerat(db, ctx, &ny, datum, giltig_dagar).await?;
+            let dok = Box::pin(dokument::skapa_numrerat(db, ctx, &ny, datum, giltig_dagar)).await?;
             let rader = ny.rader.into_iter().map(|r| HandelseArtikelRad {
                 extern_artikel_ref: r.extern_artikel_ref,
                 stock_location: String::new(),
                 antal_tusendelar: r.antal_tusendelar,
             });
-            publicera_dokument(db, moduler, ctx, &dok, rader.collect()).await;
+            Box::pin(publicera_dokument(db, moduler, ctx, &dok, rader.collect())).await;
             serde_json::to_value(dok)?
         }
         Command::SkapaDokumentUtkast { dokument } => {
-            serde_json::to_value(dokument::skapa_utkast(db, ctx, &dokument).await?)?
+            serde_json::to_value(Box::pin(dokument::skapa_utkast(db, ctx, &dokument)).await?)?
         }
         Command::UppdateraDokumentUtkast { dokument_id, andring } => {
-            serde_json::to_value(dokument::uppdatera_utkast(db, ctx, dokument_id, &andring).await?)?
+            serde_json::to_value(Box::pin(dokument::uppdatera_utkast(db, ctx, dokument_id, &andring)).await?)?
         }
         Command::TaBortDokumentUtkast { dokument_id } => {
-            dokument::ta_bort_utkast(db, ctx, dokument_id).await?;
+            Box::pin(dokument::ta_bort_utkast(db, ctx, dokument_id)).await?;
             json!({ "borttaget_dokument_id": dokument_id })
         }
         Command::UtfardaDokument { dokument_id, datum } => {
-            let (dok, rader) = dokument::utfarda(db, ctx, dokument_id, datum).await?;
+            let (dok, rader) = Box::pin(dokument::utfarda(db, ctx, dokument_id, datum)).await?;
             let rader = rader.into_iter().map(|r| HandelseArtikelRad {
                 extern_artikel_ref: r.extern_artikel_ref,
                 stock_location: r.stock_location,
                 antal_tusendelar: r.antal_tusendelar,
             });
-            publicera_dokument(db, moduler, ctx, &dok, rader.collect()).await;
+            Box::pin(publicera_dokument(db, moduler, ctx, &dok, rader.collect())).await;
             serde_json::to_value(dok)?
         }
         Command::SvaraPaOffert { dokument_id, svar } => {
-            serde_json::to_value(dokument::svara_pa_offert(db, ctx, dokument_id, &svar).await?)?
+            serde_json::to_value(Box::pin(dokument::svara_pa_offert(db, ctx, dokument_id, &svar)).await?)?
         }
         Command::KopieraDokument { dokument_id } => {
-            serde_json::to_value(dokument::kopiera(db, ctx, dokument_id).await?)?
+            serde_json::to_value(Box::pin(dokument::kopiera(db, ctx, dokument_id)).await?)?
         }
         Command::GorFoljesedel { dokument_id, faktura_id } => {
             let kalla = match (dokument_id, faktura_id) {
@@ -1192,142 +1194,142 @@ async fn kor(
                 (None, Some(id)) => dokument::Kalla::Faktura(id),
                 _ => return Err(Fel::regel("Ange antingen dokument_id eller faktura_id")),
             };
-            serde_json::to_value(dokument::gor_foljesedel(db, ctx, kalla).await?)?
+            serde_json::to_value(Box::pin(dokument::gor_foljesedel(db, ctx, kalla)).await?)?
         }
         Command::GorFakturaAvDokument { dokument_id, betalningsvillkor } => {
-            serde_json::to_value(dokument::till_faktura(db, ctx, dokument_id, betalningsvillkor).await?)?
+            serde_json::to_value(Box::pin(dokument::till_faktura(db, ctx, dokument_id, betalningsvillkor)).await?)?
         }
         Command::BokforBankrad { bankrad_id, motkonto, text, motpart } => {
-            let ver = bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?;
+            let ver = Box::pin(bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart)).await?;
             let datum = NaiveDate::parse_from_str(&ver.verifikation.datum, "%Y-%m-%d")
                 .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
-            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+            Box::pin(verifikationssvar(db, ctx, ver, datum, dry_run)).await?
         }
         Command::KopplaBankrad { bankrad_id, verifikation_id } => {
-            serde_json::to_value(bank::koppla_bankrad(db, ctx, bankrad_id, verifikation_id).await?)?
+            serde_json::to_value(Box::pin(bank::koppla_bankrad(db, ctx, bankrad_id, verifikation_id)).await?)?
         }
         Command::IgnoreraBankrad { bankrad_id } => {
-            serde_json::to_value(bank::ignorera_bankrad(db, ctx, bankrad_id).await?)?
+            serde_json::to_value(Box::pin(bank::ignorera_bankrad(db, ctx, bankrad_id)).await?)?
         }
         Command::AterstallBankrad { bankrad_id } => {
-            serde_json::to_value(bank::aterstall_bankrad(db, ctx, bankrad_id).await?)?
+            serde_json::to_value(Box::pin(bank::aterstall_bankrad(db, ctx, bankrad_id)).await?)?
         }
         Command::AngraBankimport { import_id } => {
-            let antal = bank::angra_bankimport(db, ctx, import_id).await?;
+            let antal = Box::pin(bank::angra_bankimport(db, ctx, import_id)).await?;
             json!({ "import_id": import_id, "borttagna_rader": antal })
         }
         Command::SkapaBankregel { innehaller, riktning, konto, namn, motpart, ore } => {
             serde_json::to_value(
-                bank::skapa_regel(db, ctx, &innehaller, &riktning, konto, &namn, &motpart, ore).await?,
+                Box::pin(bank::skapa_regel(db, ctx, &innehaller, &riktning, konto, &namn, &motpart, ore)).await?,
             )?
         }
         Command::AndraBankregel { regel_id, innehaller, riktning, konto, namn, motpart, ore } => {
             serde_json::to_value(
-                bank::andra_regel(db, ctx, regel_id, &innehaller, &riktning, konto, &namn, &motpart, ore).await?,
+                Box::pin(bank::andra_regel(db, ctx, regel_id, &innehaller, &riktning, konto, &namn, &motpart, ore)).await?,
             )?
         }
         Command::TaBortBankregel { regel_id } => {
-            bank::ta_bort_regel(db, ctx, regel_id).await?;
+            Box::pin(bank::ta_bort_regel(db, ctx, regel_id)).await?;
             json!({ "borttagen": regel_id })
         }
         Command::SkapaAvstamning { ar_id, konto, datum, bank_ore, bokfort_ore, forklaring } => {
             serde_json::to_value(
-                bank::skapa_avstamning(db, ctx, ar_id, konto, datum, bank_ore, bokfort_ore, &forklaring).await?,
+                Box::pin(bank::skapa_avstamning(db, ctx, ar_id, konto, datum, bank_ore, bokfort_ore, &forklaring)).await?,
             )?
         }
         Command::SkapaInventarie { namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning, avskrivet_ore } => {
             serde_json::to_value(
-                inventarier::skapa_aldre_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning, avskrivet_ore).await?,
+                Box::pin(inventarier::skapa_aldre_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning, avskrivet_ore)).await?,
             )?
         }
         Command::UppdateraInventarie { inventarie_id, andring } => {
-            serde_json::to_value(inventarier::uppdatera_inventarie(db, ctx, inventarie_id, &andring).await?)?
+            serde_json::to_value(Box::pin(inventarier::uppdatera_inventarie(db, ctx, inventarie_id, &andring)).await?)?
         }
         Command::TaBortInventarie { inventarie_id } => {
-            inventarier::ta_bort_inventarie(db, ctx, inventarie_id).await?;
+            Box::pin(inventarier::ta_bort_inventarie(db, ctx, inventarie_id)).await?;
             json!({ "borttaget_inventarie_id": inventarie_id })
         }
         Command::ValjUtanAvskrivning { ar_id, utan } => {
-            serde_json::to_value(inventarier::valj_utan_avskrivning(db, ctx, ar_id, utan).await?)?
+            serde_json::to_value(Box::pin(inventarier::valj_utan_avskrivning(db, ctx, ar_id, utan)).await?)?
         }
         Command::AngraAvskrivning { ar_id } => {
-            let ver = inventarier::angra_avskrivning(db, ctx, ar_id).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ver = Box::pin(inventarier::angra_avskrivning(db, ctx, ar_id)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::AvyttraInventarie { inventarie_id, avyttring } => {
             if dry_run {
-                serde_json::to_value(inventarier::provkor_avyttra(db, ctx, inventarie_id, &avyttring).await?)?
+                serde_json::to_value(Box::pin(inventarier::provkor_avyttra(db, ctx, inventarie_id, &avyttring)).await?)?
             } else {
-                let (inv, ver) = inventarier::avyttra(db, ctx, inventarie_id, &avyttring).await?;
+                let (inv, ver) = Box::pin(inventarier::avyttra(db, ctx, inventarie_id, &avyttring)).await?;
                 json!({ "inventarie": inv, "verifikation": ver })
             }
         }
         Command::AngraAvyttring { inventarie_id } => {
-            serde_json::to_value(inventarier::angra_avyttring(db, ctx, inventarie_id).await?)?
+            serde_json::to_value(Box::pin(inventarier::angra_avyttring(db, ctx, inventarie_id)).await?)?
         }
         Command::BokforAvskrivningEf { ar_id, metod, manader } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::BokforAvskrivningPlanenlig { ar_id, med_overavskrivning } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = planenlig::bokfor_ar(db, ctx, &ar, med_overavskrivning).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(planenlig::bokfor_ar(db, ctx, &ar, med_overavskrivning)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::Arsavslut { ar_id } => {
             // Utan resultat stängs året utan verifikation
-            match bokslut::arsavslut(db, ctx, ar_id).await? {
-                Some(ver) => versvar(db, ctx, ver, dry_run).await?,
+            match Box::pin(bokslut::arsavslut(db, ctx, ar_id)).await? {
+                Some(ver) => Box::pin(versvar(db, ctx, ver, dry_run)).await?,
                 None => Value::Null,
             }
         }
         Command::UpprattaArsbokslut { ar_id, upplysningar } => {
             let store = store.ok_or_else(|| Fel::regel("uppratta_arsbokslut kräver tillgång till fillagringen"))?;
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
             serde_json::to_value(
-                crate::arsbokslut::uppratta(db, store, ctx, &ar, upplysningar.as_ref()).await?,
+                Box::pin(crate::arsbokslut::uppratta(db, store, ctx, &ar, upplysningar.as_ref())).await?,
             )?
         }
         Command::UndertecknaArsbokslut { arsbokslut_id, underlag_id } => {
             serde_json::to_value(
-                crate::arsbokslut::koppla_undertecknat(db, ctx, arsbokslut_id, underlag_id).await?,
+                Box::pin(crate::arsbokslut::koppla_undertecknat(db, ctx, arsbokslut_id, underlag_id)).await?,
             )?
         }
         Command::SparaSystemdokumentation { text } => {
-            serde_json::to_value(bokslut::spara_dokumentation(db, ctx, &text).await?)?
+            serde_json::to_value(Box::pin(bokslut::spara_dokumentation(db, ctx, &text)).await?)?
         }
         Command::BokforBokslutsfordringar { ar_id } => {
             if dry_run {
-                serde_json::to_value(bokslut::provkor_bokslutsfordringar(db, ctx, ar_id).await?)?
+                serde_json::to_value(Box::pin(bokslut::provkor_bokslutsfordringar(db, ctx, ar_id)).await?)?
             } else {
-                serde_json::to_value(bokslut::bokfor_bokslutsfordringar(db, ctx, ar_id).await?)?
+                serde_json::to_value(Box::pin(bokslut::bokfor_bokslutsfordringar(db, ctx, ar_id)).await?)?
             }
         }
         Command::BokforMomsperiod { start, slut } => {
             if dry_run {
-                serde_json::to_value(moms::provkor_bokfor(db, ctx, start, slut).await?)?
+                serde_json::to_value(Box::pin(moms::provkor_bokfor(db, ctx, start, slut)).await?)?
             } else {
-                serde_json::to_value(moms::bokfor_period(db, ctx, start, slut).await?)?
+                serde_json::to_value(Box::pin(moms::bokfor_period(db, ctx, start, slut)).await?)?
             }
         }
         Command::AterkallaMomsperiod { momsperiod_id, datum } => {
             if dry_run {
-                serde_json::to_value(moms::provkor_aterkalla(db, ctx, momsperiod_id, datum).await?)?
+                serde_json::to_value(Box::pin(moms::provkor_aterkalla(db, ctx, momsperiod_id, datum)).await?)?
             } else {
-                serde_json::to_value(moms::aterkalla_period(db, ctx, momsperiod_id, datum).await?)?
+                serde_json::to_value(Box::pin(moms::aterkalla_period(db, ctx, momsperiod_id, datum)).await?)?
             }
         }
         Command::SattIngaendeBalans { ar_id, rader } => {
             let poster: Vec<(u16, Ore)> = rader.into_iter().map(|r| (r.konto, r.ore)).collect();
             if dry_run {
-                serde_json::to_value(foretag::provkor_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+                serde_json::to_value(Box::pin(foretag::provkor_ingaende_balans(db, ctx, ar_id, &poster)).await?)?
             } else {
-                serde_json::to_value(foretag::satt_ingaende_balans(db, ctx, ar_id, &poster).await?)?
+                serde_json::to_value(Box::pin(foretag::satt_ingaende_balans(db, ctx, ar_id, &poster)).await?)?
             }
         }
         Command::ImporteraSie4 { innehall } => {
-            let antal = sie::importera(db, ctx, &innehall).await?;
+            let antal = Box::pin(sie::importera(db, ctx, &innehall)).await?;
             json!({ "importerade": antal })
         }
         Command::ForeslaVerifikation { motivering, datum, text, motpart, hanvisning, kalla, rader } => {
@@ -1342,23 +1344,23 @@ async fn kor(
                 i_last_period: false,
             };
             if dry_run {
-                serde_json::to_value(tjanst::provkor(db, ctx, &indata).await?)?
+                serde_json::to_value(Box::pin(tjanst::provkor(db, ctx, &indata)).await?)?
             } else {
-                serde_json::to_value(forslag::foresla_ny_verifikation(db, ctx, &indata, &motivering).await?)?
+                serde_json::to_value(Box::pin(forslag::foresla_ny_verifikation(db, ctx, &indata, &motivering)).await?)?
             }
         }
         Command::ForeslaBokforing { motivering, kommando } => {
             if dry_run {
-                serde_json::to_value(forslag::provkor(db, ctx, *kommando).await?)?
+                serde_json::to_value(Box::pin(forslag::provkor(db, ctx, *kommando)).await?)?
             } else {
-                serde_json::to_value(forslag::foresla(db, ctx, *kommando, &motivering).await?)?
+                serde_json::to_value(Box::pin(forslag::foresla(db, ctx, *kommando, &motivering)).await?)?
             }
         }
         Command::TaTillbakaForslag { forslag_id } => {
-            serde_json::to_value(forslag::ta_tillbaka(db, ctx, forslag_id).await?)?
+            serde_json::to_value(Box::pin(forslag::ta_tillbaka(db, ctx, forslag_id)).await?)?
         }
         Command::GodkannForslag { forslag_id, svar } => {
-            let g = forslag::godkann(db, ctx, forslag_id, &svar).await?;
+            let g = Box::pin(forslag::godkann(db, ctx, forslag_id, &svar)).await?;
             for ver in &g.verifikationer {
                 let handelse =
                     DomanHandelse::VerifikationSkapad { verifikation_id: ver.verifikation.id, nr: ver.nr.clone() };
@@ -1367,102 +1369,102 @@ async fn kor(
             serde_json::to_value(g)?
         }
         Command::AvslaForslag { forslag_id, svar } => {
-            forslag::avsla(db, ctx, forslag_id, &svar).await?;
+            Box::pin(forslag::avsla(db, ctx, forslag_id, &svar)).await?;
             json!({ "status": "avslaget" })
         }
         Command::AbBokforBolagsskatt { ar_id, skatt } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = ab::bokfor_bolagsskatt(db, ctx, &ar, skatt).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(ab::bokfor_bolagsskatt(db, ctx, &ar, skatt)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::AbTaBortBolagsskatt { ar_id } => {
             let mut vandningar = Vec::new();
-            for ver in ab_bokslut::ta_bort_bolagsskatt(db, ctx, ar_id).await? {
-                vandningar.push(versvar(db, ctx, ver, dry_run).await?);
+            for ver in Box::pin(ab_bokslut::ta_bort_bolagsskatt(db, ctx, ar_id)).await? {
+                vandningar.push(Box::pin(versvar(db, ctx, ver, dry_run)).await?);
             }
             json!({ "vandningar": vandningar })
         }
         Command::AbSparaSkattejusteringar { ar_id, justeringar } => {
-            serde_json::to_value(ab_bokslut::spara_justeringar(db, ctx, ar_id, &justeringar).await?)?
+            serde_json::to_value(Box::pin(ab_bokslut::spara_justeringar(db, ctx, ar_id, &justeringar)).await?)?
         }
         Command::AbSparaGenomgang { ar_id, klara } => {
-            serde_json::to_value(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara).await?)?
+            serde_json::to_value(Box::pin(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara)).await?)?
         }
         Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::AbAterforPeriodiseringsfond { ar_id, belopp, konto } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp, konto).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp, konto)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning, ordforande, justerare } => {
             let ver =
-                ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning, &ordforande, &justerare)
+                Box::pin(ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning, &ordforande, &justerare))
                     .await?;
-            versvar(db, ctx, ver, dry_run).await?
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::AbBokforAgarskuld { datum, person_id, namn, slag, motkonto, belopp, text } => {
-            let (ver, post) = ab::bokfor_agarskuld(db, ctx, datum, person_id, &namn, &slag, motkonto, belopp, &text).await?;
+            let (ver, post) = Box::pin(ab::bokfor_agarskuld(db, ctx, datum, person_id, &namn, &slag, motkonto, belopp, &text)).await?;
             json!({ "verifikation": ver, "agarskuld": post })
         }
         Command::AbAvraknaFskatt { ar_id } => {
-            let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            let ver = ab::avrakna_fskatt(db, ctx, &ar).await?;
-            versvar(db, ctx, ver, dry_run).await?
+            let ar = Box::pin(hamta_ar(db, ctx.id(), ar_id)).await?;
+            let ver = Box::pin(ab::avrakna_fskatt(db, ctx, &ar)).await?;
+            Box::pin(versvar(db, ctx, ver, dry_run)).await?
         }
         Command::LaggTillDelagare { plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n } => {
             let d = if let Some(r) = roll {
-                foretag::lagg_till_kb_delagare(db, ctx, plats, &namn, &slag, &r, insats_ore, &nr, andel_t, andel_n).await?
+                Box::pin(foretag::lagg_till_kb_delagare(db, ctx, plats, &namn, &slag, &r, insats_ore, &nr, andel_t, andel_n)).await?
             } else {
-                foretag::lagg_till_delagare(db, ctx, plats, &namn, &slag, &nr, andel_t, andel_n).await?
+                Box::pin(foretag::lagg_till_delagare(db, ctx, plats, &namn, &slag, &nr, andel_t, andel_n)).await?
             };
             serde_json::to_value(d)?
         }
         Command::UppdateraDelagare { delagare_id, andring } => {
-            serde_json::to_value(delagare::uppdatera(db, ctx, delagare_id, &andring).await?)?
+            serde_json::to_value(Box::pin(delagare::uppdatera(db, ctx, delagare_id, &andring)).await?)?
         }
         Command::TaBortDelagare { delagare_id } => {
-            delagare::ta_bort(db, ctx, delagare_id).await?;
+            Box::pin(delagare::ta_bort(db, ctx, delagare_id)).await?;
             json!({ "borttagen_delagare_id": delagare_id })
         }
         Command::BekraftaResultatfordelning { ar_id, delar } => {
-            serde_json::to_value(delagare::bekrafta_fordelning(db, ctx, ar_id, delar.as_deref()).await?)?
+            serde_json::to_value(Box::pin(delagare::bekrafta_fordelning(db, ctx, ar_id, delar.as_deref())).await?)?
         }
         Command::RegistreraWebhook { url, handelser, hemlighet } => {
-            serde_json::to_value(webhooks::skapa(db, ctx, &url, &handelser, &hemlighet).await?)?
+            serde_json::to_value(Box::pin(webhooks::skapa(db, ctx, &url, &handelser, &hemlighet)).await?)?
         }
         Command::RegistreraExternModul { namn, version, beskrivning, bas_url } => {
             serde_json::to_value(
-                modul::registrera_extern(db, ctx, &namn, &version, &beskrivning, &bas_url).await?,
+                Box::pin(modul::registrera_extern(db, ctx, &namn, &version, &beskrivning, &bas_url)).await?,
             )?
         }
         Command::ValjAiLeverantor { leverantor, modell } => {
-            ai_providers::valj_leverantor(db, ctx, &leverantor, &modell).await?;
+            Box::pin(ai_providers::valj_leverantor(db, ctx, &leverantor, &modell)).await?;
             json!({ "leverantor": leverantor, "modell": modell })
         }
-        Command::AngraHandelse { handelse_id } => angra::angra(db, ctx, handelse_id, dry_run).await?,
+        Command::AngraHandelse { handelse_id } => Box::pin(angra::angra(db, ctx, handelse_id, dry_run)).await?,
         Command::UppdateraForetag { andring } => {
-            serde_json::to_value(foretag::uppdatera_foretag(db, ctx, &andring).await?)?
+            serde_json::to_value(Box::pin(foretag::uppdatera_foretag(db, ctx, &andring)).await?)?
         }
         Command::BytBokforingsmetod { metod } => {
             let m = crate::types::Metod::parse(&metod)?;
-            serde_json::to_value(foretag::byt_bokforingsmetod(db, ctx, m).await?)?
+            serde_json::to_value(Box::pin(foretag::byt_bokforingsmetod(db, ctx, m)).await?)?
         }
         Command::BytMomsperiod { momsperiod } => {
-            serde_json::to_value(foretag::byt_momsperiod(db, ctx, &momsperiod).await?)?
+            serde_json::to_value(Box::pin(foretag::byt_momsperiod(db, ctx, &momsperiod)).await?)?
         }
         Command::BytBolagsform { form } => {
             let form = crate::types::Bolagsform::parse(&form)?;
-            serde_json::to_value(foretag::byt_bolagsform(db, ctx, form).await?)?
+            serde_json::to_value(Box::pin(foretag::byt_bolagsform(db, ctx, form)).await?)?
         }
         Command::SattForstaRakenskapsar { start, slut } => {
-            serde_json::to_value(foretag::satt_forsta_rakenskapsar(db, ctx, start, slut).await?)?
+            serde_json::to_value(Box::pin(foretag::satt_forsta_rakenskapsar(db, ctx, start, slut)).await?)?
         }
         Command::SattNastaNummer { slag, nummer } => {
-            serde_json::to_value(foretag::satt_nasta_nummer(db, ctx, &slag, nummer).await?)?
+            serde_json::to_value(Box::pin(foretag::satt_nasta_nummer(db, ctx, &slag, nummer)).await?)?
         }
         Command::SparaKontoval { konto, namn, kategori, momskod, aktiv } => {
             serde_json::to_value(
@@ -1479,18 +1481,18 @@ async fn kor(
             )?
         }
         Command::LaggTillBankkonto { konto, kontonr } => {
-            serde_json::to_value(foretag::lagg_till_bankkonto(db, ctx, konto, &kontonr).await?)?
+            serde_json::to_value(Box::pin(foretag::lagg_till_bankkonto(db, ctx, konto, &kontonr)).await?)?
         }
         Command::TaBortBankkonto { konto } => {
-            foretag::ta_bort_bankkonto(db, ctx, konto).await?;
+            Box::pin(foretag::ta_bort_bankkonto(db, ctx, konto)).await?;
             json!({ "borttagen": konto })
         }
         Command::UppdateraMall { andring } => {
             if let Some(store) = store {
-                andring.tillampa(&foretag::hamta_mall(db, ctx.id()).await?)?;
+                andring.tillampa(&Box::pin(foretag::hamta_mall(db, ctx.id())).await?)?;
                 crate::mall::kontrollera_filer(store, &andring)?;
             }
-            serde_json::to_value(foretag::uppdatera_mall(db, ctx, &andring).await?)?
+            serde_json::to_value(Box::pin(foretag::uppdatera_mall(db, ctx, &andring)).await?)?
         }
     };
 

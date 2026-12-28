@@ -851,7 +851,7 @@ impl Command {
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Momsperioden är redan vänd i bokföringen. Bokför den igen i stället."), beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Kommando, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
-            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("De importerade verifikationerna är bokförda. Rätta dem en och en."), beskrivning: "Importera verifikationer från SIE 4-fil" },
+            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("De importerade verifikationerna är bokförda. Rätta dem en och en."), beskrivning: "Importera verifikationer från SIE 4-fil" },
             CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, angra: Angra::Aterstall, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
             CommandSpec { command: "foresla_bokforing", kravd_ratt: "forslag", stoder_dry_run: true, angra: Angra::Nej("Den som lämnade förslaget kan ta tillbaka det med ta_tillbaka_forslag."), beskrivning: "Lämna ett kommando som förslag: bokfor_verifikation, bokfor_underlag, spara_underlag_uppgifter, komplettera_kvitto, bokfor_bankrad, koppla_bankrad, betala_kundfaktura, betala_leverantorsfaktura eller ratta_verifikation" },
             CommandSpec { command: "ta_tillbaka_forslag", kravd_ratt: "forslag", stoder_dry_run: false, angra: Angra::Nej("Lämna ett nytt förslag i stället."), beskrivning: "Ta tillbaka ett eget väntande förslag" },
@@ -1457,8 +1457,12 @@ async fn kor(
             }
         }
         Command::ImporteraSie4 { innehall } => {
-            let antal = Box::pin(sie::importera(db, ctx, &innehall)).await?;
-            json!({ "importerade": antal })
+            if dry_run {
+                serde_json::to_value(Box::pin(sie::granska_import(db, ctx, &innehall)).await?)?
+            } else {
+                let antal = Box::pin(sie::importera(db, ctx, &innehall)).await?;
+                json!({ "importerade": antal })
+            }
         }
         Command::ForeslaVerifikation { motivering, datum, text, motpart, hanvisning, kalla, rader } => {
             let indata = NyVerifikation {

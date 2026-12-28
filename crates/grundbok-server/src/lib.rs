@@ -2864,6 +2864,30 @@ async fn skapa_plugin_session_ep(
     }))
 }
 
+#[derive(Deserialize)]
+struct SieAvkodaReq {
+    #[serde(default)]
+    base64: String,
+}
+
+async fn granska_sie4_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<SieAvkodaReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.base64.trim())
+        .map_err(|_| Fel::regel("Ogiltig base64-kodad SIE-fil"))?;
+    let innehall = grundbok_core::sie::avkoda_sie_bytes(&bytes);
+    let granskning = grundbok_core::sie::granska_import(&state.db, &ctx, &innehall).await?;
+    Ok(Json(serde_json::json!({
+        "innehall": innehall,
+        "granskning": granskning,
+    })))
+}
+
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/webhooks", request_body = SkapaWebhookReq, responses((status = 201)))]
 async fn skapa_webhook_ep(
     State(state): State<Arc<AppState>>,
@@ -3417,6 +3441,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
+        .route("/api/v1/companies/{company_id}/reports/sie4/preview", post(granska_sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
         .route("/api/v1/companies/{company_id}/bank/missing-receipts", get(bankkop_utan_kvitto_ep))

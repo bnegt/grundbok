@@ -108,3 +108,11 @@ input[type=color] { padding: .2rem; }
 .plugin-ram { width: 100%; min-height: 75vh; border: 1px solid var(--kant, #d0d7de); border-radius: 6px; background: #fff; }
 .plugin-kort { border: 1px solid var(--kant, #d0d7de); border-radius: 6px; padding: 1rem; margin-bottom: 1rem; }
 .plugin-kort .knapprad { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+
+/* Tre belopp får inte plats bredvid kontonamnet på en smal skärm, så namnet får en egen rad */
+@media (max-width: 40rem) {
+  .jamfor tr { display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid var(--kant); }
+  .jamfor th, .jamfor td { border-bottom: 0; }
+  .jamfor th:not(.tal) { grid-column: 1 / -1; padding-bottom: 0; }
+  .jamfor thead td { display: none; }
+}

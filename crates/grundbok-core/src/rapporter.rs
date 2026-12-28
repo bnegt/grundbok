@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
@@ -15,6 +15,38 @@ pub struct RapportRad {
     pub konto: u16,
     pub namn: String,
     pub ore: Ore,
+    /// Beloppet förra räkenskapsåret. Finns bara i en rapport med jämförelse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foregaende: Option<Ore>,
+}
+
+/// Året som en rapport jämförs med.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Jamforelsear {
+    pub id: i64,
+    pub ar: String,
+    pub start: String,
+    pub slut: String,
+    /// Åren är inte lika långa, så beloppen går inte att jämföra rakt av
+    pub annan_langd: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultatJamforelse {
+    #[serde(flatten)]
+    pub ar: Jamforelsear,
+    pub summa_intakter: Ore,
+    pub summa_kostnader: Ore,
+    pub resultat: Ore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalansJamforelse {
+    #[serde(flatten)]
+    pub ar: Jamforelsear,
+    pub summa_tillgangar: Ore,
+    pub summa_ek_skulder: Ore,
+    pub beraknat_resultat: Ore,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +58,8 @@ pub struct ResultatRapport {
     pub summa_kostnader: Ore,
     /// Vinst är positivt i rapporten (intäkter minus kostnader).
     pub resultat: Ore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foregaende: Option<ResultatJamforelse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +70,8 @@ pub struct BalansRapport {
     pub summa_tillgangar: Ore,
     pub summa_ek_skulder: Ore,
     pub beraknat_resultat: Ore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foregaende: Option<BalansJamforelse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,9 +144,9 @@ pub async fn resultatrapport(db: &Db, ar: &Rakenskapsar) -> Result<ResultatRappo
         let namn = konton.get(&k).map(|c| c.namn.clone()).unwrap_or_default();
         if k < 4000 || (8300..=8399).contains(&k) {
             // Intäkter är kredit (negativa) i bokföringen → visa som positiva i rapporten
-            intakter.push(RapportRad { konto: k, namn, ore: -ore });
+            intakter.push(RapportRad { konto: k, namn, ore: -ore, foregaende: None });
         } else {
-            kostnader.push(RapportRad { konto: k, namn, ore });
+            kostnader.push(RapportRad { konto: k, namn, ore, foregaende: None });
         }
     }
     let summa_intakter: Ore = intakter.iter().map(|r| r.ore).sum();
@@ -122,6 +158,7 @@ pub async fn resultatrapport(db: &Db, ar: &Rakenskapsar) -> Result<ResultatRappo
         summa_intakter,
         summa_kostnader,
         resultat: summa_intakter - summa_kostnader,
+        foregaende: None,
     })
 }
 
@@ -136,9 +173,9 @@ pub async fn balansrapport(db: &Db, ar: &Rakenskapsar) -> Result<BalansRapport> 
     for (k, ore) in ub {
         let namn = konton.get(&k).map(|c| c.namn.clone()).unwrap_or_default();
         if k < 2000 {
-            tillgangar.push(RapportRad { konto: k, namn, ore });
+            tillgangar.push(RapportRad { konto: k, namn, ore, foregaende: None });
         } else {
-            ek_skulder.push(RapportRad { konto: k, namn, ore: -ore });
+            ek_skulder.push(RapportRad { konto: k, namn, ore: -ore, foregaende: None });
         }
     }
     let summa_tillgangar: Ore = tillgangar.iter().map(|r| r.ore).sum();
@@ -150,7 +187,69 @@ pub async fn balansrapport(db: &Db, ar: &Rakenskapsar) -> Result<BalansRapport> 
         summa_tillgangar,
         summa_ek_skulder,
         beraknat_resultat: -res,
+        foregaende: None,
     })
+}
+
+/// Längden i hela månader och dagar, så att ett skottår är lika långt som ett vanligt år.
+fn langd(ar: &Rakenskapsar) -> Result<(i32, i64)> {
+    let (start, efter) = (ar.start_date()?, ar.slut_date()? + chrono::Duration::days(1));
+    let manader = (efter.year() - start.year()) * 12 + efter.month() as i32 - start.month() as i32;
+    Ok((manader, i64::from(efter.day()) - i64::from(start.day())))
+}
+
+fn jamforelsear(ar: &Rakenskapsar, fore: &Rakenskapsar) -> Result<Jamforelsear> {
+    Ok(Jamforelsear {
+        id: fore.id,
+        ar: fore.etikett(),
+        start: fore.start.clone(),
+        slut: fore.slut.clone(),
+        annan_langd: langd(ar)? != langd(fore)?,
+    })
+}
+
+/// Lägger förra årets belopp på raderna. Konton som bara finns förra året får en egen rad med noll i år.
+fn jamfor(rader: &mut Vec<RapportRad>, fore: Vec<RapportRad>) {
+    let mut fore: BTreeMap<u16, RapportRad> = fore.into_iter().map(|r| (r.konto, r)).collect();
+    for r in rader.iter_mut() {
+        r.foregaende = Some(fore.remove(&r.konto).map_or(Ore::ZERO, |f| f.ore));
+    }
+    rader.extend(fore.into_values().map(|f| RapportRad { ore: Ore::ZERO, foregaende: Some(f.ore), ..f }));
+    rader.sort_by_key(|r| r.konto);
+}
+
+/// Resultaträkning med förra räkenskapsåret bredvid. Finns inget tidigare år är den som [`resultatrapport`].
+pub async fn resultatrapport_jamford(db: &Db, ar: &Rakenskapsar) -> Result<ResultatRapport> {
+    let mut r = resultatrapport(db, ar).await?;
+    if let Some(fore) = tjanst::foregaende_ar(db, ar).await? {
+        let f = resultatrapport(db, &fore).await?;
+        jamfor(&mut r.intakter, f.intakter);
+        jamfor(&mut r.kostnader, f.kostnader);
+        r.foregaende = Some(ResultatJamforelse {
+            ar: jamforelsear(ar, &fore)?,
+            summa_intakter: f.summa_intakter,
+            summa_kostnader: f.summa_kostnader,
+            resultat: f.resultat,
+        });
+    }
+    Ok(r)
+}
+
+/// Balansräkning med förra räkenskapsåret bredvid. Finns inget tidigare år är den som [`balansrapport`].
+pub async fn balansrapport_jamford(db: &Db, ar: &Rakenskapsar) -> Result<BalansRapport> {
+    let mut b = balansrapport(db, ar).await?;
+    if let Some(fore) = tjanst::foregaende_ar(db, ar).await? {
+        let f = balansrapport(db, &fore).await?;
+        jamfor(&mut b.tillgangar, f.tillgangar);
+        jamfor(&mut b.eget_kapital_och_skulder, f.eget_kapital_och_skulder);
+        b.foregaende = Some(BalansJamforelse {
+            ar: jamforelsear(ar, &fore)?,
+            summa_tillgangar: f.summa_tillgangar,
+            summa_ek_skulder: f.summa_ek_skulder,
+            beraknat_resultat: f.beraknat_resultat,
+        });
+    }
+    Ok(b)
 }
 
 /// Huvudbok för ett räkenskapsår (valfritt filtrerat på ett specifikt konto).

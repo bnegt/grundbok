@@ -56,30 +56,49 @@ export async function rapporter(sida) {
 
 const belopp = (ore) => el("td", { class: "tal" }, kr(ore));
 
-function grupp(rubrik, rader, summatext, summa, till) {
+/* Beloppet i år och, om det finns ett år att jämföra med, förra årets belopp och skillnaden. */
+const kolumner = (ore, fore) => [belopp(ore), fore !== undefined && [belopp(fore), belopp(ore - fore)]];
+
+function grupp(rubrik, rader, summatext, summa, fore, summaFore, till) {
+  // Ett konto som bara har belopp förra året länkar till det året
+  const lank = (r) => till("huvudbok", { konto: r.konto, ...(fore && r.ore === 0 && r.foregaende !== 0 && { ar: fore.id }) });
   return el("tbody", {},
-    el("tr", { class: "grupp" }, el("th", { scope: "colgroup", colspan: 2 }, rubrik)),
-    rader.map((r) => el("tr", {}, el("th", { scope: "row" },
-      el("a", { href: till("huvudbok", { konto: r.konto }) }, `${r.konto} ${r.namn}`)), belopp(r.ore))),
-    el("tr", { class: "summa" }, el("th", { scope: "row" }, summatext), belopp(summa)));
+    el("tr", { class: "grupp" }, el("th", { scope: "colgroup", colspan: fore ? 4 : 2 }, rubrik)),
+    rader.map((r) => el("tr", {}, el("th", { scope: "row" }, el("a", { href: lank(r) }, `${r.konto} ${r.namn}`)), kolumner(r.ore, r.foregaende))),
+    el("tr", { class: "summa" }, el("th", { scope: "row" }, summatext), kolumner(summa, summaFore)));
 }
 
-const slutrad = (text, ore) => el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, text), belopp(ore)));
+const slutrad = (text, ore, fore) => el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, text), kolumner(ore, fore)));
+
+/* Tabellen, med årtal över kolumnerna när rapporten jämförs med förra året. */
+const jamforelse = (rapport, ...delar) => {
+  const fore = rapport.foregaende;
+  return [
+    fore?.annan_langd && el("p", { class: "obs" }, `Åren är olika långa. Förra räkenskapsåret var ${fore.start} – ${fore.slut}.`),
+    el("div", { class: "rulla" }, el("table", { class: fore && "jamfor" },
+      fore && el("thead", {}, el("tr", {}, el("td", {}), [rapport.ar, fore.ar, "Skillnad"].map((t) => el("th", { scope: "col", class: "tal" }, t)))),
+      ...delar)),
+  ];
+};
 
 async function resultat({ foretag, ar, till }) {
-  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}`);
-  return [el("div", { class: "rulla" }, el("table", {},
-    grupp("Intäkter", r.intakter, "Summa intäkter", r.summa_intakter, till),
-    grupp("Kostnader", r.kostnader, "Summa kostnader", r.summa_kostnader, till),
-    slutrad("Resultat", r.resultat)))];
+  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}&jamfor=true`);
+  const f = r.foregaende;
+  return jamforelse(r,
+    grupp("Intäkter", r.intakter, "Summa intäkter", r.summa_intakter, f, f?.summa_intakter, till),
+    grupp("Kostnader", r.kostnader, "Summa kostnader", r.summa_kostnader, f, f?.summa_kostnader, till),
+    slutrad("Resultat", r.resultat, f?.resultat));
 }
 
 async function balans({ foretag, ar, till }) {
-  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}`);
-  return [el("div", { class: "rulla" }, el("table", {},
-    grupp("Tillgångar", b.tillgangar, "Summa tillgångar", b.summa_tillgangar, till),
-    grupp("Eget kapital och skulder", b.eget_kapital_och_skulder, "Summa eget kapital och skulder", b.summa_ek_skulder, till),
-    b.beraknat_resultat !== 0 && slutrad("Årets resultat, inte bokfört på eget kapital än", b.beraknat_resultat)))];
+  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}&jamfor=true`);
+  const f = b.foregaende;
+  // Efter årsavslutet ligger resultatet redan på eget kapital
+  const inteBokfort = (x) => x && x.summa_tillgangar - x.summa_ek_skulder;
+  return jamforelse(b,
+    grupp("Tillgångar", b.tillgangar, "Summa tillgångar", b.summa_tillgangar, f, f?.summa_tillgangar, till),
+    grupp("Eget kapital och skulder", b.eget_kapital_och_skulder, "Summa eget kapital och skulder", b.summa_ek_skulder, f, f?.summa_ek_skulder, till),
+    Boolean(inteBokfort(b) || inteBokfort(f)) && slutrad("Årets resultat, inte bokfört på eget kapital än", inteBokfort(b), inteBokfort(f)));
 }
 
 async function grundbok({ foretag, ar }) {

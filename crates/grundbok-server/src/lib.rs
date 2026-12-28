@@ -3,6 +3,7 @@
 pub mod events;
 pub mod logg;
 pub mod losenord;
+mod medlemmar;
 pub mod skrivbord;
 pub mod start;
 pub mod webb;
@@ -19,7 +20,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::NaiveDate;
 use events::{EventBus, LiveEvent};
@@ -274,6 +275,10 @@ fn default_version() -> String {
         webb::forsta_start_ep,
         webb::avsluta_ep,
         losenord::byt_losenord_ep,
+        medlemmar::lista_ep,
+        medlemmar::lagg_till_ep,
+        medlemmar::andra_ep,
+        medlemmar::ta_bort_ep,
         losenord::begar_kod_ep,
         losenord::aterstall_losenord_ep,
         skapa_foretag_ep,
@@ -361,6 +366,8 @@ fn default_version() -> String {
         webb::LoggaInReq,
         webb::ForstaStartReq,
         losenord::BytLosenordReq,
+        medlemmar::NyMedlemReq,
+        medlemmar::RollReq,
         losenord::AterstallningSvar,
         losenord::AterstallLosenordReq,
     ))
@@ -438,7 +445,7 @@ async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> 
     let row: Option<(i64, i64, String, String)> = sqlx::query_as(
         "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter \
          FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id \
-         WHERE k.nyckel_hash = ? AND k.aktiv = 1",
+         WHERE k.nyckel_hash = ? AND k.aktiv = 1 AND u.aktiv = 1",
     )
     .bind(&token_hash)
     .fetch_optional(state.db.pool())
@@ -2673,6 +2680,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve",
             post(godkann_forslag_ep),
         )
+        .route("/api/v1/companies/{company_id}/members", get(medlemmar::lista_ep).post(medlemmar::lagg_till_ep))
+        .route("/api/v1/companies/{company_id}/members/{user_id}", put(medlemmar::andra_ep).delete(medlemmar::ta_bort_ep))
         .route("/api/v1/companies/{company_id}/customers", get(lista_kunder_ep))
         .route("/api/v1/companies/{company_id}/customers/{customer_id}", get(hamta_kund_ep))
         .route("/api/v1/companies/{company_id}/invoices", get(lista_fakturor_ep))

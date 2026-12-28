@@ -404,3 +404,77 @@ async fn pa_en_server_gar_losenord_inte_att_aterstalla_over_natet() {
     assert_eq!(s.anropa(Method::POST, KOD, &[("origin", HAR)], None).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(std::fs::read_dir(s._dir.path()).unwrap().filter(|f| f.as_ref().unwrap().file_name() == "aterstall-losenord.txt").count(), 0);
 }
+
+#[tokio::test]
+async fn administratoren_valjer_vilka_som_har_tillgang() {
+    let s = Server::ny(true).await;
+    let anna_c = s.skicka(SETUP, "", anna()).await.cookie();
+    let ett = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let tva = s.skicka("/api/v1/companies", &anna_c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let bas = format!("/api/v1/companies/{ett}");
+    let medlemmar = format!("{bas}/members");
+    let med = async |metod: Method, adress: &str, c: &str, kropp: Option<Value>| {
+        s.anropa(metod, adress, &[("origin", HAR), ("cookie", c)], kropp).await
+    };
+
+    // Någon som inte finns skapas bara om man ber om det
+    let befintlig = json!({ "anvandarnamn": "bo", "roll": "las" });
+    assert_eq!(s.skicka(&medlemmar, &anna_c, befintlig.clone()).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.skicka(&medlemmar, &anna_c, json!({ "anvandarnamn": "bo", "roll": "kung", "ny": true })).await.status, StatusCode::BAD_REQUEST);
+    let svar = s.skicka(&medlemmar, &anna_c, json!({ "anvandarnamn": "bo", "namn": "Bo", "roll": "las", "ny": true })).await;
+    assert_eq!(svar.status, StatusCode::CREATED, "{}", svar.kropp);
+    let (bo, losenord) = (svar.kropp["anvandare_id"].as_i64().unwrap(), svar.kropp["losenord"].as_str().unwrap());
+    for ny in [true, false] {
+        let igen = json!({ "anvandarnamn": "bo", "roll": "admin", "ny": ny });
+        assert_eq!(s.skicka(&medlemmar, &anna_c, igen).await.status, StatusCode::CONFLICT, "ny={ny}");
+    }
+    let bos = format!("{medlemmar}/{bo}");
+
+    // Bara läsa, bara i det ena företaget
+    let bo_c = s.logga_in("bo", losenord).await.cookie();
+    let ver = format!("{bas}/vouchers");
+    assert_eq!(s.hamta(&bas, &bo_c).await.status, StatusCode::OK);
+    assert_eq!(s.hamta(&format!("/api/v1/companies/{tva}"), &bo_c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.skicka(&ver, &bo_c, verifikation()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.hamta(&medlemmar, &bo_c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(med(Method::PUT, &bos, &bo_c, Some(json!({ "roll": "admin" }))).await.status, StatusCode::UNAUTHORIZED);
+
+    // Gäller direkt i den session som redan är öppen
+    assert_eq!(med(Method::PUT, &bos, &anna_c, Some(json!({ "roll": "skriv" }))).await.kropp["roll"], "skriv");
+    assert_eq!(s.skicka(&ver, &bo_c, verifikation()).await.status, StatusCode::CREATED);
+    assert_eq!(s.hamta(&medlemmar, &bo_c).await.status, StatusCode::UNAUTHORIZED);
+
+    // En nyckel får aldrig ge mer än användaren har kvar
+    let ctx = ForetagCtx::new(ett, Actor::new(bo, "bo", "test"));
+    let (_, las) = foretag::skapa_api_nyckel(&s.db, &ctx, "läs", &["las".into()]).await.unwrap();
+    let (_, skriv) = foretag::skapa_api_nyckel(&s.db, &ctx, "skriv", &["skriv".into()]).await.unwrap();
+    let nyckel = async |n: &str| s.anropa(Method::GET, &bas, &[("authorization", &format!("Bearer {n}"))], None).await.status;
+    med(Method::PUT, &bos, &anna_c, Some(json!({ "roll": "las" }))).await;
+    assert_eq!((nyckel(&las).await, nyckel(&skriv).await), (StatusCode::OK, StatusCode::UNAUTHORIZED));
+
+    // Den sista administratören går inte att ta bort eller nedgradera
+    let annas = format!("{medlemmar}/1");
+    assert_eq!(med(Method::DELETE, &annas, &anna_c, None).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(med(Method::PUT, &annas, &anna_c, Some(json!({ "roll": "las" }))).await.status, StatusCode::BAD_REQUEST);
+    let lista = s.hamta(&medlemmar, &anna_c).await.kropp;
+    assert_eq!(lista, json!([
+        { "anvandare_id": 1, "anvandarnamn": "anna", "namn": "Anna", "roll": "admin", "du": true },
+        { "anvandare_id": bo, "anvandarnamn": "bo", "namn": "Bo", "roll": "las", "du": false },
+    ]));
+
+    assert_eq!(med(Method::DELETE, &bos, &anna_c, None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(med(Method::DELETE, &bos, &anna_c, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(s.hamta(&bas, &bo_c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(nyckel(&las).await, StatusCode::UNAUTHORIZED);
+    // Användaren finns kvar och kan läggas till igen
+    assert_eq!(s.hamta(SESSION, &bo_c).await.kropp["foretag"], json!([]));
+    let svar = s.skicka(&medlemmar, &anna_c, befintlig).await;
+    assert_eq!((svar.status, svar.kropp.get("losenord")), (StatusCode::CREATED, None));
+
+    let logg: Vec<String> = sqlx::query_scalar("SELECT kommando FROM handelse WHERE foretag_id = ? AND kommando LIKE '%anvandare%' ORDER BY id")
+        .bind(ett).fetch_all(s.db.pool()).await.unwrap();
+    assert_eq!(logg, ["lagg_till_anvandare", "andra_anvandares_tillgang", "andra_anvandares_tillgang", "ta_bort_anvandares_tillgang", "lagg_till_anvandare"]);
+    let hemligt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM andring WHERE falt LIKE '%argon2%' OR falt LIKE '%' || ? || '%'")
+        .bind(losenord).fetch_one(s.db.pool()).await.unwrap();
+    assert_eq!(hemligt.0, 0);
+}

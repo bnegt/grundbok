@@ -86,6 +86,7 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
+- Under **Företaget → Användare** väljer en administratör vilka som har tillgång till företaget och om de får läsa, lämna förslag, bokföra eller administrera. En ny användare får ett lösenord som bara visas en gång, och byter det sedan själv. Tar du bort någon finns användaren kvar i loggen, men kommer inte åt företaget. Användarens API-nycklar för företaget slutar också gälla.
 - Klicka på ditt namn uppe till höger för att byta lösenord. Då loggas du ut i andra webbläsare.
 - Har du glömt lösenordet väljer du **Glömt lösenordet?** vid inloggningen. Grundbok sparar en engångskod i filen `aterstall-losenord.txt` i datakatalogen, och med den väljer du ett nytt. Koden gäller i 15 minuter.
 
@@ -254,6 +255,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/bank/reconciliations?ar_id=...` | Årets avstämningar av bankkonton. `skapa_avstamning` kan provköras och visar då `bokfort_ore`, det bokförda saldot |
 | `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF. En faktura som flyttats hit från ett annat program visas som originalet |
+| `GET`, `POST /api/v1/companies/{id}/members` | Användare med tillgång till företaget, och lägg till en (`anvandarnamn`, `roll`: `las`, `forslag`, `skriv` eller `admin`, `ny`, `namn`). En ny användares lösenord står bara i svaret. Kräver `admin` |
+| `PUT`, `DELETE /api/v1/companies/{id}/members/{användar-id}` | Ändra `roll`, eller ta bort tillgången. Kräver `admin` |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
 | `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF. Utan `/pdf` ges raderna med `netto_ore` och `summor` |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |

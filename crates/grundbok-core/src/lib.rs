@@ -32,6 +32,7 @@ pub mod k2_ab;
 pub mod kontoplan;
 pub mod loggning;
 pub mod mall;
+pub mod medlemmar;
 pub mod modul;
 pub mod moms;
 pub mod oversikt;

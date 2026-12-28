@@ -173,11 +173,6 @@ async fn spara_anvandare(
     losenord: &str,
     bara_forsta: bool,
 ) -> Result<i64> {
-    let uname = anvandarnamn.trim();
-    if uname.is_empty() {
-        return Err(Fel::regel("Ange ett användarnamn"));
-    }
-    let hash = hash_password(losenord)?;
     let mut tx = db.begin_handelse_utan_foretag(foretag_id, actor, "skapa_anvandare").await?;
     if bara_forsta {
         let (finns,): (bool,) =
@@ -186,6 +181,23 @@ async fn spara_anvandare(
             return Err(Fel::konflikt("Det finns redan en användare. Logga in i stället."));
         }
     }
+    let id = infoga_anvandare(&mut tx, anvandarnamn, namn, epost, losenord).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(crate) async fn infoga_anvandare(
+    conn: &mut sqlx::SqliteConnection,
+    anvandarnamn: &str,
+    namn: &str,
+    epost: &str,
+    losenord: &str,
+) -> Result<i64> {
+    let uname = anvandarnamn.trim();
+    if uname.is_empty() {
+        return Err(Fel::regel("Ange ett användarnamn"));
+    }
+    let hash = hash_password(losenord)?;
     let res = sqlx::query(
         "INSERT INTO anvandare (anvandarnamn, namn, epost, losenord_hash, aktiv) VALUES (?, ?, ?, ?, 1)",
     )
@@ -193,7 +205,7 @@ async fn spara_anvandare(
     .bind(namn.trim())
     .bind(epost.trim())
     .bind(hash)
-    .execute(&mut *tx)
+    .execute(conn)
     .await
     .map_err(|e| {
         if e.to_string().contains("UNIQUE") {
@@ -202,9 +214,7 @@ async fn spara_anvandare(
             Fel::Databas(e)
         }
     })?;
-    let id = res.last_insert_rowid();
-    tx.commit().await?;
-    Ok(id)
+    Ok(res.last_insert_rowid())
 }
 
 /// Byter `actor`s eget lösenord. Det nuvarande måste stämma.

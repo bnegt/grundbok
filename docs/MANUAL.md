@@ -81,7 +81,7 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
 - Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
-- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
+- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms. Resultat- och balansräkningen jämförs med förra året om det finns i Grundbok. Under **Rapporter** laddar du också ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
 - Under **Offerter** skriver du offerter och följesedlar, utfärdar dem, laddar ner PDF, registrerar kundens svar, kopierar och gör en följesedel eller faktura av en offert.
 - Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
@@ -260,8 +260,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/receipts/{rid}/download` | Ladda ner SHA-256-verifierat underlag direkt från Grundbok |
 | `GET /api/v1/companies/{id}/vouchers/{vid}/attachments` | Lista alla kopplade underlag/bilagor för en verifikation |
 | `GET /api/v1/companies/{id}/overview` | Nyckeltalskort och månadsöversikt inkl. moms |
-| `GET /api/v1/companies/{id}/reports/income-statement` | Resultaträkning |
-| `GET /api/v1/companies/{id}/reports/balance-sheet` | Balansräkning |
+| `GET /api/v1/companies/{id}/reports/income-statement` | Resultaträkning. Med `jamfor=true` följer förra räkenskapsåret med i `foregaende`, per konto och för summorna |
+| `GET /api/v1/companies/{id}/reports/balance-sheet` | Balansräkning. `jamfor=true` fungerar som för resultaträkningen |
 | `GET /api/v1/companies/{id}/reports/general-ledger?konto=...` | Huvudbok för alla konton eller ett |
 | `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |

@@ -39,7 +39,8 @@ async function oversikt(s) {
 async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen }) {
   const [{ hinder, kan_stangas, varningar = [] }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
   const lank = (sida, text) => el("a", { href: `#/${foretag.id}/${sida}` }, text);
-  const utkast = pdf(foretag, `${bolag ? "k2" : "k1"}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
+  const utkastVag = bolag ? "k2" : foretaget.form === "enskild" ? "k1" : "hb-arsbokslut";
+  const utkast = pdf(foretag, `${utkastVag}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
   return [
     varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" },
       el("h2", {}, "Kontrollera själv"), el("ul", {}, varningar.map((v) => el("li", {}, v)))),
@@ -107,10 +108,10 @@ async function avslutat(s) {
         igen();
       }),
       el("details", { open: sparade.length === 0 }, el("summary", {}, sparade.length > 0 ? "Gör en ny version" : `Skapa ${namn}`),
-        formular("Spara som PDF", bolag ? [] : [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
+        formular("Spara som PDF", s.foretaget.form !== "enskild" ? [] : [el("p", {}, "Fyll i de upplysningar som behövs. Tomma fält kommer inte med."),
           UPPLYSNINGAR.map(([id, text]) => el("div", { class: "falt" }, el("label", { for: `uppl-${id}` }, text), el("textarea", { id: `uppl-${id}`, name: id, rows: 2 })))],
         async (data) => {
-          await utfor(foretag.id, "uppratta_arsbokslut", { ar_id: ar.id, ...(!bolag && { upplysningar: Object.fromEntries(data) }) });
+          await utfor(foretag.id, "uppratta_arsbokslut", { ar_id: ar.id, ...(s.foretaget.form === "enskild" && { upplysningar: Object.fromEntries(data) }) });
           igen();
         })),
     ] : []),

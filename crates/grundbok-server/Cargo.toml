@@ -19,6 +19,7 @@ grundbok-mod-lager = { path = "../grundbok-mod-lager", optional = true }
 hex.workspace = true
 http.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -711,3 +711,53 @@ async fn tre_miljoner_gransen_varnar_och_hindrar_byte_till_kontantmetoden() {
     let fel = foretag::byt_bokforingsmetod(&db, &ctx, Metod::Kontant).await.unwrap_err().to_string();
     assert!(fel.contains("3 000 000") && fel.contains("5 kap. 2"), "{fel}");
 }
+
+/// HB/KB får inte skapa K1 förenklat årsbokslut (6 kap. 3 § BFL), och HB/KB med juridisk person som delägare
+/// kräver årsredovisning (6 kap. 1 § 2 p. BFL).
+#[tokio::test]
+async fn hb_och_kb_arsbokslut_foljer_bfl_6_kap() {
+    let (db, ctx) = miljo(Bolagsform::Hb, Metod::Faktura).await;
+    foretag::lagg_till_delagare(&db, &ctx, 1, "Anna", "person", "", 1, 2).await.unwrap();
+    foretag::lagg_till_delagare(&db, &ctx, 2, "Bo", "person", "", 1, 2).await.unwrap();
+    // Inkludera 2150 (överavskrivning), som K1 förbjuder men HB/KB får använda i vanligt årsbokslut
+    let ar = boka(&db, &ctx, dag(2024, 3, 1), &[(1910, 50_000), (3004, -50_000)]).await;
+    boka(&db, &ctx, dag(2024, 12, 31), &[(8850, 10_000), (2150, -10_000)]).await;
+    moms::bokfor_period(&db, &ctx, dag(2024, 1, 1), dag(2024, 12, 31)).await.unwrap();
+    grundbok_core::delagare::bekrafta_fordelning(&db, &ctx, ar.id, None).await.unwrap();
+    bokslut::arsavslut(&db, &ctx, ar.id).await.unwrap();
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar.id).fetch_one(db.pool()).await.unwrap();
+
+    // K1 nekas för HB
+    assert!(arsbokslut::berakna(&db, &ar).await.unwrap_err().to_string().contains("enskild firma"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    // K1-upplysningar U1–U4 nekas för HB
+    let u = UpplysningarK1 { u1: "Test".into(), ..Default::default() };
+    assert!(arsbokslut::uppratta(&db, &store, &ctx, &ar, Some(&u)).await.is_err());
+
+    // Vanligt HB-årsbokslut enligt 6 kap. 4 § BFL fungerar (inkl. 2150) och skapar PDF
+    let sparat = arsbokslut::uppratta(&db, &store, &ctx, &ar, None).await.unwrap();
+    assert_eq!(sparat.slag, "arsbokslut");
+    let pdf = String::from_utf8_lossy(&store.read_verified(&sparat.pdf, Some(&sparat.pdf_sha256)).unwrap()).into_owned();
+    assert!(pdf.starts_with("%PDF-1.4"));
+    assert!(pdf.contains("6 kap. 4") && pdf.contains("Anna") && pdf.contains("Bo"));
+
+    // KB med juridisk person som delägare kräver årsredovisning (6 kap. 1 § BFL)
+    let (db_kb, ctx_kb) = miljo(Bolagsform::Kb, Metod::Faktura).await;
+    foretag::lagg_till_kb_delagare(&db_kb, &ctx_kb, 1, "Moder AB", "foretag", "komplementar", Ore::ZERO, "", 1, 2)
+        .await
+        .unwrap();
+    foretag::lagg_till_kb_delagare(&db_kb, &ctx_kb, 2, "Anna", "person", "kommanditdelagare", Ore(10_000), "", 1, 2)
+        .await
+        .unwrap();
+    let ar_kb = boka(&db_kb, &ctx_kb, dag(2024, 3, 1), &[(1910, 20_000), (3004, -20_000)]).await;
+    moms::bokfor_period(&db_kb, &ctx_kb, dag(2024, 1, 1), dag(2024, 12, 31)).await.unwrap();
+    grundbok_core::delagare::bekrafta_fordelning(&db_kb, &ctx_kb, ar_kb.id, None).await.unwrap();
+    bokslut::arsavslut(&db_kb, &ctx_kb, ar_kb.id).await.unwrap();
+    let ar_kb: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar_kb.id).fetch_one(db_kb.pool()).await.unwrap();
+    let fel = arsbokslut::uppratta(&db_kb, &store, &ctx_kb, &ar_kb, None).await.unwrap_err().to_string();
+    assert!(fel.contains("årsredovisning") && fel.contains("6 kap. 1"), "{fel}");
+}

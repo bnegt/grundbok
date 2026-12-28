@@ -35,6 +35,7 @@ fn starta(db: &Db, dir: &tempfile::TempDir) -> axum::Router {
         events: EventBus::new(),
         service_token_hash: hash_token(TJANST),
         local_mode: true,
+        servernamn: Vec::new(),
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),

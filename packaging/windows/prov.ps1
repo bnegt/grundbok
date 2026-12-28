@@ -16,7 +16,8 @@ $bytes = [IO.File]::ReadAllBytes("$app\grundbok.exe")
 $pe = [BitConverter]::ToInt32($bytes, 0x3c)
 if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'grundbok.exe öppnar ett konsolfönster' }
 
-$program = Start-Process "$app\grundbok.exe" -PassThru
+# Första starten frågar annars i webbläsaren var man ska arbeta. Valet sparas till de andra starterna.
+$program = Start-Process "$app\grundbok.exe" '--lokal' -PassThru
 $null = $program.Handle  # behövs för att läsa ExitCode efteråt
 foreach ($i in 1..60) {
   try { $null = Invoke-RestMethod "$bas/api/v1/auth/session"; break } catch { if ($i -eq 60) { throw }; Start-Sleep 1 }

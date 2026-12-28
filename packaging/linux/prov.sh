@@ -47,4 +47,36 @@ vanta 'curl -s "$bas" > /dev/null'
 if "$program" --port $port 2> /dev/null; then fel "startade på en upptagen port"; fi
 grep -q "annat program använder port $port" "$data/fel.html" || fel "felsidan saknas"
 vanta '[ "$(tail -n 1 "$prov/oppnat")" = "$data/fel.html" ]'
+kill $annan; wait $annan 2>/dev/null || true; annan=
+
+# Första starten utan bokföring frågar var man ska arbeta. Servern här är ett eget Grundbok på samma dator.
+export HOME="$prov/hem2"
+mkdir "$HOME"
+val="$HOME/.local/share/grundbok/anslutning.json"
+sist() { tail -n 1 "$prov/oppnat"; }
+"$program" --port $port --data-dir "$prov/server" & annan=$!
+vanta '[ "$(sist)" = "$bas/" ]'
+"$program" & pid=$!
+vanta '[ "$(sist)" != "$bas/" ]'
+sida=$(sist)
+curl -s "$sida" | grep -q "Var ska du arbeta?" || fel "frågan visas inte"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "${sida%/*/}/")" = 404 ] || fel "sidan går att nå utan nyckeln"
+curl -s --data-urlencode var=server --data-urlencode "adress=http://example.com" "$sida" | grep -q "måste börja med https" || fel "okrypterad adress togs emot"
+curl -s --data-urlencode var=server --data-urlencode "adress=http://127.0.0.1:9" "$sida" | grep -q "svarar inte" || fel "en server som inte finns togs emot"
+[ ! -e "$val" ] || fel "ett felaktigt val sparades"
+curl -s --data-urlencode var=server --data-urlencode "adress=$bas" "$sida" | grep -q "Klart" || fel "servern togs inte emot"
+wait $pid || fel "programmet ska avslutas när servern är vald"
+pid=
+[ "$(sist)" = "$bas/" ] || fel "servern öppnades inte"
+grep -q "$bas" "$val" || fel "valet sparades inte"
+[ ! -e "$HOME/.local/share/grundbok/grundbok.sqlite3" ] || fel "en egen bokföring skapades"
+"$program" || fel "nästa start ska öppna servern"
+[ "$(sist)" = "$bas/" ] || fel "nästa start öppnade inte servern"
+
+# När servern är borta får man välja igen
+kill $annan; wait $annan 2>/dev/null || true; annan=
+"$program" & pid=$!
+vanta '[ "$(sist)" != "$bas/" ]'
+curl -s "$(sist)" | grep -q "svarar inte" || fel "orsaken visas inte"
+kill $pid; wait $pid 2>/dev/null || true; pid=
 echo "ok"

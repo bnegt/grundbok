@@ -182,6 +182,7 @@ impl Miljo {
         let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
         let kund = self.kor(&c, "skapa_kund", json!({ "namn": "Ny kund", "adress": "Vägen 1", "ort": "Orten" })).await["id"].clone();
         self.kor(&c, "uppdatera_kund", json!({ "kund_id": kund, "ort": "Annan ort" })).await;
+        self.kor(&c, "importera_kunder", json!({ "kunder": [{ "namn": "Importerad" }, { "kund_id": kund, "epost": "k@example.se" }] })).await;
         let mut fakturor = Vec::new();
         for _ in 0..4 {
             let f = self.kor(&c, "skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rad })).await["id"].clone();
@@ -361,6 +362,7 @@ impl Miljo {
         self.kor(&c, "ab_bokfor_vinstdisposition", json!({ "stamma_datum": "2025-05-01", "utdelning": 0 })).await;
         let nasta = self.ar(&c, 2025).await;
         self.kor(&c, "ab_aterfor_periodiseringsfond", json!({ "ar_id": nasta, "belopp": 500_000 })).await;
+        self.kor(&c, "andra_rakenskapsar_slut", json!({ "ar_id": nasta, "slut": "2026-04-30" })).await;
 
         let hb = self.foretag(Bolagsform::Hb, Metod::Faktura, false).await;
         self.kor(&hb, "lagg_till_delagare", json!({ "plats": 1, "namn": "Delägaren", "slag": "person", "andel_t": 1, "andel_n": 2 })).await;

@@ -30,6 +30,7 @@ Type: dirifempty; Name: "{app}\ui"
 
 [Icons]
 Name: "{group}\Grundbok"; Filename: "{app}\grundbok.exe"
+Name: "{group}\Byt server i Grundbok"; Filename: "{app}\grundbok.exe"; Parameters: "--valj-server"
 Name: "{group}\Avinstallera Grundbok"; Filename: "{uninstallexe}"
 
 [Run]

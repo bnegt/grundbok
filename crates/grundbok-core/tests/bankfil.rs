@@ -159,3 +159,13 @@ async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
     bankfil::spara_kolumnval(&m.db, &m.ctx, &utan, valda).await.unwrap();
     assert_eq!(mallar().await, 1);
 }
+
+#[test]
+fn radnumren_stammer_i_filer_med_windows_radslut() {
+    let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None };
+    let fil = "Datum;Text;Belopp\n2025-01-02;Hyra;-100,00\n2025-01-03;Fel;abc\n";
+    for fil in [fil.to_string(), fil.replace('\n', "\r\n")] {
+        let t = grundbok_core::bankfil::las_csv(&fil, b';', kolumner, 1);
+        assert_eq!((t.rader[0].rad, t.olasta[0].rad), (2, 3), "{fil:?}");
+    }
+}

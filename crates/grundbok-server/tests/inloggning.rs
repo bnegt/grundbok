@@ -95,6 +95,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
             "commands" => json!({"command": "arsavslut", "payload": {"ar_id": 1}}),
             "users" => anvandare("inkraktare"),
             "members" => json!({"anvandarnamn": "x", "roll": "las"}),
+            "api-keys" => json!({"namn": "x", "roll": "las"}),
             "password" => json!({"nuvarande": "x", "nytt": "y"}),
             "companies" => foretaget(1),
             "vouchers" => ver.clone(),

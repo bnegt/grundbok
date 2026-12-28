@@ -41,6 +41,7 @@ const OVRIGA: &[(&str, &str, Angra)] = &[
     ("ta_bort_anvandares_tillgang", "admin", Angra::Nej("Lägg till användaren igen i stället.")),
     ("byt_losenord", "admin", Angra::Nej("Ett lösenord kan inte återställas från loggen. Välj ett nytt.")),
     ("aterstall_losenord", "admin", Angra::Nej("Ett lösenord kan inte återställas från loggen. Välj ett nytt.")),
+    ("aterkalla_api_nyckel", "admin", Angra::Nej("En återkallad nyckel kan inte användas igen. Skapa en ny.")),
     ("skapa_api_nyckel", "admin", Angra::Aterstall),
 ];
 

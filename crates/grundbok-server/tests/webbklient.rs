@@ -478,3 +478,46 @@ async fn administratoren_valjer_vilka_som_har_tillgang() {
         .bind(losenord).fetch_one(s.db.pool()).await.unwrap();
     assert_eq!(hemligt.0, 0);
 }
+
+#[tokio::test]
+async fn api_nycklar_skapas_visas_en_gang_och_aterkallas() {
+    let s = Server::ny(true).await;
+    let c = s.skicka(SETUP, "", anna()).await.cookie();
+    let ett = s.skicka("/api/v1/companies", &c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let tva = s.skicka("/api/v1/companies", &c, foretaget(1)).await.kropp["id"].as_i64().unwrap();
+    let bas = format!("/api/v1/companies/{ett}");
+    let nycklar = format!("{bas}/api-keys");
+    for fel in [json!({ "namn": " ", "roll": "las" }), json!({ "namn": "x", "roll": "allt" })] {
+        assert_eq!(s.skicka(&nycklar, &c, fel).await.status, StatusCode::BAD_REQUEST);
+    }
+    let ny = s.skicka(&nycklar, &c, json!({ "namn": "Kassan", "roll": "skriv" })).await;
+    assert_eq!(ny.status, StatusCode::CREATED, "{}", ny.kropp);
+    let nyckel = ny.kropp["nyckel"].as_str().unwrap();
+    let auth = format!("Bearer {nyckel}");
+    let med = async |metod: Method, adress: &str, kropp: Option<Value>| s.anropa(metod, adress, &[("authorization", &auth)], kropp).await;
+
+    let lista = s.hamta(&nycklar, &c).await.kropp;
+    assert_eq!((&lista[0]["namn"], &lista[0]["ratter"], &lista[0]["senast_anvand"]), (&json!("Kassan"), &json!(["las", "forslag", "skriv"]), &Value::Null));
+    assert!(nyckel.starts_with(lista[0]["prefix"].as_str().unwrap()));
+    assert!(!lista.to_string().contains(nyckel) && !lista.to_string().contains(&hash_token(nyckel)));
+
+    // Bara det valda företaget och de valda rättigheterna
+    let fore: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM andring").fetch_one(s.db.pool()).await.unwrap();
+    assert_eq!(med(Method::GET, &bas, None).await.status, StatusCode::OK);
+    let efter: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM andring").fetch_one(s.db.pool()).await.unwrap();
+    assert_eq!(fore, efter, "att nyckeln används är ingen ändring");
+    assert_eq!(med(Method::GET, &format!("/api/v1/companies/{tva}"), None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(med(Method::GET, &nycklar, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(med(Method::POST, &format!("{bas}/vouchers"), Some(verifikation())).await.status, StatusCode::CREATED);
+    assert!(s.hamta(&nycklar, &c).await.kropp[0]["senast_anvand"].is_string());
+
+    let en = |bas: &str| format!("{bas}/api-keys/{}", ny.kropp["id"]);
+    let ta_bort = async |adress: String| s.anropa(Method::DELETE, &adress, &[("origin", HAR), ("cookie", &c)], None).await.status;
+    assert_eq!(ta_bort(en(&format!("/api/v1/companies/{tva}"))).await, StatusCode::NOT_FOUND, "ett annat företags nyckel");
+    assert_eq!(ta_bort(en(&bas)).await, StatusCode::NO_CONTENT);
+    assert_eq!(ta_bort(en(&bas)).await, StatusCode::NOT_FOUND);
+    assert_eq!(med(Method::GET, &bas, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(s.hamta(&nycklar, &c).await.kropp, json!([]));
+    // Resten av nyckeln får inte ändras utanför en händelse
+    assert!(sqlx::query("UPDATE api_nyckel SET aktiv = 1").execute(s.db.pool()).await.is_err());
+}

@@ -46,6 +46,8 @@ pub struct LoggTabell {
     pub stora: &'static [&'static str],
     /// Löpnummer, som bara räknas upp och aldrig ångras. Loggas inte.
     pub raknare: &'static [&'static str],
+    /// Uppgifter om driften, som får ändras utan en händelse. Loggas inte.
+    pub fria: &'static [&'static str],
     /// Nya rader loggas utan innehåll. För dem som det kan komma tusentals av i en import.
     /// Ändringar och borttagningar loggas som vanligt.
     pub kort: bool,
@@ -53,7 +55,7 @@ pub struct LoggTabell {
 
 impl LoggTabell {
     pub const fn ny(tabell: &'static str, slag: &'static str, klass: Klass, namn: &'static str) -> Self {
-        Self { tabell, slag, klass, namn, dolda: &[], adresser: &[], stora: &[], raknare: &[], kort: false }
+        Self { tabell, slag, klass, namn, dolda: &[], adresser: &[], stora: &[], raknare: &[], fria: &[], kort: false }
     }
 }
 
@@ -63,7 +65,7 @@ use Klass::{Bokfort, Fritt, Regler};
 pub const TABELLER: &[LoggTabell] = &[
     LoggTabell::ny("agarskuld", "Agarskuld", Bokfort, "{r}.namn"),
     LoggTabell { dolda: &["losenord_hash"], ..LoggTabell::ny("anvandare", "Anvandare", Fritt, "{r}.anvandarnamn") },
-    LoggTabell { dolda: &["nyckel_hash"], ..LoggTabell::ny("api_nyckel", "ApiNyckel", Regler, "{r}.namn") },
+    LoggTabell { dolda: &["nyckel_hash"], fria: &["senast_anvand"], ..LoggTabell::ny("api_nyckel", "ApiNyckel", Regler, "{r}.namn") },
     LoggTabell {
         stora: &["rutor"],
         ..LoggTabell::ny(
@@ -200,7 +202,7 @@ fn triggers(t: &LoggTabell, kolumner: &[(String, i64)]) -> Vec<(String, String)>
     let loggade: Vec<&str> = kolumner
         .iter()
         .copied()
-        .filter(|k| !UNDERFORSTADDA.contains(k) && !t.raknare.contains(k))
+        .filter(|k| !UNDERFORSTADDA.contains(k) && !t.raknare.contains(k) && !t.fria.contains(k))
         .collect();
     let objekt = |falt: Vec<String>| format!("json_object({})", falt.join(", "));
 
@@ -248,7 +250,15 @@ fn triggers(t: &LoggTabell, kolumner: &[(String, i64)]) -> Vec<(String, String)>
     let nagot_andrat =
         loggade.iter().map(|k| format!("OLD.\"{k}\" IS NOT NEW.\"{k}\"")).collect::<Vec<_>>().join(" OR ");
 
-    [("ny", "INSERT", "NEW", ny, ""), ("andrad", "UPDATE", "NEW", andrad, &*nagot_andrat), ("bort", "DELETE", "OLD", bort, "")]
+    // Triggern körs bara när någon av de andra kolumnerna skrivs
+    let uppdatering = if t.fria.is_empty() {
+        "UPDATE".to_string()
+    } else {
+        let andra: Vec<String> = kolumner.iter().filter(|k| !t.fria.contains(k)).map(|k| format!("\"{k}\"")).collect();
+        format!("UPDATE OF {}", andra.join(", "))
+    };
+
+    [("ny", "INSERT", "NEW", ny, ""), ("andrad", &*uppdatering, "NEW", andrad, &*nagot_andrat), ("bort", "DELETE", "OLD", bort, "")]
         .into_iter()
         .map(|(handling, nar, r, falt, villkor)| {
             let (slag, klass) = (text(t.slag), klass(t, r, handling));

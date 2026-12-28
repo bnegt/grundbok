@@ -303,6 +303,7 @@ fn default_version() -> String {
         hamta_inventarie_ep,
         lista_delagare_ep,
         hamta_delagare_ep,
+        delagarkapital_ep,
         lista_avstamningar_ep,
         hamta_avstamning_ep,
         lista_andringar_ep,
@@ -1835,6 +1836,19 @@ async fn hamta_delagare_ep(
     Ok(Json(row))
 }
 
+/// Varje delägares kapital under ett räkenskapsår. Plus är delägarens tillgodohavande.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/partners/capital", responses((status = 200)))]
+async fn delagarkapital_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<grundbok_core::delagare::Kapital>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(grundbok_core::delagare::kapital(&state.db, &ctx, &ar).await?))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/reconciliations", responses((status = 200)))]
 async fn lista_avstamningar_ep(
     State(state): State<Arc<AppState>>,
@@ -2511,6 +2525,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/assets", get(lista_inventarier_ep))
         .route("/api/v1/companies/{company_id}/assets/{asset_id}", get(hamta_inventarie_ep))
         .route("/api/v1/companies/{company_id}/partners", get(lista_delagare_ep))
+        .route("/api/v1/companies/{company_id}/partners/capital", get(delagarkapital_ep))
         .route("/api/v1/companies/{company_id}/partners/{partner_id}", get(hamta_delagare_ep))
         .route("/api/v1/event-log", get(lista_handelser_utan_foretag_ep))
         .route("/api/v1/companies/{company_id}/event-log", get(lista_handelser_ep))

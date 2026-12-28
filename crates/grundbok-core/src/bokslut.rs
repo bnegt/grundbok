@@ -231,6 +231,10 @@ async fn arsavslut_hinder_fran(
         }
     }
 
+    if foretag.bolagsform().har_delagare() {
+        hinder.extend(crate::delagare::arsavslut_hinder(&mut *conn, ar).await?);
+    }
+
     // 7. Bankavstämning per bokslutsdagen för använda bankkonton (1920–1949)
     let bankkonton: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT r.konto_id FROM verifikationrad r \
@@ -903,19 +907,14 @@ pub async fn arsavslut(
                 });
             }
             Bolagsform::Hb | Bolagsform::Kb => {
-                let delagare: Vec<Delagare> = sqlx::query_as(
-                    "SELECT * FROM delagare WHERE foretag_id = ? ORDER BY plats",
-                )
-                .bind(ctx.id())
-                .fetch_all(&mut *tx)
-                .await?;
+                let delagare = crate::delagare::alla(&mut tx, ctx.id()).await?;
                 if delagare.is_empty() {
                     rader.push(NyRad {
                         konto: kontoplan::ARETS_RESULTAT_BALANS,
                         ore: res,
                     });
                 } else {
-                    for (plats, del) in fordela_hb(&delagare, res) {
+                    for (plats, del) in crate::delagare::fordela(&ar, &delagare, res) {
                         if !del.is_zero() {
                             let k = kontoplan::delagarkonto(plats, "resultat")
                                 .unwrap_or(kontoplan::ARETS_RESULTAT_BALANS);

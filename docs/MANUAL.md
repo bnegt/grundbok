@@ -242,6 +242,19 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 `spara_systemdokumentation` sparar en ny låst version av systemdokumentationen.
 
+### Delägare i handels- och kommanditbolag
+
+| Kommando | Gör |
+|---|---|
+| `lagg_till_delagare` | Högst fyra. `plats` 1–4 styr kontona 2010–2049 och kan inte bytas |
+| `uppdatera_delagare` | Ändrar namn, nummer, andel, roll eller insats. `slag` kan inte bytas efter det första årsavslutet |
+| `ta_bort_delagare` | Bara en delägare som aldrig har använts |
+| `bekrafta_resultatfordelning` | Fördelar årets resultat efter andelarna, eller med `delar`: `[{ "delagare_id": 1, "belopp": 50000 }]`. Vinst är plus, och summan ska bli årets resultat |
+
+`arsavslut` nekas tills bolaget har minst två delägare, andelarna blir en hel och fördelningen är bekräftad. Ändras resultatet efter bekräftelsen ska det bekräftas igen.
+
+`GET /api/v1/companies/{id}/partners/capital?ar_id=...` visar varje delägares kapital: vid årets början, uttag, insättningar, resultat och vid årets slut. `bekraftad: false` betyder att resultatet är fördelat preliminärt.
+
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
 `bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har fakturan redan betalats på det nya året rättas den betalningen, så att den går mot 1510 eller 2440 och beloppet inte räknas två gånger. Kreditfakturor från det nya året bokförs mot 1510. Har ett kvitto kompletterats efter bankraden vänds även den verifikationen, eftersom hela momsen då ligger på det gamla året. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.

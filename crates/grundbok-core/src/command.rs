@@ -18,6 +18,7 @@ use crate::betalning;
 use crate::bokslut;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
+use crate::delagare;
 use crate::dokument;
 use crate::faktura::{self, NyFakturaRad};
 use crate::filstore::FileStore;
@@ -463,6 +464,20 @@ pub enum Command {
         andel_t: i64,
         andel_n: i64,
     },
+    UppdateraDelagare {
+        delagare_id: i64,
+        #[serde(flatten)]
+        andring: delagare::UppdateraDelagare,
+    },
+    /// Bara en delägare som aldrig har använts
+    TaBortDelagare {
+        delagare_id: i64,
+    },
+    /// Bekräfta fördelningen av årets resultat före årsavslutet. Utan `delar` gäller andelarna.
+    BekraftaResultatfordelning {
+        ar_id: i64,
+        delar: Option<Vec<delagare::Resultatdel>>,
+    },
     RegistreraWebhook {
         url: String,
         #[serde(default)]
@@ -634,6 +649,9 @@ impl Command {
             Self::AbBokforAgarskuld { .. } => "ab_bokfor_agarskuld",
             Self::AbAvraknaFskatt { .. } => "ab_avrakna_fskatt",
             Self::LaggTillDelagare { .. } => "lagg_till_delagare",
+            Self::UppdateraDelagare { .. } => "uppdatera_delagare",
+            Self::TaBortDelagare { .. } => "ta_bort_delagare",
+            Self::BekraftaResultatfordelning { .. } => "bekrafta_resultatfordelning",
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
@@ -745,6 +763,9 @@ impl Command {
             CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
             CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
             CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
+            CommandSpec { command: "uppdatera_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en delägares uppgifter eller andel" },
+            CommandSpec { command: "ta_bort_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en delägare som aldrig har använts" },
+            CommandSpec { command: "bekrafta_resultatfordelning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Bekräfta hur årets resultat fördelas mellan delägarna" },
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera extern modul för UI-upptäckt" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
@@ -1345,6 +1366,16 @@ async fn kor(
                 foretag::lagg_till_delagare(db, ctx, plats, &namn, &slag, &nr, andel_t, andel_n).await?
             };
             serde_json::to_value(d)?
+        }
+        Command::UppdateraDelagare { delagare_id, andring } => {
+            serde_json::to_value(delagare::uppdatera(db, ctx, delagare_id, &andring).await?)?
+        }
+        Command::TaBortDelagare { delagare_id } => {
+            delagare::ta_bort(db, ctx, delagare_id).await?;
+            json!({ "borttagen_delagare_id": delagare_id })
+        }
+        Command::BekraftaResultatfordelning { ar_id, delar } => {
+            serde_json::to_value(delagare::bekrafta_fordelning(db, ctx, ar_id, delar.as_deref()).await?)?
         }
         Command::RegistreraWebhook { url, handelser, hemlighet } => {
             serde_json::to_value(webhooks::skapa(db, ctx, &url, &handelser, &hemlighet).await?)?

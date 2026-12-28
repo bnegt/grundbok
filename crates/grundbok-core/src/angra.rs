@@ -466,6 +466,16 @@ async fn krav_fri(tx: &mut SkrivTx<'_>, foretag_id: i64, handelse_id: i64, r: &R
             return Err(Fel::konflikt("Underlaget är bokfört."));
         }
     }
+    // Ett avslutat år visar hur det var när det avslutades, till exempel resultatfördelningen
+    if r.slag == "Rakenskapsar" {
+        let stangt: Option<(bool,)> = sqlx::query_as("SELECT stangt FROM rakenskapsar WHERE id = ?")
+            .bind(r.objekt)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if stangt == Some((true,)) {
+            return Err(Fel::konflikt("Räkenskapsåret är avslutat."));
+        }
+    }
     if r.handling != "ny" {
         return Ok(());
     }
@@ -495,6 +505,14 @@ async fn krav_fri(tx: &mut SkrivTx<'_>, foretag_id: i64, handelse_id: i64, r: &R
             .bind(foretag_id)
             .fetch_optional(&mut **tx)
             .await?
+        }
+        "Delagare" => {
+            let d: Option<crate::foretag::Delagare> =
+                sqlx::query_as("SELECT * FROM delagare WHERE id = ?").bind(r.objekt).fetch_optional(&mut **tx).await?;
+            match d {
+                Some(d) => crate::delagare::anvand(tx, &d).await?.map(|orsak| (orsak,)),
+                None => None,
+            }
         }
         "Inventarie" => {
             sqlx::query_as(

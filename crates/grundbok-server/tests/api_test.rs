@@ -1556,6 +1556,9 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
     let (st, del_list) = get_json("/partners".into()).await;
     assert_eq!(st, StatusCode::OK);
     assert!(del_list.is_array());
+    let (st, kapital) = get_json("/partners/capital".into()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(kapital["delagare"].is_array());
 
     let (st, avst_list) = get_json("/bank/reconciliations".into()).await;
     assert_eq!(st, StatusCode::OK);

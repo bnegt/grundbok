@@ -2,11 +2,13 @@ import { hamta } from "./api.js";
 import { el, kr } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
+import { reskontra } from "./reskontra.js";
 
 const RAPPORTER = {
   resultat: ["Resultaträkning", resultat],
   balans: ["Balansräkning", balans],
   huvudbok: ["Huvudbok", huvudbok],
+  reskontra: ["Reskontra", reskontra],
   moms: ["Moms", moms],
 };
 

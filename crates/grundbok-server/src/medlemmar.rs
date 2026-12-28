@@ -41,7 +41,7 @@ pub struct RollReq {
     pub roll: String,
 }
 
-fn rollen(s: String) -> Result<Roll, Fel> {
+pub(crate) fn rollen(s: String) -> Result<Roll, Fel> {
     serde_json::from_value(s.into()).map_err(|_| Fel::regel("roll ska vara las, forslag, skriv eller admin"))
 }
 

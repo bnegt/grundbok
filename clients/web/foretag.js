@@ -1,7 +1,8 @@
 import { hamta, utfor } from "./api.js";
 import { delagare } from "./delagare.js";
-import { medlemmar } from "./medlemmar.js";
 import { exportera } from "./export.js";
+import { medlemmar } from "./medlemmar.js";
+import { nycklar } from "./nycklar.js";
 import { fakturamall } from "./mall.js";
 import { el, falt, formular, idag, lista } from "./dom.js";
 
@@ -57,8 +58,9 @@ function grunderna(f, forsta, ladda) {
 
 export function foretaget(sida) {
   if (sida.del === "delagare") return delagare(sida);
-  if (sida.del === "anvandare") return medlemmar(sida);
   if (sida.del === "export") return exportera(sida);
+  if (sida.del === "nycklar") return nycklar(sida);
+  if (sida.del === "anvandare") return medlemmar(sida);
   return sida.del === "mall" ? fakturamall(sida) : uppgifterna(sida);
 }
 
@@ -67,8 +69,9 @@ async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }
     hamta(`/companies/${foretag.id}/fiscal-years`)]);
   const rubrik = [el("h1", {}, "Företaget"), (f.form === "hb" || f.form === "kb")
     && el("p", {}, el("a", { href: `${adress}/delagare` }, "Delägare och fördelning av resultatet")),
+    el("p", {}, el("a", { href: `${adress}/export` }, "Exportera bokföringen med kvitton och filer")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/anvandare` }, "Användare och vad de får göra")),
-    el("p", {}, el("a", { href: `${adress}/export` }, "Exportera bokföringen med kvitton och filer"))];
+    farAdministrera && el("p", {}, el("a", { href: `${adress}/nycklar` }, "API-nycklar för andra program"))];
   if (!farAdministrera) {
     const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
     return [...rubrik, el("dl", {}, uppgift("Namn", f.namn), uppgift("Organisationsnummer", f.orgnr),

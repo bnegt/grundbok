@@ -359,6 +359,61 @@ pub async fn skapa_api_nyckel(
     Ok((id, raw))
 }
 
+/// En nyckel som gäller. Själva nyckeln sparas aldrig, bara början av den.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ApiNyckel {
+    pub id: i64,
+    pub namn: String,
+    pub prefix: String,
+    #[serde(serialize_with = "som_json")]
+    pub ratter: String,
+    /// Användaren som nyckeln handlar som.
+    pub anvandarnamn: String,
+    pub skapad: String,
+    /// Uppdateras högst en gång i timmen.
+    pub senast_anvand: Option<String>,
+}
+
+fn som_json<S: serde::Serializer>(s: &str, ut: S) -> std::result::Result<S::Ok, S::Error> {
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default().serialize(ut)
+}
+
+pub async fn lista_api_nycklar(db: &Db, foretag_id: i64) -> Result<Vec<ApiNyckel>> {
+    Ok(sqlx::query_as(
+        "SELECT k.id, k.namn, k.prefix, k.ratter, u.anvandarnamn, k.skapad, k.senast_anvand \
+         FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id WHERE k.foretag_id = ? AND k.aktiv = 1 ORDER BY k.id DESC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// Nyckeln slutar gälla direkt. Raden finns kvar för loggens skull.
+pub async fn aterkalla_api_nyckel(db: &Db, ctx: &ForetagCtx, nyckel_id: i64) -> Result<()> {
+    let mut tx = db.begin_handelse(ctx, "aterkalla_api_nyckel").await?;
+    let res = sqlx::query("UPDATE api_nyckel SET aktiv = 0 WHERE id = ? AND foretag_id = ? AND aktiv = 1")
+        .bind(nyckel_id)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(Fel::saknas("Nyckeln finns inte eller är redan återkallad"));
+    }
+    tx.commit().await
+}
+
+/// Antecknar att nyckeln används, om det var mer än en timme sedan sist.
+pub async fn nyckel_anvand(db: &Db, nyckel_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE api_nyckel SET senast_anvand = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND (senast_anvand IS NULL OR senast_anvand < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'))",
+    )
+    .bind(nyckel_id)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
 /// Hämtar valt företag.
 pub async fn hamta_foretag(db: &Db, foretag_id: i64) -> Result<Foretag> {
     sqlx::query_as::<_, Foretag>("SELECT * FROM foretag WHERE id = ?")

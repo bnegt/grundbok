@@ -1,5 +1,5 @@
-import { hamta } from "./api.js";
-import { el, falt, idag, kr, tillOre } from "./dom.js";
+import { hamta, laddaUpp, utfor } from "./api.js";
+import { el, falt, formular, idag, kr, lista, tillOre } from "./dom.js";
 import { forhandsvisning, kontotabell, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 
@@ -64,13 +64,54 @@ async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
 const medKonto = (rader) => rader.map((r) => ({ konto: r.konto_id, kontonamn: r.kontonamn, ore: r.ore }));
 
 async function visaVerifikation(sida) {
-  const { foretag, del, fraga, adress, farSkriva } = sida;
+  const { foretag, del, fraga, adress, farSkriva, gaTill } = sida;
   const v = await hamta(`/companies/${foretag.id}/vouchers/${encodeURIComponent(del)}`);
   if (fraga.has("ratta")) return rattaVerifikation(sida, v);
   const { verifikation: ver } = v;
   const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
   const lank = (r) => el("a", { href: `${adress}/${r.id}` }, r.nr);
   const farRattas = farSkriva && v.rattas_av.length === 0 && !v.rattar;
+
+  let laggTillUnderlag = null;
+  if (farSkriva) {
+    const obokforda = (await hamta(`/companies/${foretag.id}/receipts`))
+      .filter((u) => u.status === "ny" || u.status === "klar");
+    let uppladdad;
+    laggTillUnderlag = el("details", {},
+      el("summary", {}, "Lägg till underlag"),
+      el("p", {},
+        "Underlaget kopplas till verifikationen utan att ändra några bokföringsrader. ",
+        "Kopplingen kan inte ångras när den är sparad. ",
+        "Gäller det ett köp där momsen ska dras av, använd i stället ",
+        el("a", { href: `#/${foretag.id}/bank/kvitton` }, "Bank → Köp utan kvitto"),
+        "."),
+      formular("Koppla underlag", [
+        falt("Ladda upp en ny fil", "fil", { type: "file", accept: "application/pdf,image/*" }),
+        obokforda.length > 0 && lista("Eller välj ett obokfört underlag", "underlag_id", [
+          ["", "– Välj –"],
+          ...obokforda.map((u) => [u.id, `${u.filnamn}${u.leverantor ? ` (${u.leverantor})` : ""}`]),
+        ]),
+      ].filter(Boolean), async (data) => {
+        const fil = data.get("fil");
+        const valtId = data.get("underlag_id");
+        const harFil = fil && fil.size > 0;
+        if (harFil && valtId) throw new Error("Välj antingen en ny fil eller ett befintligt underlag, inte båda");
+        if (!harFil && !valtId) throw new Error("Välj en fil eller ett obokfört underlag");
+        let underlagId;
+        if (harFil) {
+          // Samma fil laddas inte upp två gånger om kopplingen misslyckas och användaren försöker igen
+          if (uppladdad?.namn !== fil.name || uppladdad.andrad !== fil.lastModified) {
+            uppladdad = { namn: fil.name, andrad: fil.lastModified, id: (await laddaUpp(foretag.id, fil)).id };
+          }
+          underlagId = uppladdad.id;
+        } else {
+          underlagId = Number(valtId);
+        }
+        await utfor(foretag.id, "koppla_underlag", { verifikation_id: ver.id, underlag_id: underlagId });
+        gaTill(`${adress}/${ver.id}`);
+      }));
+  }
+
   return [
     el("p", {}, el("a", { href: `${adress}?ar=${ver.ar_id}` }, "Alla verifikationer")),
     el("div", { class: "rubrikrad" }, el("h1", {}, `${v.nr} ${ver.text}`),
@@ -82,6 +123,7 @@ async function visaVerifikation(sida) {
       uppgift("Rättad av", v.rattas_av.length > 0 && el("span", {}, v.rattas_av.flatMap((r, i) => i ? [", ", lank(r)] : [lank(r)]))),
       uppgift("Underlag", v.underlag.length > 0 && el("ul", {}, v.underlag.map((u) => el("li", {},
         el("a", { href: `/api/v1/companies/${foretag.id}/receipts/${u.id}/download`, target: "_blank", rel: "noopener" }, u.filnamn)))))),
+    laggTillUnderlag,
     kontotabell(null, medKonto(v.rader)),
   ];
 }

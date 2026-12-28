@@ -7,7 +7,7 @@ export function el(tagg, egenskaper = {}, ...barn) {
     if (namn.startsWith("on")) nod.addEventListener(namn.slice(2), varde);
     else nod.setAttribute(namn, varde === true ? "" : varde);
   }
-  nod.append(...barn.flat().filter((b) => b !== null && b !== undefined && b !== false));
+  nod.append(...barn.flat(Infinity).filter((b) => b !== null && b !== undefined && b !== false));
   return nod;
 }
 

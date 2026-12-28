@@ -625,6 +625,110 @@ async fn ai_installning_sparar_nyckel_dolt_och_anvands_vid_avlasning() {
     for (falt,) in &andringar {
         assert!(!falt.contains(hemlig), "API-nyckeln får aldrig hamna i ändringsloggen: {falt}");
     }
+
+    // Råkolumnen i databasen ska vara krypterad (enc:v1:...) och aldrig innehålla klartext.
+    let (ra,): (String,) = sqlx::query_as("SELECT api_nyckel FROM ai_installning WHERE foretag_id = ? AND leverantor = 'codex'")
+        .bind(m.ctx.id())
+        .fetch_one(m.db.pool())
+        .await
+        .unwrap();
+    assert!(ra.starts_with("enc:v1:"), "sparad nyckel ska vara krypterad: {ra}");
+    assert!(!ra.contains(hemlig), "klartext får inte finnas i sparad kolumn");
+}
+
+#[tokio::test]
+async fn ai_nycklar_krypteras_vid_uppgradering_rensas_ur_fil_och_hanterar_ny_dator() {
+    use grundbok_core::nyckelskydd::Nyckelskydd;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("grundbok.db");
+    let nyckel1 = Nyckelskydd::fran_nyckel([0x11; 32]);
+    let nyckel2 = Nyckelskydd::fran_nyckel([0x22; 32]);
+    let klartext = "sk-ant-klartext-fore-uppgradering-987654321";
+
+    // 1. Simulera en äldre databas med en API-nyckel i klartext.
+    let foretag_id = {
+        let db = Db::connect_sqlite_med_nyckel(&db_path, nyckel1.clone()).await.unwrap();
+        let uid = foretag::skapa_anvandare(&db, "u", "U", "u@example.se", "hemligt123").await.unwrap();
+        let ctx = foretag(&db, uid, "559000-0030", true).await;
+        // Skriv in klartext direkt (som före #300)
+        let mut tx = db.begin_handelse(&ctx, "valj_ai_leverantor").await.unwrap();
+        sqlx::query("UPDATE foretag SET avlasare = 'claude', claude_modell = 'claude-opus-5-6' WHERE id = ?")
+            .bind(ctx.id())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_installning (foretag_id, leverantor, bas_url, modell, api_nyckel) \
+             VALUES (?, 'claude', '', 'claude-opus-5-6', ?)",
+        )
+        .bind(ctx.id())
+        .bind(klartext)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        db.pool().close().await;
+        ctx.id()
+    };
+
+    // 2. Öppna databasen igen: klartextnyckeln ska krypteras och rensas ur både db-fil och WAL-fil.
+    {
+        let db = Db::connect_sqlite_med_nyckel(&db_path, nyckel1.clone()).await.unwrap();
+        let (ra,): (String,) = sqlx::query_as(
+            "SELECT api_nyckel FROM ai_installning WHERE foretag_id = ? AND leverantor = 'claude'",
+        )
+        .bind(foretag_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(ra.starts_with("enc:v1:"), "klartext ska ha krypterats vid start");
+        assert!(!ra.contains(klartext));
+
+        // Anslutningen dekrypterar nyckeln som vanligt.
+        let a = grundbok_core::ai_providers::anslutning_for_foretag(&db, foretag_id).await.unwrap();
+        assert_eq!(a.motor, "claude");
+        assert!(a.nyckel.is_some());
+        db.pool().close().await;
+
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        assert!(
+            !db_bytes.windows(klartext.len()).any(|w| w == klartext.as_bytes()),
+            "klartextnyckeln får inte ligga kvar i databasfilen efter uppgradering"
+        );
+        let wal_path = tmp.path().join("grundbok.db-wal");
+        if wal_path.exists() {
+            let wal_bytes = std::fs::read(&wal_path).unwrap();
+            assert!(
+                !wal_bytes.windows(klartext.len()).any(|w| w == klartext.as_bytes()),
+                "klartextnyckeln får inte ligga kvar i WAL-filen efter uppgradering"
+            );
+        }
+    }
+
+    // 3. Öppna samma databas med en annan huvudnyckel (återställning på ny dator):
+    //    Grundbok startar som vanligt, bokföringen är orörd och användaren ombeds ange nyckeln igen.
+    {
+        let db = Db::connect_sqlite_med_nyckel(&db_path, nyckel2).await.unwrap();
+        let f = foretag::hamta_foretag(&db, foretag_id).await.unwrap();
+        assert_eq!(f.orgnr, "559000-0030");
+
+        let ov = grundbok_core::ai_providers::oversikt_for_foretag(&db, "http://127.0.0.1:8100", foretag_id)
+            .await
+            .unwrap();
+        let claude = ov.installningar.iter().find(|i| i.leverantor == "claude").unwrap();
+        assert!(!claude.har_nyckel);
+        assert!(claude.nyckel_olaslig);
+
+        if std::env::var("GRUNDBOK_ANTHROPIC_KEY").is_err() && std::env::var("ANTHROPIC_API_KEY").is_err() {
+            let err = grundbok_core::ai_providers::anslutning_for_foretag(&db, foretag_id)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("kunde inte läsas"), "tydligt felmeddelande: {err}");
+        }
+        db.pool().close().await;
+    }
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use crate::ctx::{Actor, ForetagCtx, Kommando};
 use crate::kontoplan::KONTON;
 use crate::loggning;
+use crate::nyckelskydd::Nyckelskydd;
 use crate::types::{Fel, Result};
 
 /// Schemats versioner i ordning. `PRAGMA user_version` anger hur många som har körts.
@@ -31,11 +32,18 @@ const MIGRERINGAR: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct Db {
     pool: SqlitePool,
+    nyckelskydd: Arc<Nyckelskydd>,
 }
 
 impl Db {
     /// Öppnar eller skapar en SQLite-databas på fil, kör migrering och laddar BAS-kontoplanen.
     pub async fn connect_sqlite(path: impl AsRef<Path>) -> Result<Self> {
+        let nyckelskydd = Nyckelskydd::ladda_eller_skapa()?;
+        Self::connect_sqlite_med_nyckel(path, nyckelskydd).await
+    }
+
+    /// Som [`Db::connect_sqlite`], men med ett givet nyckelskydd för krypterade AI-nycklar.
+    pub async fn connect_sqlite_med_nyckel(path: impl AsRef<Path>, nyckelskydd: Nyckelskydd) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -53,7 +61,10 @@ impl Db {
             .max_connections(8)
             .connect_with(opts)
             .await?;
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            nyckelskydd: Arc::new(nyckelskydd),
+        };
         db.init_schema().await?;
         Ok(db)
     }
@@ -67,13 +78,21 @@ impl Db {
             .max_connections(1)
             .connect_with(opts)
             .await?;
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            nyckelskydd: Arc::new(Nyckelskydd::slumpad()),
+        };
         db.init_schema().await?;
         Ok(db)
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Nyckelskyddet som används för krypterade API-nycklar till AI-tjänster.
+    pub fn nyckelskydd(&self) -> &Nyckelskydd {
+        &self.nyckelskydd
     }
 
     /// Skapar eller uppgraderar schemat och fyller på BAS-kontoplanen (idempotent).
@@ -84,6 +103,40 @@ impl Db {
         }
         loggning::installera(&mut *self.pool.acquire().await?, loggning::TABELLER).await?;
         self.seed_kontoplan().await?;
+        self.kryptera_klartext_ai_nycklar().await?;
+        Ok(())
+    }
+
+    /// Krypterar eventuella äldre AI-nycklar som ligger i klartext i `ai_installning` och rensar
+    /// klartextspår ur databasfilen och WAL-filen via `VACUUM` + `wal_checkpoint(TRUNCATE)`.
+    async fn kryptera_klartext_ai_nycklar(&self) -> Result<()> {
+        let klartext_rader: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT foretag_id, leverantor, api_nyckel FROM ai_installning \
+             WHERE api_nyckel != '' AND api_nyckel NOT LIKE 'enc:v1:%'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if klartext_rader.is_empty() {
+            return Ok(());
+        }
+        let antal = klartext_rader.len();
+        let mut tx = self.begin_write().await?;
+        loggning::avinstallera(&mut tx).await?;
+        for (foretag_id, leverantor, klartext) in klartext_rader {
+            let krypterad = self.nyckelskydd.kryptera(foretag_id, &leverantor, &klartext)?;
+            sqlx::query("UPDATE ai_installning SET api_nyckel = ? WHERE foretag_id = ? AND leverantor = ?")
+                .bind(&krypterad)
+                .bind(foretag_id)
+                .bind(&leverantor)
+                .execute(&mut *tx)
+                .await?;
+        }
+        loggning::installera(&mut tx, loggning::TABELLER).await?;
+        tx.commit().await?;
+        // Skriv om databasfilen och töm WAL-filen så att klartexten inte ligger kvar i gamla sidor.
+        sqlx::query("VACUUM").execute(&self.pool).await?;
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&self.pool).await;
+        tracing::info!("Krypterade {antal} befintliga AI-nycklar i databasen");
         Ok(())
     }
 

@@ -37,6 +37,7 @@ pub mod mall;
 pub mod medlemmar;
 pub mod modul;
 pub mod moms;
+pub mod nyckelskydd;
 pub mod oversikt;
 pub mod paket;
 pub mod pdf;

@@ -12,6 +12,7 @@ use sqlx::FromRow;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::foretag;
+use crate::nyckelskydd::Dekryptering;
 use crate::types::{Fel, Result};
 
 /// Information om en upptäckt eller konfigurerad AI-server / leverantör.
@@ -44,6 +45,8 @@ pub struct AiInstallningInfo {
     pub modell: String,
     pub har_nyckel: bool,
     pub har_env_nyckel: bool,
+    #[serde(default)]
+    pub nyckel_olaslig: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,11 +74,45 @@ pub struct ProbeSvar {
 }
 
 #[derive(Debug, Clone, FromRow)]
-struct SparadInstallning {
+struct SparadInstallningRad {
     leverantor: String,
     bas_url: String,
     modell: String,
     api_nyckel: String,
+}
+
+#[derive(Clone)]
+struct SparadInstallning {
+    leverantor: String,
+    bas_url: String,
+    modell: String,
+    api_nyckel: Option<SecretString>,
+    nyckel_olaslig: bool,
+}
+
+fn dekryptera_rad(db: &Db, foretag_id: i64, rad: SparadInstallningRad) -> SparadInstallning {
+    let (api_nyckel, nyckel_olaslig) = match db
+        .nyckelskydd()
+        .dekryptera(foretag_id, &rad.leverantor, &rad.api_nyckel)
+    {
+        Dekryptering::Tom => (None, false),
+        Dekryptering::Klartext(s) => (Some(s), false),
+        Dekryptering::Olaslig => {
+            tracing::warn!(
+                foretag_id,
+                leverantor = %rad.leverantor,
+                "Sparad AI-nyckel kunde inte dekrypteras (t.ex. efter flytt eller återställning)"
+            );
+            (None, true)
+        }
+    };
+    SparadInstallning {
+        leverantor: rad.leverantor,
+        bas_url: rad.bas_url,
+        modell: rad.modell,
+        api_nyckel,
+        nyckel_olaslig,
+    }
 }
 
 const CLAUDE_URL: &str = "https://api.anthropic.com";
@@ -342,7 +379,7 @@ pub async fn anslutning_for_foretag(db: &Db, foretag_id: i64) -> Result<Anslutni
     let f = foretag::hamta_foretag(db, foretag_id).await?;
     let lev = normalisera_leverantor(&f.avlasare);
     let sok_id = if lev == "lokal" { "ollama" } else { lev.as_str() };
-    let sparad: Option<SparadInstallning> = sqlx::query_as(
+    let sparad: Option<SparadInstallning> = sqlx::query_as::<_, SparadInstallningRad>(
         "SELECT leverantor, bas_url, modell, api_nyckel FROM ai_installning \
          WHERE foretag_id = ? AND leverantor IN (?, ?) LIMIT 1",
     )
@@ -350,7 +387,8 @@ pub async fn anslutning_for_foretag(db: &Db, foretag_id: i64) -> Result<Anslutni
     .bind(&lev)
     .bind(sok_id)
     .fetch_optional(db.pool())
-    .await?;
+    .await?
+    .map(|r| dekryptera_rad(db, foretag_id, r));
     bygg_anslutning(&f.avlasare, &f.lokal_modell, &f.claude_modell, sparad.as_ref())
 }
 
@@ -381,16 +419,20 @@ fn bygg_anslutning(
     let sparad_modell = sparad
         .map(|s| s.modell.trim())
         .filter(|m| !m.is_empty());
-    let sparad_nyckel = sparad
-        .map(|s| s.api_nyckel.trim())
-        .filter(|k| !k.is_empty())
-        .map(|k| SecretString::from(k.to_string()));
+    let sparad_nyckel = sparad.and_then(|s| s.api_nyckel.clone());
+    let nyckel_olaslig = sparad.is_some_and(|s| s.nyckel_olaslig);
 
     match protokoll {
         Protokoll::Claude => {
             let nyckel = sparad_nyckel
                 .or_else(|| env_varde(CLAUDE_NYCKLAR).map(SecretString::from))
-                .ok_or_else(|| Fel::regel("Det finns ingen API-nyckel till Claude (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_ANTHROPIC_KEY)"))?;
+                .ok_or_else(|| {
+                    if nyckel_olaslig {
+                        Fel::regel("Den sparade API-nyckeln till Claude kunde inte läsas (t.ex. efter flytt eller återställning). Ange API-nyckeln igen under Företaget → AI.")
+                    } else {
+                        Fel::regel("Det finns ingen API-nyckel till Claude (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_ANTHROPIC_KEY)")
+                    }
+                })?;
             let modell = sparad_modell
                 .or_else(|| (!claude_modell.is_empty()).then_some(claude_modell))
                 .unwrap_or(CLAUDE_FORVAL);
@@ -405,7 +447,13 @@ fn bygg_anslutning(
         Protokoll::OpenAi => {
             let nyckel = sparad_nyckel
                 .or_else(|| env_varde(OPENAI_NYCKLAR).map(SecretString::from))
-                .ok_or_else(|| Fel::regel("Det finns ingen API-nyckel till ChatGPT / OpenAI (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_OPENAI_KEY)"))?;
+                .ok_or_else(|| {
+                    if nyckel_olaslig {
+                        Fel::regel("Den sparade API-nyckeln till ChatGPT / OpenAI kunde inte läsas (t.ex. efter flytt eller återställning). Ange API-nyckeln igen under Företaget → AI.")
+                    } else {
+                        Fel::regel("Det finns ingen API-nyckel till ChatGPT / OpenAI (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_OPENAI_KEY)")
+                    }
+                })?;
             let modell = sparad_modell
                 .or_else(|| (!claude_modell.is_empty()).then_some(claude_modell))
                 .unwrap_or(OPENAI_FORVAL);
@@ -420,7 +468,13 @@ fn bygg_anslutning(
         Protokoll::Gemini => {
             let nyckel = sparad_nyckel
                 .or_else(|| env_varde(GEMINI_NYCKLAR).map(SecretString::from))
-                .ok_or_else(|| Fel::regel("Det finns ingen API-nyckel till Antigravity / Gemini (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_GEMINI_KEY)"))?;
+                .ok_or_else(|| {
+                    if nyckel_olaslig {
+                        Fel::regel("Den sparade API-nyckeln till Antigravity / Gemini kunde inte läsas (t.ex. efter flytt eller återställning). Ange API-nyckeln igen under Företaget → AI.")
+                    } else {
+                        Fel::regel("Det finns ingen API-nyckel till Antigravity / Gemini (spara nyckel i AI-inställningarna eller sätt GRUNDBOK_GEMINI_KEY)")
+                    }
+                })?;
             let modell = sparad_modell
                 .or_else(|| (!claude_modell.is_empty()).then_some(claude_modell))
                 .unwrap_or(GEMINI_FORVAL);
@@ -566,9 +620,7 @@ async fn upptack_moln_leverantorer_med(
     let nyckel_for = |id: &str, env_namn: &[&str]| -> Option<SecretString> {
         sparade
             .get(id)
-            .map(|s| s.api_nyckel.trim())
-            .filter(|k| !k.is_empty())
-            .map(|k| SecretString::from(k.to_string()))
+            .and_then(|s| s.api_nyckel.clone())
             .or_else(|| env_varde(env_namn).map(SecretString::from))
     };
     let url_for = |id: &str, forval: &str| -> String {
@@ -647,13 +699,19 @@ async fn upptack_moln_leverantorer_med(
 }
 
 async fn ladda_sparade(db: &Db, foretag_id: i64) -> Result<HashMap<String, SparadInstallning>> {
-    let rader: Vec<SparadInstallning> = sqlx::query_as(
+    let rader: Vec<SparadInstallningRad> = sqlx::query_as(
         "SELECT leverantor, bas_url, modell, api_nyckel FROM ai_installning WHERE foretag_id = ? ORDER BY leverantor",
     )
     .bind(foretag_id)
     .fetch_all(db.pool())
     .await?;
-    Ok(rader.into_iter().map(|r| (r.leverantor.clone(), r)).collect())
+    Ok(rader
+        .into_iter()
+        .map(|r| {
+            let s = dekryptera_rad(db, foretag_id, r);
+            (s.leverantor.clone(), s)
+        })
+        .collect())
 }
 
 fn har_env_nyckel_for(lev: &str) -> bool {
@@ -705,8 +763,9 @@ pub async fn oversikt_for_foretag(db: &Db, server_url: &str, foretag_id: i64) ->
             leverantor: s.leverantor.clone(),
             bas_url: s.bas_url.clone(),
             modell: s.modell.clone(),
-            har_nyckel: !s.api_nyckel.trim().is_empty(),
+            har_nyckel: s.api_nyckel.is_some(),
             har_env_nyckel: har_env_nyckel_for(&s.leverantor),
+            nyckel_olaslig: s.nyckel_olaslig,
         })
         .collect();
     for lev in ["claude", "codex", "agy"] {
@@ -717,6 +776,7 @@ pub async fn oversikt_for_foretag(db: &Db, server_url: &str, foretag_id: i64) ->
                 modell: String::new(),
                 har_nyckel: false,
                 har_env_nyckel: true,
+                nyckel_olaslig: false,
             });
         }
     }
@@ -772,12 +832,7 @@ pub async fn proba_leverantor(
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .map(|k| SecretString::from(k.to_string()))
-        .or_else(|| {
-            sparad
-                .map(|s| s.api_nyckel.trim())
-                .filter(|k| !k.is_empty())
-                .map(|k| SecretString::from(k.to_string()))
-        })
+        .or_else(|| sparad.and_then(|s| s.api_nyckel.clone()))
         .or_else(|| match lev.as_str() {
             "claude" => env_varde(CLAUDE_NYCKLAR).map(SecretString::from),
             "codex" => env_varde(OPENAI_NYCKLAR).map(SecretString::from),
@@ -796,6 +851,11 @@ pub async fn proba_leverantor(
     match lev.as_str() {
         "claude" | "codex" | "agy" => {
             let Some(key) = nyckel else {
+                let fel = if sparad.is_some_and(|s| s.nyckel_olaslig) {
+                    "Den sparade API-nyckeln kunde inte läsas (t.ex. efter flytt eller återställning). Ange den igen."
+                } else {
+                    "Ingen API-nyckel angiven eller sparad"
+                };
                 return Ok(ProbeSvar {
                     ok: false,
                     leverantor: lev.clone(),
@@ -807,7 +867,7 @@ pub async fn proba_leverantor(
                     .to_string(),
                     url: base.to_string(),
                     modeller: Vec::new(),
-                    fel: Some("Ingen API-nyckel angiven eller sparad".to_string()),
+                    fel: Some(fel.to_string()),
                 });
             };
             let (protokoll, req) = match lev.as_str() {
@@ -947,7 +1007,7 @@ pub async fn spara_installning(
         None => None,
     };
 
-    let befintlig: Option<SparadInstallning> = sqlx::query_as(
+    let befintlig: Option<SparadInstallningRad> = sqlx::query_as(
         "SELECT leverantor, bas_url, modell, api_nyckel FROM ai_installning WHERE foretag_id = ? AND leverantor = ?",
     )
     .bind(ctx.id())
@@ -966,7 +1026,7 @@ pub async fn spara_installning(
     let slutlig_nyckel = if rensa_nyckel {
         String::new()
     } else if let Some(k) = api_nyckel.map(str::trim).filter(|k| !k.is_empty()) {
-        k.to_string()
+        db.nyckelskydd().kryptera(ctx.id(), &sparad_lev, k)?
     } else {
         befintlig.as_ref().map(|b| b.api_nyckel.clone()).unwrap_or_default()
     };

@@ -32,6 +32,7 @@ pub mod inventarier;
 pub mod k2_ab;
 pub mod kontroll;
 pub mod kontoplan;
+pub mod konteringsmall;
 pub mod kundfil;
 pub mod loggning;
 pub mod mall;

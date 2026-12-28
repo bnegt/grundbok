@@ -378,6 +378,7 @@ impl Miljo {
         let fel = self.kor(&hb, "lagg_till_delagare", fel).await["id"].clone();
         self.kor(&hb, "ta_bort_delagare", json!({ "delagare_id": fel })).await;
         self.bokfor(&hb, "2024-01-02", &[(1910, 10_000), (3004, -10_000)]).await;
+        self.kor(&hb, "bokfor_eget_uttag", json!({ "datum": "2024-01-05", "belopp_ore": 5_000, "bankkonto": 1910, "delagare_id": andra })).await;
         let ar = self.ar(&hb, 2024).await;
         self.kor(&hb, "bekrafta_resultatfordelning", json!({ "ar_id": ar })).await;
     }

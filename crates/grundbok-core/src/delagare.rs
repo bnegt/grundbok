@@ -350,3 +350,149 @@ pub(crate) fn dela_som_resultatet(delagare: &[Delagare], delar: &BTreeMap<u8, Or
         .collect();
     fordela_hb(&vikter, belopp)
 }
+
+/// Uppgifter för att bokföra ett eget uttag i enskild firma, handelsbolag eller kommanditbolag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgetUttag {
+    pub datum: chrono::NaiveDate,
+    pub belopp_ore: Ore,
+    #[serde(default)]
+    pub bankkonto: Option<u16>,
+    #[serde(default)]
+    pub delagare_id: Option<i64>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub bankrad_id: Option<i64>,
+}
+
+async fn forbered_eget_uttag(
+    conn: &mut SqliteConnection,
+    ctx: &ForetagCtx,
+    uttag: &EgetUttag,
+) -> Result<tjanst::NyVerifikation> {
+    if uttag.belopp_ore.raw() <= 0 {
+        return Err(Fel::regel("Beloppet måste vara större än noll"));
+    }
+    let (form_str,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?")
+        .bind(ctx.id())
+        .fetch_one(&mut *conn)
+        .await?;
+    let form = crate::types::Bolagsform::parse(&form_str)?;
+
+    let (uttagskonto, motpart, standard_text) = match form {
+        crate::types::Bolagsform::Ab => {
+            return Err(Fel::regel(
+                "Aktiebolag gör inte egna uttag. Ta ut lön eller utdelning i stället.",
+            ));
+        }
+        crate::types::Bolagsform::Enskild => (2013_u16, "Eget uttag".to_string(), "Eget uttag".to_string()),
+        crate::types::Bolagsform::Hb | crate::types::Bolagsform::Kb => {
+            let did = uttag
+                .delagare_id
+                .ok_or_else(|| Fel::regel("Välj vilken delägare som gör uttaget"))?;
+            let d: Delagare = sqlx::query_as("SELECT * FROM delagare WHERE id = ? AND foretag_id = ?")
+                .bind(did)
+                .bind(ctx.id())
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| Fel::saknas("Delägaren finns inte"))?;
+            let plats = u8::try_from(d.plats).map_err(|_| Fel::regel("Ogiltig delägarplats"))?;
+            let konto = kontoplan::delagarkonto(plats, "uttag")
+                .ok_or_else(|| Fel::regel("Ogiltig delägarplats (måste vara 1–4)"))?;
+            let namn = d.namn.clone();
+            (konto, namn.clone(), format!("Eget uttag, {namn}"))
+        }
+    };
+
+    let bankkonto = if let Some(bid) = uttag.bankrad_id {
+        let rad: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT t.status, t.ore, i.konto_id \
+             FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+             WHERE t.id = ? AND i.foretag_id = ?",
+        )
+        .bind(bid)
+        .bind(ctx.id())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((status, rad_ore, imp_konto)) = rad else {
+            return Err(Fel::saknas("Bankraden finns inte"));
+        };
+        if status != "ny" {
+            return Err(Fel::konflikt("Bankraden är redan hanterad"));
+        }
+        if rad_ore >= 0 {
+            return Err(Fel::regel("Bankraden är en insättning och kan inte bokföras som eget uttag"));
+        }
+        if -rad_ore != uttag.belopp_ore.raw() {
+            return Err(Fel::regel(format!(
+                "Bankraden är på {} kr men uttaget är på {} kr",
+                Ore(-rad_ore).kr(),
+                uttag.belopp_ore.kr()
+            )));
+        }
+        let imp_konto = u16::try_from(imp_konto).map_err(|_| Fel::regel("Ogiltigt bankkonto på bankraden"))?;
+        if let Some(valt) = uttag.bankkonto {
+            if valt != imp_konto {
+                return Err(Fel::regel(format!(
+                    "Bankraden hör till konto {imp_konto}, inte {valt}"
+                )));
+            }
+        }
+        imp_konto
+    } else {
+        uttag.bankkonto.unwrap_or(kontoplan::BANK)
+    };
+    if !(1900..=1999).contains(&bankkonto) {
+        return Err(Fel::regel("Välj ett bank- eller kassakonto (1900–1999)"));
+    }
+
+    let text = if uttag.text.trim().is_empty() {
+        standard_text
+    } else {
+        uttag.text.trim().to_string()
+    };
+    Ok(tjanst::NyVerifikation {
+        datum: uttag.datum,
+        text,
+        motpart,
+        hanvisning: String::new(),
+        kalla: if uttag.bankrad_id.is_some() { "bank" } else { "manuell" }.to_string(),
+        rader: vec![
+            tjanst::NyRad { konto: uttagskonto, ore: uttag.belopp_ore },
+            tjanst::NyRad { konto: bankkonto, ore: -uttag.belopp_ore },
+        ],
+        rattar_id: None,
+        i_last_period: false,
+    })
+}
+
+/// Provkör ett eget uttag utan att spara något i databasen.
+pub async fn provkor_eget_uttag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    uttag: &EgetUttag,
+) -> Result<tjanst::ProvkorResultat> {
+    let ny = {
+        let mut conn = db.pool().acquire().await?;
+        forbered_eget_uttag(&mut conn, ctx, uttag).await?
+    };
+    tjanst::provkor(db, ctx, &ny).await
+}
+
+/// Bokför ett eget uttag (och kopplar eventuell bankrad så att den inte bokförs två gånger).
+pub async fn bokfor_eget_uttag(
+    db: &Db,
+    ctx: &ForetagCtx,
+    uttag: &EgetUttag,
+) -> Result<tjanst::VerifikationMedRader> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_handelse(ctx, "bokfor_eget_uttag").await?;
+    let ny = forbered_eget_uttag(&mut tx, ctx, uttag).await?;
+    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny).await?;
+    if let Some(bid) = uttag.bankrad_id {
+        crate::bank::koppla_bankrad_tx(&mut tx, ctx, bid, ver.verifikation.id).await?;
+    }
+    tx.commit().await?;
+    Ok(ver)
+}

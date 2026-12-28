@@ -307,6 +307,25 @@ async fn rader_inlasta_med_kopdag_kanns_igen_vid_granskning_med_bokforingsdag() 
     assert!(!g4.rader[0].finns && g4.rader[0].liknar.is_none(), "månatlig betalning ska inte flaggas som dubblett");
 }
 
+#[tokio::test]
+async fn binara_filer_nekas_vid_text_och_csv_granskning() {
+    let m = miljo().await;
+    for ogiltig in [
+        "%PDF-1.7\n1 0 obj",
+        "PK\x03\x04\x14\x00_rels/.rels",
+        "\u{00d0}\u{00cf}\x11\u{00e0}gammal excel",
+        "\u{0089}PNG\r\n\x1a\n",
+        "text med\0nul-byte",
+    ] {
+        let fel = bankfil::granska_csv(&m.db, &m.ctx, &fil(ogiltig)).await.unwrap_err();
+        assert!(fel.to_string().contains("CSV"), "oväntat fel för {ogiltig:?}: {fel}");
+    }
+    // Vanlig CSV med åäö, tankstreck och BOM fungerar som förut
+    let ok = "\u{feff}Datum;Text;Belopp\n2026-03-02;Åhléns – Överföring;-100,00\n";
+    let g = bankfil::granska_csv(&m.db, &m.ctx, &fil(ok)).await.unwrap();
+    assert_eq!(g.rader.len(), 1);
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
     let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None, referens: None };

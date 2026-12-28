@@ -491,8 +491,43 @@ fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
     Ok((avgransare, form, alla))
 }
 
+/// Avvisar uppenbara binärfiler (PDF, bilder, ZIP/Excel m.fl.) som skickats som CSV eller inklistrad text.
+pub fn kontrollera_textinnehall(innehall: &str) -> Result<()> {
+    let ren = innehall.trim_start_matches('\u{feff}');
+    let ogiltig = || {
+        Fel::regel(
+            "Filen är inte en textfil (PDF, bilder och binärfiler går inte att läsa som CSV). Välj CSV eller Excel (.xlsx) när du exporterar från banken.",
+        )
+    };
+    if ren.starts_with("%PDF-")
+        || ren.starts_with("PK\x03\x04")
+        || ren.starts_with("\u{00d0}\u{00cf}\x11\u{00e0}")
+        || ren.starts_with("\u{0089}PNG")
+        || ren.starts_with("\u{00ff}\u{00d8}\u{00ff}")
+        || ren.starts_with("GIF8")
+    {
+        return Err(ogiltig());
+    }
+    let mut antal = 0usize;
+    let mut kontroll = 0usize;
+    for ch in ren.chars().take(8192) {
+        if ch == '\0' {
+            return Err(ogiltig());
+        }
+        antal += 1;
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\x0c') {
+            kontroll += 1;
+        }
+    }
+    if antal > 0 && kontroll * 50 > antal {
+        return Err(ogiltig());
+    }
+    Ok(())
+}
+
 /// Läser en CSV-fil och visar hur den skulle importeras. Sparar inget.
 pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Result<Forhandsgranskning> {
+    kontrollera_textinnehall(g.innehall)?;
     let (avgransare, mut form, alla) = formen(g)?;
     let sparade = match mallnyckel(&form.rubriker) {
         Some(nyckel) if g.kolumner.is_none() => {
@@ -526,6 +561,7 @@ pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Resul
 
 /// Läser inklistrad text och visar hur den skulle importeras. Sparar inget.
 pub async fn granska_klistrad(db: &Db, ctx: &ForetagCtx, konto: u16, text: &str) -> Result<Forhandsgranskning> {
+    kontrollera_textinnehall(text)?;
     granskat(db, ctx, konto, None, las_klistrad(text)).await
 }
 

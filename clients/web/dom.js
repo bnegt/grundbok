@@ -130,12 +130,35 @@ export function handling(text, nar, { klass = "lank", fraga } = {}) {
   return el("div", {}, knapp, fel);
 }
 
+/** Kontrollerar om råa bytes ser ut som en binärfil (PDF, bild, ZIP/Excel m.fl.) i stället för text. */
+function arBinarFil(bytes) {
+  const borjar = (...sig) => sig.every((b, i) => bytes[i] === b);
+  if (borjar(0x25, 0x50, 0x44, 0x46, 0x2d)) return true; // %PDF-
+  if (borjar(0x50, 0x4b, 0x03, 0x04)) return true; // ZIP / .xlsx / .docx
+  if (borjar(0xd0, 0xcf, 0x11, 0xe0)) return true; // Äldre binär Excel (.xls) / OLE2
+  if (borjar(0x89, 0x50, 0x4e, 0x47)) return true; // PNG
+  if (borjar(0xff, 0xd8, 0xff)) return true; // JPEG
+  if (borjar(0x47, 0x49, 0x46, 0x38)) return true; // GIF
+  if (borjar(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return true; // WebP
+  const prov = bytes.subarray(0, Math.min(bytes.length, 8192));
+  let kontroll = 0;
+  for (const b of prov) {
+    if (b === 0) return true;
+    if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c) kontroll += 1;
+  }
+  return prov.length > 0 && kontroll * 50 > prov.length;
+}
+
 /** Texten i en CSV-fil. De är ofta sparade i Windows gamla teckenkodning i stället för UTF-8. */
 export async function lasText(fil) {
   const data = await fil.arrayBuffer();
+  const bytes = new Uint8Array(data);
+  if (arBinarFil(bytes)) {
+    throw new Error("Filen går inte att läsa som text. Välj CSV eller Excel (.xlsx) när du exporterar från banken.");
+  }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    return new TextDecoder("windows-1252").decode(data);
+    return new TextDecoder("windows-1252").decode(bytes);
   }
 }

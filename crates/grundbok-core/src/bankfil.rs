@@ -1,0 +1,400 @@
+//! Tolkar bankfiler och inklistrad text, och visar hur de blir innan något importeras.
+
+use std::collections::HashMap;
+
+use chrono::{Datelike, NaiveDate};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::bank::{finns_redan, ImporteradRad};
+use crate::ctx::ForetagCtx;
+use crate::db::Db;
+use crate::types::{Fel, Ore, Result};
+
+/// Vilken kolumn i en CSV-fil som innehåller vad, räknat från noll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kolumner {
+    pub datum: usize,
+    pub text: usize,
+    pub belopp: usize,
+    #[serde(default)]
+    pub saldo: Option<usize>,
+}
+
+/// En rad som kunde läsas, med sitt radnummer i filen (från ett).
+#[derive(Debug, Clone)]
+pub struct LastRad {
+    pub rad: usize,
+    pub data: ImporteradRad,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OlastRad {
+    pub rad: usize,
+    pub text: String,
+    pub orsak: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tolkning {
+    pub rader: Vec<LastRad>,
+    pub olasta: Vec<OlastRad>,
+}
+
+impl Tolkning {
+    /// Raderna med uppgift om de ska importeras. Utan `valda` tas alla med, och då måste alla gå att läsa.
+    pub fn valj(self, valda: Option<&[usize]>) -> Result<Vec<(ImporteradRad, bool)>> {
+        let Some(valda) = valda else {
+            if let Some(o) = self.olasta.first() {
+                return Err(Fel::regel(format!("Rad {}: {}", o.rad, o.orsak)));
+            }
+            return Ok(self.rader.into_iter().map(|r| (r.data, true)).collect());
+        };
+        if valda.is_empty() {
+            return Err(Fel::regel("Välj minst en rad"));
+        }
+        if let Some(saknas) = valda.iter().find(|v| !self.rader.iter().any(|r| r.rad == **v)) {
+            return Err(Fel::regel(format!("Rad {saknas} går inte att läsa")));
+        }
+        Ok(self.rader.into_iter().map(|r| { let vald = valda.contains(&r.rad); (r.data, vald) }).collect())
+    }
+}
+
+/// Datum som bankerna skriver dem. Format där dag och månad kan förväxlas tas inte emot.
+fn tolka_datum(s: &str) -> Option<NaiveDate> {
+    let s = s.trim();
+    let format = match s.len() {
+        8 if s.bytes().all(|b| b.is_ascii_digit()) => "%Y%m%d",
+        10 if s.contains('/') => "%Y/%m/%d",
+        _ => "%Y-%m-%d",
+    };
+    NaiveDate::parse_from_str(s, format).ok().filter(|d| (1990..2100).contains(&d.year()))
+}
+
+fn poster(innehall: &str, avgransare: u8) -> Vec<(usize, csv::Result<csv::StringRecord>)> {
+    let mut lasare = csv::ReaderBuilder::new()
+        .delimiter(avgransare)
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(innehall.trim_start_matches('\u{feff}').as_bytes());
+    let mut ut = Vec::new();
+    let mut post = csv::StringRecord::new();
+    loop {
+        let fore = lasare.position().line() as usize;
+        match lasare.read_record(&mut post) {
+            Ok(false) => return ut,
+            Ok(true) => ut.push((post.position().map_or(fore, |p| p.line() as usize), Ok(post.clone()))),
+            Err(e) => ut.push((fore, Err(e))),
+        }
+    }
+}
+
+/// Tolkar en CSV-fil. Rader till och med `rubrikrad` hoppas över.
+pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) -> Tolkning {
+    let mut ut = Tolkning::default();
+    for (rad, post) in poster(innehall, avgransare).into_iter().filter(|(rad, _)| *rad > rubrikrad) {
+        let post = match post {
+            Ok(p) => p,
+            Err(e) => {
+                ut.olasta.push(OlastRad { rad, text: String::new(), orsak: e.to_string() });
+                continue;
+            }
+        };
+        let falt = |i: usize| post.get(i).unwrap_or("").trim();
+        let (datum, belopp) = (falt(k.datum), falt(k.belopp));
+        if datum.is_empty() && belopp.is_empty() {
+            continue;
+        }
+        let tolkad = || -> Result<ImporteradRad> {
+            Ok(ImporteradRad {
+                datum: tolka_datum(datum).ok_or_else(|| Fel::regel(format!("ogiltigt datum '{datum}'")))?,
+                text: falt(k.text).to_string(),
+                ore: Ore::parse_kr(belopp)?,
+                saldo_ore: match k.saldo.map(falt) {
+                    Some(s) if !s.is_empty() => Some(Ore::parse_kr(s)?),
+                    _ => None,
+                },
+            })
+        };
+        match tolkad() {
+            Ok(data) => ut.rader.push(LastRad { rad, data }),
+            Err(e) => {
+                let text = post.iter().collect::<Vec<_>>().join(char::from(avgransare).to_string().as_str());
+                ut.olasta.push(OlastRad { rad, text, orsak: e.to_string() });
+            }
+        }
+    }
+    ut
+}
+
+/// Tolkar inklistrad text med datum, text, belopp och eventuellt saldo på varje rad.
+pub fn las_klistrad(text: &str) -> Tolkning {
+    // Mellanslag skiljer tusental men aldrig tabb, annars blir "Faktura 2 <tabb> 125,00" till 2 125,00
+    let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2}))?$")
+        .expect("giltigt regex");
+    let mut ut = Tolkning::default();
+    for (i, hel) in text.lines().enumerate() {
+        let (rad, hel) = (i + 1, hel.trim());
+        if hel.is_empty() {
+            continue;
+        }
+        let tolkad = || -> Result<ImporteradRad> {
+            let c = re.captures(hel).ok_or_else(|| Fel::regel("Raden har inte datum, text och belopp"))?;
+            Ok(ImporteradRad {
+                datum: tolka_datum(&c[1]).ok_or_else(|| Fel::regel(format!("Ogiltigt datum: {}", &c[1])))?,
+                text: c[2].trim().to_string(),
+                ore: Ore::parse_kr(&c[3])?,
+                saldo_ore: c.get(4).map(|m| Ore::parse_kr(m.as_str())).transpose()?,
+            })
+        };
+        match tolkad() {
+            Ok(data) => ut.rader.push(LastRad { rad, data }),
+            Err(e) => ut.olasta.push(OlastRad { rad, text: hel.to_string(), orsak: e.to_string() }),
+        }
+    }
+    ut
+}
+
+const AVGRANSARE: [u8; 4] = [b';', b'\t', b',', b'|'];
+
+/// Ett belopp med ören eller tecken, till skillnad från ett kontonummer eller en referens.
+fn ar_belopp(s: &str) -> bool {
+    let s = s.trim();
+    s.bytes().any(|b| b.is_ascii_digit()) && Ore::parse_kr(s).is_ok()
+}
+
+fn har_datum(p: &csv::StringRecord) -> bool {
+    p.iter().any(|f| tolka_datum(f).is_some())
+}
+
+/// En rad med en affärshändelse har ett datum och ett belopp.
+fn ar_datarad(p: &csv::StringRecord) -> bool {
+    p.len() >= 3 && har_datum(p) && p.iter().any(|f| tolka_datum(f).is_none() && ar_belopp(f))
+}
+
+fn gissa_avgransare(innehall: &str) -> u8 {
+    let mut bast = (0, b';');
+    for a in AVGRANSARE {
+        let antal = poster(innehall, a).iter().filter(|(_, p)| p.as_ref().is_ok_and(ar_datarad)).count();
+        if antal > bast.0 {
+            bast = (antal, a);
+        }
+    }
+    bast.1
+}
+
+/// Kolumnen vars rubrik passar bäst. Namnen står i den ordning de föredras.
+fn med_rubrik(rubriker: &[String], namn: &[&str], duger: impl Fn(usize) -> bool) -> Option<usize> {
+    let sma: Vec<String> = rubriker.iter().map(|r| r.trim().to_lowercase()).collect();
+    let hitta = |passar: &dyn Fn(&str, &str) -> bool| {
+        namn.iter().find_map(|n| (0..sma.len()).find(|&i| passar(&sma[i], n) && duger(i)))
+    };
+    hitta(&|r, n| r == n).or_else(|| hitta(&|r, n| r.contains(n)))
+}
+
+fn gissa_kolumner(rubriker: &[String], data: &[&csv::StringRecord]) -> Option<Kolumner> {
+    let antal = data.iter().map(|p| p.len()).max()?;
+    let alla = |i: usize, f: &dyn Fn(&str) -> bool| {
+        let mut ifyllda = data.iter().filter_map(|p| p.get(i)).map(str::trim).filter(|s| !s.is_empty()).peekable();
+        ifyllda.peek().is_some() && ifyllda.all(f)
+    };
+    let datumkolumn = |i: usize| alla(i, &|s| tolka_datum(s).is_some());
+    let beloppskolumn = |i: usize| !datumkolumn(i) && alla(i, &ar_belopp);
+
+    let datum = med_rubrik(rubriker, &["bokföringsdag", "bokföringsdatum", "bokförd", "transaktionsdatum", "transaktionsdag", "datum", "date"], datumkolumn)
+        .or_else(|| (0..antal).find(|&i| datumkolumn(i)))?;
+    let saldo = med_rubrik(rubriker, &["bokfört saldo", "saldo", "balance"], beloppskolumn);
+    let belopp = med_rubrik(rubriker, &["belopp", "amount", "insättning/uttag"], |i| Some(i) != saldo && beloppskolumn(i))
+        .or_else(|| {
+            let med_oren = |s: &str| s.contains([',', '.', '-', '−']);
+            (0..antal).find(|&i| Some(i) != saldo && beloppskolumn(i) && data.iter().any(|p| p.get(i).is_some_and(med_oren)))
+        })?;
+    let ledig = |i: usize| i != datum && i != belopp && Some(i) != saldo;
+    let text = med_rubrik(rubriker, &["beskrivning", "text", "transaktion", "rubrik", "meddelande", "mottagare", "namn", "referens", "description"], |i| {
+        ledig(i) && !datumkolumn(i) && !beloppskolumn(i)
+    })
+    .or_else(|| {
+        let bokstaver = |i: usize| data.iter().filter_map(|p| p.get(i)).flat_map(str::chars).filter(|c| c.is_alphabetic()).count();
+        (0..antal).filter(|&i| ledig(i)).max_by_key(|&i| (bokstaver(i), std::cmp::Reverse(i)))
+    })?;
+    Some(Kolumner { datum, text, belopp, saldo })
+}
+
+/// Vad som ska förhandsgranskas. Det som utelämnas gissas.
+#[derive(Debug, Clone, Default)]
+pub struct Granskning<'a> {
+    pub innehall: &'a str,
+    pub konto: u16,
+    pub avgransare: Option<u8>,
+    pub rubrikrad: Option<usize>,
+    pub kolumner: Option<Kolumner>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GranskadRad {
+    /// Radnumret i filen. Används i `valda` vid importen.
+    pub rad: usize,
+    #[serde(flatten)]
+    pub data: ImporteradRad,
+    /// Raden är redan importerad.
+    pub finns: bool,
+}
+
+/// Hur en CSV-fil har tolkats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Filform {
+    pub avgransare: char,
+    /// Raden med rubrikerna. Noll om filen saknar rubriker.
+    pub rubrikrad: usize,
+    pub rubriker: Vec<String>,
+    /// De första raderna som de står i filen.
+    pub prov: Vec<Vec<String>>,
+    pub kolumner: Option<Kolumner>,
+    /// `valda`, `sparade`, `gissade` eller `saknas`.
+    pub kalla: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Forhandsgranskning {
+    /// Saknas för inklistrad text.
+    pub fil: Option<Filform>,
+    pub rader: Vec<GranskadRad>,
+    pub olasta: Vec<OlastRad>,
+    pub varningar: Vec<String>,
+}
+
+const MAX_SALDOVARNINGAR: usize = 5;
+
+/// Jämför varje rads saldo med raden intill. Banken kan ha den senaste raden först eller sist.
+fn saldovarningar(rader: &[LastRad]) -> Vec<String> {
+    let glapp = |senaste_forst: bool| -> Vec<(usize, usize)> {
+        rader
+            .windows(2)
+            .filter_map(|par| {
+                let (a, b) = (&par[0], &par[1]);
+                let (sa, sb) = (a.data.saldo_ore?.raw(), b.data.saldo_ore?.raw());
+                let stammer = if senaste_forst { sa - a.data.ore.raw() == sb } else { sa + b.data.ore.raw() == sb };
+                (!stammer).then_some((a.rad, b.rad))
+            })
+            .collect()
+    };
+    let (sist, forst) = (glapp(false), glapp(true));
+    let glappen = if forst.len() < sist.len() { forst } else { sist };
+    let jamforda = rader.windows(2).filter(|p| p.iter().all(|r| r.data.saldo_ore.is_some())).count();
+    if glappen.len() > MAX_SALDOVARNINGAR || (jamforda > 2 && glappen.len() * 2 > jamforda) {
+        return vec![format!("Saldona går inte ihop på {} ställen. Kontrollera kolumnerna för belopp och saldo.", glappen.len())];
+    }
+    glappen
+        .into_iter()
+        .map(|(a, b)| format!("Saldot går inte ihop mellan rad {a} och {b}. En rad kan saknas."))
+        .collect()
+}
+
+/// Nyckeln i `bankmall`: rubrikerna, så att samma banks filer känns igen. Mallarna delas av alla företag, så en rad
+/// med siffror sparas aldrig. Den kan vara en affärshändelse eller ett kontonummer.
+fn mallnyckel(rubriker: &[String]) -> Option<String> {
+    let nyckel = rubriker.iter().map(|r| r.trim().to_lowercase()).collect::<Vec<_>>().join("|");
+    let bokstaver = nyckel.chars().any(char::is_alphabetic);
+    (bokstaver && !nyckel.chars().any(|c| c.is_ascii_digit())).then_some(nyckel)
+}
+
+fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Vec<(usize, csv::Result<csv::StringRecord>)>)> {
+    let avgransare = g.avgransare.unwrap_or_else(|| gissa_avgransare(g.innehall));
+    let alla = poster(g.innehall, avgransare);
+    let forsta = alla.iter().position(|(_, p)| p.as_ref().is_ok_and(ar_datarad));
+    let rubrikrad = match (g.rubrikrad, forsta) {
+        (Some(r), _) => r,
+        // Det som står direkt före den första affärshändelsen
+        (None, Some(i)) if i > 0 => alla[i - 1].0,
+        (None, Some(_)) => 0,
+        (None, None) => alla.first().map_or(0, |(rad, _)| *rad),
+    };
+    let falt = |p: &csv::StringRecord| p.iter().map(|f| f.trim().to_string()).collect::<Vec<_>>();
+    let rubriker = alla
+        .iter()
+        .find(|(rad, _)| *rad == rubrikrad)
+        .and_then(|(_, p)| p.as_ref().ok())
+        .map(falt)
+        .unwrap_or_default();
+    let prov = alla.iter().filter(|(rad, _)| *rad > rubrikrad).filter_map(|(_, p)| p.as_ref().ok()).take(5).map(falt).collect();
+    let form = Filform { avgransare: char::from(avgransare), rubrikrad, rubriker, prov, kolumner: None, kalla: "saknas".into() };
+    Ok((avgransare, form, alla))
+}
+
+/// Läser en CSV-fil och visar hur den skulle importeras. Sparar inget.
+pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Result<Forhandsgranskning> {
+    let (avgransare, mut form, alla) = formen(g)?;
+    let sparade = match mallnyckel(&form.rubriker) {
+        Some(nyckel) if g.kolumner.is_none() => {
+            let rad: Option<(String,)> = sqlx::query_as("SELECT kolumner FROM bankmall WHERE rubriker = ?")
+                .bind(nyckel)
+                .fetch_optional(db.pool())
+                .await?;
+            rad.and_then(|(k,)| serde_json::from_str::<Kolumner>(&k).ok())
+        }
+        _ => None,
+    };
+    let (kolumner, kalla) = if g.kolumner.is_some() {
+        (g.kolumner, "valda")
+    } else if sparade.is_some() {
+        (sparade, "sparade")
+    } else {
+        let data: Vec<&csv::StringRecord> = alla
+            .iter()
+            .filter(|(rad, _)| *rad > form.rubrikrad)
+            .filter_map(|(_, p)| p.as_ref().ok())
+            .filter(|p| ar_datarad(p))
+            .collect();
+        let gissade = gissa_kolumner(&form.rubriker, &data);
+        (gissade, if gissade.is_some() { "gissade" } else { "saknas" })
+    };
+    form.kolumner = kolumner;
+    form.kalla = kalla.into();
+    let tolkning = kolumner.map(|k| las_csv(g.innehall, avgransare, k, form.rubrikrad)).unwrap_or_default();
+    granskat(db, ctx, g.konto, Some(form), tolkning).await
+}
+
+/// Läser inklistrad text och visar hur den skulle importeras. Sparar inget.
+pub async fn granska_klistrad(db: &Db, ctx: &ForetagCtx, konto: u16, text: &str) -> Result<Forhandsgranskning> {
+    granskat(db, ctx, konto, None, las_klistrad(text)).await
+}
+
+async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t: Tolkning) -> Result<Forhandsgranskning> {
+    let varningar = saldovarningar(&t.rader);
+    let mut conn = db.pool().acquire().await?;
+    let mut sedda: HashMap<_, (i64, i64)> = HashMap::new();
+    let mut rader = Vec::with_capacity(t.rader.len());
+    for LastRad { rad, data } in t.rader {
+        let nyckel = (data.datum, data.text.trim().to_lowercase(), data.ore.raw());
+        if !sedda.contains_key(&nyckel) {
+            sedda.insert(nyckel.clone(), (finns_redan(&mut conn, ctx.id(), konto, &data).await?, 0));
+        }
+        let finns = sedda.get_mut(&nyckel).is_some_and(|(fanns, antal)| {
+            *antal += 1;
+            *antal <= *fanns
+        });
+        rader.push(GranskadRad { rad, data, finns });
+    }
+    Ok(Forhandsgranskning { fil, rader, olasta: t.olasta, varningar })
+}
+
+/// Sparar kolumnvalet, så att nästa fil med samma rubriker känns igen. Gör inget om filen saknar rubriker.
+pub async fn spara_kolumnval(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>, kolumner: Kolumner) -> Result<()> {
+    let (_, form, _) = formen(g)?;
+    let Some(nyckel) = mallnyckel(&form.rubriker) else { return Ok(()) };
+    let json = serde_json::to_string(&kolumner)?;
+    let mut tx = db.begin_handelse(ctx, "spara_kolumnval").await?;
+    let andrat = sqlx::query(
+        "INSERT INTO bankmall (rubriker, kolumner) VALUES (?, ?) \
+         ON CONFLICT (rubriker) DO UPDATE SET kolumner = excluded.kolumner WHERE kolumner <> excluded.kolumner",
+    )
+    .bind(nyckel)
+    .bind(json)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if andrat == 0 {
+        return tx.rollback().await;
+    }
+    tx.commit().await
+}

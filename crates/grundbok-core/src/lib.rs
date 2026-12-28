@@ -9,6 +9,7 @@ pub mod arsbokslut;
 pub mod auth;
 pub mod avlasning;
 pub mod bank;
+pub mod bankfil;
 pub mod bankforslag;
 pub mod betalning;
 pub mod bokslut;

@@ -43,6 +43,7 @@ use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
 use grundbok_core::paket;
 use grundbok_core::pdf;
+use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
 use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
@@ -259,6 +260,8 @@ fn default_version() -> String {
         hamta_foretag_ep,
         lista_konton_ep,
         lista_bankkonton_ep,
+        granska_bankimport_ep,
+        lista_bankimporter_ep,
         hamta_mall_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
@@ -2150,8 +2153,42 @@ pub struct BankImportReq {
     #[serde(default = "default_belopp_col")]
     pub belopp_col: usize,
     pub saldo_col: Option<usize>,
+    /// Raden med rubrikerna i en CSV-fil. Rader till och med den hoppas över.
+    #[serde(default = "default_rubrikrad")]
+    pub rubrikrad: usize,
+    /// Radnumren från förhandsgranskningen som ska importeras. Utan den importeras alla.
+    pub valda: Option<Vec<usize>>,
+    /// Kom ihåg kolumnerna till nästa fil med samma rubriker.
+    #[serde(default)]
+    pub spara_kolumner: bool,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BankGranskaReq {
+    /// `"csv"` eller `"klistrad"`.
+    pub format: String,
+    #[serde(default = "default_bankkonto")]
+    pub konto: u16,
+    pub innehall: String,
+    /// Gissas om den utelämnas.
+    pub delimiter: Option<String>,
+    /// Gissas om den utelämnas. Noll om filen saknar rubriker.
+    pub rubrikrad: Option<usize>,
+    /// Numret på varje kolumn från noll. Utan dem används det sparade valet, annars gissas de.
+    #[schema(value_type = Option<Object>)]
+    pub kolumner: Option<Kolumner>,
+}
+
+fn avgransaren(s: &str) -> ApiResult<u8> {
+    match s.as_bytes() {
+        [b @ (b';' | b',' | b'\t' | b'|')] => Ok(*b),
+        _ => Err(Fel::regel("Avgränsaren ska vara semikolon, komma, tabb eller |").into()),
+    }
+}
+
+fn default_rubrikrad() -> usize {
+    1
+}
 fn default_klistrad() -> String {
     "klistrad".to_string()
 }
@@ -2181,26 +2218,27 @@ async fn importera_bank_ep(
     let min_ratt = if q.dry_run { "las" } else { "skriv" };
     let ctx = authenticate(&state, &headers, company_id, min_ratt).await?;
 
-    let (rader, inklistrad) = match req.format.as_str() {
+    let kolumner =
+        Kolumner { datum: req.datum_col, text: req.text_col, belopp: req.belopp_col, saldo: req.saldo_col };
+    let valda = req.valda.as_deref();
+    let mut avgransare = b';';
+    let (markerade, inklistrad) = match req.format.as_str() {
         "csv" => {
-            let delim = req.delimiter.as_bytes().first().copied().unwrap_or(b';');
-            let r = grundbok_core::bank::tolka_csv(
-                req.innehall.as_bytes(),
-                delim,
-                req.datum_col,
-                req.text_col,
-                req.belopp_col,
-                req.saldo_col,
-            )?;
-            (r, false)
+            avgransare = avgransaren(&req.delimiter)?;
+            (bankfil::las_csv(&req.innehall, avgransare, kolumner, req.rubrikrad).valj(valda)?, false)
         }
-        "klistrad" => (grundbok_core::bank::tolka_klistrad(&req.innehall)?, true),
+        "klistrad" if valda.is_some() => (bankfil::las_klistrad(&req.innehall).valj(valda)?, true),
+        "klistrad" => {
+            let rader = grundbok_core::bank::tolka_klistrad(&req.innehall)?;
+            (rader.into_iter().map(|r| (r, true)).collect(), true)
+        }
         other => {
             return Err(ApiError(Fel::regel(format!(
                 "Okänt bankformat '{other}'. Använd 'csv' eller 'klistrad'."
             ))));
         }
     };
+    let rader: Vec<_> = markerade.iter().filter(|(_, vald)| *vald).map(|(r, _)| r).collect();
 
     if q.dry_run {
         return Ok(Json(serde_json::json!({
@@ -2210,19 +2248,33 @@ async fn importera_bank_ep(
         })));
     }
 
+    let utan_kommando = ctx.clone();
     let ctx = ctx.for_kommando("importera_bank");
-    let svar = grundbok_core::bank::spara_bankimport(
+    let svar = grundbok_core::bank::spara_valda_bankrader(
         &state.db,
         &state.store,
         &ctx,
         &req.filnamn,
         req.konto,
         req.innehall.as_bytes(),
-        &rader,
+        &markerade,
         inklistrad,
     )
     .await;
     let (imp_id, nya, dubbletter) = med_logg(&state, Some(ctx.id()), &ctx.actor, "importera_bank", svar).await?;
+    if req.spara_kolumner && !inklistrad {
+        let fil = Granskning {
+            innehall: &req.innehall,
+            konto: req.konto,
+            avgransare: Some(avgransare),
+            rubrikrad: Some(req.rubrikrad),
+            kolumner: None,
+        };
+        // Raderna är redan sparade, så importen ska inte se ut att ha misslyckats
+        if let Err(e) = bankfil::spara_kolumnval(&state.db, &utan_kommando, &fil, kolumner).await {
+            tracing::warn!("Kolumnvalet kunde inte sparas: {e}");
+        }
+    }
 
     let val = serde_json::json!({
         "dry_run": false,
@@ -2240,6 +2292,43 @@ async fn importera_bank_ep(
     sand_handelse(&state, &ctx, ctx.handelse_id(), data).await;
 
     Ok(Json(val))
+}
+
+/// Visar hur en bankfil eller inklistrad text skulle importeras. Sparar inget.
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/bank/import/preview", request_body = BankGranskaReq, responses((status = 200)))]
+async fn granska_bankimport_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<BankGranskaReq>,
+) -> ApiResult<Json<bankfil::Forhandsgranskning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let svar = match req.format.as_str() {
+        "csv" => {
+            let avgransare = req.delimiter.as_deref().map(avgransaren).transpose()?;
+            let fil = Granskning {
+                innehall: &req.innehall,
+                konto: req.konto,
+                avgransare,
+                rubrikrad: req.rubrikrad,
+                kolumner: req.kolumner,
+            };
+            bankfil::granska_csv(&state.db, &ctx, &fil).await?
+        }
+        "klistrad" => bankfil::granska_klistrad(&state.db, &ctx, req.konto, &req.innehall).await?,
+        annat => return Err(Fel::regel(format!("Okänt bankformat '{annat}'. Använd 'csv' eller 'klistrad'.")).into()),
+    };
+    Ok(Json(svar))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/imports", responses((status = 200)))]
+async fn lista_bankimporter_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bank::Bankimport>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bank::lista_importer(&state.db, ctx.id()).await?))
 }
 
 async fn lista_bankrader_ep(
@@ -2388,6 +2477,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/bank/recurring", get(aterkommande_bankrader_ep))
         .route("/api/v1/companies/{company_id}/receipts/{receipt_id}/bank-matches", get(bankkop_for_kvitto_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
+        .route("/api/v1/companies/{company_id}/bank/import/preview", post(granska_bankimport_ep))
+        .route("/api/v1/companies/{company_id}/bank/imports", get(lista_bankimporter_ep))
         .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
         .route(
             "/api/v1/companies/{company_id}/bank/reconciliations",

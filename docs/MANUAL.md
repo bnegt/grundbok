@@ -55,7 +55,7 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
 - Under **Kunder** lägger du till och ändrar kunder. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
-- Under **Bank** klistrar du in rader från internetbanken. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Rader som redan finns läggs inte in igen. Bankfiler, regler och avstämning görs genom API:et tills de finns här.
+- Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
 - Glömt lösenord går inte att återställa i webbläsaren än.
@@ -216,6 +216,9 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/ai/discover` | Skanna lokala AI-servrar (Ollama, Strata, LM Studio, vLLM), visa Claude/Codex/AGY-status och färdig MCP-konfig |
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
+| `POST /api/v1/companies/{id}/bank/import/preview` | Visar hur en bankfil (`format: "csv"`) eller inklistrad text (`"klistrad"`) skulle importeras. `delimiter`, `rubrikrad` och `kolumner` gissas om de utelämnas. Varje rad har ett radnummer i `rad` och `finns` om den redan är importerad. Sparar inget |
+| `POST /api/v1/companies/{id}/bank/import` | Importerar. Skicka radnumren i `valda` för att bara ta med några rader, och `spara_kolumner: true` för att komma ihåg kolumnerna |
+| `GET /api/v1/companies/{id}/bank/imports` | Alla importer. De med `kan_angras` kan ångras med `angra_bankimport` |
 | `GET /api/v1/companies/{id}/bank/suggestions` | Förslag för ohanterade bankrader. `forslag` har `slag`, `id`, `konto` och `sakert`, de troligaste först. `slag` är `verifikation`, `kundfaktura`, `leverantorsfaktura`, `kvitto`, `flytt` eller `regel` |
 | `GET /api/v1/companies/{id}/bank/missing-receipts` | Köp som är bokförda från banken men saknar kvitto |
 | `GET /api/v1/companies/{id}/bank/recurring` | Återkommande bankrader som ingen regel passar |

@@ -51,6 +51,7 @@ impl Server {
             service_token_hash: hash_token(TOKEN),
             local_mode,
             sessioner: Default::default(),
+            avslut: Default::default(),
         }));
         Self { app, db, store, _dir: dir }
     }
@@ -223,7 +224,7 @@ async fn pa_en_server_kravs_tjanstetoken_for_den_forsta_anvandaren() {
 #[tokio::test]
 async fn sidan_har_strikt_csp_och_uppladdad_html_visas_inte() {
     let s = Server::ny(true).await;
-    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/oversikt.js", "/webb/verifikationer.js", "/webb/underlag.js", "/webb/rapporter.js", "/webb/granskning.js", "/webb/style.css"] {
+    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/oversikt.js", "/webb/verifikationer.js", "/webb/underlag.js", "/webb/fakturor.js", "/webb/kunder.js", "/webb/foretag.js", "/webb/bank.js", "/webb/rapporter.js", "/webb/granskning.js", "/webb/style.css"] {
         let svar = s.hamta(adress, "").await;
         assert_eq!(svar.status, StatusCode::OK, "{adress}");
         let csp = svar.huvuden[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -272,4 +273,26 @@ async fn rattelse_kan_provkoras_och_blir_likadan_nar_den_bokfors() {
         assert_eq!((ore(&p["rader"]), ore(&g["rader"])), (vantat.to_vec(), vantat.to_vec()), "{del}");
     }
     assert!(!prov.kropp["result"]["ny"]["rader"][0]["kontonamn"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bara_den_inloggade_far_avsluta_och_bara_pa_skrivbordet() {
+    const AVSLUTA: &str = "/api/v1/app/quit";
+    let s = Server::ny(true).await;
+    let post = |huvuden: Vec<(&'static str, String)>| {
+        let s = &s;
+        async move {
+            let huvuden: Vec<(&str, &str)> = huvuden.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            s.anropa(Method::POST, AVSLUTA, &huvuden, None).await.status
+        }
+    };
+    assert_eq!(post(vec![("origin", HAR.into())]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(vec![("authorization", format!("Bearer {TOKEN}"))]).await, StatusCode::UNAUTHORIZED);
+    let inloggad = s
+        .anropa(Method::POST, SETUP, &[("origin", HAR)], Some(json!({"anvandarnamn": "anna", "losenord": "ett-langt-losenord"})))
+        .await;
+    assert_eq!(inloggad.kropp["kan_avslutas"], json!(false));
+    let cookie = inloggad.cookie();
+    assert_eq!(post(vec![("cookie", cookie.clone()), ("origin", "http://127.0.0.1:9999".into())]).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(vec![("cookie", cookie), ("origin", HAR.into())]).await, StatusCode::BAD_REQUEST);
 }

@@ -59,6 +59,7 @@ async fn server() -> (Router, Db, tempfile::TempDir) {
         service_token_hash: hash_token(TOKEN),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     }));
     (app, db, dir)
 }

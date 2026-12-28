@@ -7,7 +7,7 @@
 <thead><tr><th scope="col">Datum</th><th scope="col">Nr</th><th scope="col">Text</th><th scope="col" class="amount">Belopp</th><th scope="col" class="amount">Saldo</th></tr></thead>
 <tbody>
 <tr><td></td><td></td><td>Ingående saldo</td><td></td><td class="amount">{{ k.ingaende|kr }}</td></tr>{% for p in k.poster %}
-<tr><td>{{ p.datum }}</td><td>{{ p.nr }}</td><td>{{ p.text }}{% if p.motpart %}<br><small>{{ p.motpart }}</small>{% endif %}</td><td class="amount">{{ p.ore|kr }}</td><td class="amount">{{ p.saldo|kr }}</td></tr>{% endfor %}
+<tr><td>{{ p.datum }}</td><td><a href="{% url 'grundbok:voucher_detail' p.verifikation_id %}">{{ p.nr }}</a></td><td>{{ p.text }}{% if p.motpart %}<br><small>{{ p.motpart }}</small>{% endif %}</td><td class="amount">{{ p.ore|kr }}</td><td class="amount">{{ p.saldo|kr }}</td></tr>{% endfor %}
 </tbody>
 <tfoot><tr><th scope="row" colspan="4">Utgående saldo</th><td class="amount">{{ k.utgaende|kr }}</td></tr></tfoot>
 </table>

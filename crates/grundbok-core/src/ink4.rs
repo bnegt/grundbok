@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bokslut::fordela_hb;
 use crate::db::Db;
+use crate::delagare;
 use crate::foretag::{alla_konton, Delagare, Rakenskapsar};
 use crate::tjanst;
 use crate::types::{avrunda_kvot, Ore, Result};
@@ -152,7 +152,8 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<Ink4Underlag> {
             .collect()
     };
 
-    let bokf_res_ore = -tjanst::resultat(db, ar.id).await?.raw();
+    let bokfort = tjanst::resultat(db, ar.id).await?;
+    let bokf_res_ore = -bokfort.raw();
     let bokfort_resultat_kr = avrunda_kvot(i128::from(bokf_res_ore), 100);
     let ej_avdragsgilla_kr = avrunda_kvot(i128::from(ej_avdrag_ore), 100);
     let skatt_res_kr = bokfort_resultat_kr + ej_avdragsgilla_kr;
@@ -162,7 +163,8 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<Ink4Underlag> {
             .bind(ar.foretag_id)
             .fetch_all(db.pool())
             .await?;
-    let ford = fordela_hb(&del_rows, Ore(skatt_res_kr * 100));
+    let delar = delagare::arets_delar(db, ar, &del_rows, bokfort).await?;
+    let ford = delagare::dela_som_resultatet(&del_rows, &delar, bokfort, Ore(skatt_res_kr * 100));
     let delagare = del_rows
         .into_iter()
         .map(|d| {

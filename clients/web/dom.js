@@ -7,7 +7,7 @@ export function el(tagg, egenskaper = {}, ...barn) {
     if (namn.startsWith("on")) nod.addEventListener(namn.slice(2), varde);
     else nod.setAttribute(namn, varde === true ? "" : varde);
   }
-  nod.append(...barn.flat().filter((b) => b !== null && b !== undefined && b !== false));
+  nod.append(...barn.flat(Infinity).filter((b) => b !== null && b !== undefined && b !== false));
   return nod;
 }
 
@@ -15,13 +15,27 @@ const belopp = new Intl.NumberFormat("sv-SE", { minimumFractionDigits: 2, maximu
 /** Belopp i ören som kronor, till exempel 1 234,50. */
 export const kr = (ore) => belopp.format(ore / 100);
 
-/** Kronor som användaren har skrivit, till hela ören. Räknas som heltal, så att inget öre försvinner. */
-export function tillOre(text) {
-  const t = text.replace(/\s/g, "");
-  if (t === "") return 0;
-  const delar = /^(\d{1,12})(?:[.,](\d{1,2}))?$/.exec(t);
-  if (!delar) throw new Error(`”${text}” är inte ett belopp. Skriv till exempel 1234,50.`);
-  return Number(delar[1]) * 100 + Number((delar[2] ?? "").padEnd(2, "0"));
+/** Ett skrivet tal till heltal med så många decimaler, så att inget öre försvinner. Ger null om det inte är ett tal. */
+function tillHeltal(text, decimaler) {
+  const delar = /^([-−]?)(\d{1,11})(?:[.,](\d+))?$/.exec(text.replace(/\s/g, ""));
+  if (!delar || (delar[3] ?? "").length > decimaler) return null;
+  const tal = Number(delar[2] + (delar[3] ?? "").padEnd(decimaler, "0"));
+  return delar[1] ? -tal : tal;
+}
+
+/** Kronor som användaren har skrivit, till hela ören. */
+export function tillOre(text, { negativt = false } = {}) {
+  if (text.trim() === "") return 0;
+  const ore = tillHeltal(text, 2);
+  if (ore === null || (ore < 0 && !negativt)) throw new Error(`”${text}” är inte ett belopp. Skriv till exempel 1234,50.`);
+  return ore;
+}
+
+/** Ett antal med upp till tre decimaler, till tusendelar. */
+export function tillTusendelar(text) {
+  const antal = tillHeltal(text, 3);
+  if (antal === null || antal <= 0) throw new Error(`”${text}” är inte ett antal. Skriv till exempel 1,5.`);
+  return antal;
 }
 
 /** Ören som text i ett inmatningsfält. Tomt om beloppet saknas. */
@@ -76,4 +90,22 @@ export function formular(knapptext, faltlista, nar) {
     }
   });
   return form;
+}
+
+/** Knapp som gör något direkt. Går det fel visas orsaken bredvid. Med `fraga` får användaren bekräfta först. */
+export function handling(text, nar, { klass = "lank", fraga } = {}) {
+  const fel = el("p", { class: "fel", role: "alert" });
+  const knapp = el("button", { type: "button", class: klass, onclick: async () => {
+    if (fraga && !confirm(fraga)) return;
+    fel.textContent = "";
+    knapp.disabled = true;
+    try {
+      await nar();
+    } catch (e) {
+      fel.textContent = e.message;
+    } finally {
+      knapp.disabled = false;
+    }
+  } }, text);
+  return el("div", {}, knapp, fel);
 }

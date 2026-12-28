@@ -1,6 +1,6 @@
 # grundbok-django
 
-Django-app som visar bokföringen i [Grundbok](../../README.md). Den här versionen läser bara: resultaträkning, balansräkning och huvudbok.
+Django-app som visar bokföringen i [Grundbok](../../README.md). Den här versionen läser bara: verifikationer med underlag, resultaträkning, balansräkning och huvudbok.
 
 Appen har inga egna tabeller och inga bokföringsregler. Allt hämtas från Grundboks API när sidan öppnas.
 
@@ -61,9 +61,11 @@ Lägg en mall med samma namn i ditt projekts mallmapp (`DIRS`), eller i en app s
 | `grundbok/income_statement.html` | `report` |
 | `grundbok/balance_sheet.html` | `report`, `result`, `total_equity_liabilities`, `difference` |
 | `grundbok/general_ledger.html` | `accounts`, `account` |
+| `grundbok/voucher_list.html` | `vouchers`, `query`, `page_number`, `previous_page`, `next_page` |
+| `grundbok/voucher_detail.html` | `voucher`, `rows` med `debit` och `credit`. Får inte `years` och `year` |
 | `grundbok/unavailable.html` | Visas när Grundbok inte svarar |
 
-Alla sidor får `title`, `page`, `years` och `year`. Belopp är heltal i ören, skriv dem med `{% load grundbok %}{{ belopp|kr }}`.
+Alla sidor får `title` och `page`, och sidorna för ett räkenskapsår även `years` och `year`. Belopp är heltal i ören, skriv dem med `{% load grundbok %}{{ belopp|kr }}`.
 
 ## Testa
 

@@ -18,6 +18,7 @@ use crate::tjanst::{
     self, NyRad, NyVerifikation, ProvkorResultat, Verifikation, VerifikationMedRader, VerifikationRad, INTERN,
 };
 use crate::types::{avrunda_kvot, idag, Bolagsform, Fel, Metod, Ore, Result};
+use crate::betalning::{galler_per, LEV_BETALKONTO, LEV_REGLERAT};
 use crate::underlag::{kopsrader, Underlag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -212,7 +213,7 @@ async fn arsavslut_hinder_fran(
     .bind(&ar.slut)
     .fetch_one(&mut *conn)
     .await?;
-    if aktiva_inv > 0 && !inventarier::avskrivning_ar_bokford(&mut *conn, ar.id).await? {
+    if aktiva_inv > 0 && !ar.utan_avskrivning && !inventarier::avskrivning_ar_bokford(&mut *conn, ar.id).await? {
         // Är allt redan avskrivet (12xx är noll) finns inget att bokföra
         let (rorelse,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(r.ore), 0) FROM verifikationrad r \
@@ -228,6 +229,10 @@ async fn arsavslut_hinder_fran(
                 ar.etikett()
             ));
         }
+    }
+
+    if foretag.bolagsform().har_delagare() {
+        hinder.extend(crate::delagare::arsavslut_hinder(&mut *conn, ar).await?);
     }
 
     // 7. Bankavstämning per bokslutsdagen för använda bankkonton (1920–1949)
@@ -304,6 +309,9 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
     let mut conn = db.pool().acquire().await?;
     let mut hinder = arsavslut_hinder_fran(&mut conn, &konton, &foretag, &ar, ib_12xx).await?;
     drop(conn);
+    if foretag.bolagsform() == Bolagsform::Ab {
+        hinder.extend(crate::ab_bokslut::hinder(db, &ar).await?);
+    }
 
     // 8. Reskontra mot 1510 och 2440 per bokslutsdagen
     for avst in reskontra::avstamning(db, foretag_id, ar.slut_date()?).await? {
@@ -352,12 +360,13 @@ async fn samla_obokforda_kontant_poster(
     .await?;
 
     for f in fakturor {
-        let (har_1510,): (i64,) = sqlx::query_as(
+        let (har_1510,): (i64,) = sqlx::query_as(&format!(
             "SELECT COUNT(*) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
-        )
+             WHERE k.faktura_id = ? AND r.konto_id = ? AND {}",
+            galler_per(3)
+        ))
         .bind(f.id)
         .bind(i64::from(kontoplan::KUNDFORDRAN))
         .bind(&ar.slut)
@@ -383,22 +392,24 @@ async fn samla_obokforda_kontant_poster(
             continue;
         }
 
-        let (betalt_bank,): (Option<i64>,) = sqlx::query_as(
+        let (betalt_bank,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(r.ore) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
-        )
+             WHERE k.faktura_id = ? AND r.konto_id BETWEEN 1900 AND 1999 AND {}",
+            galler_per(2)
+        ))
         .bind(f.id)
         .bind(&ar.slut)
         .fetch_one(&mut *conn)
         .await?;
-        let (kursskillnad,): (Option<i64>,) = sqlx::query_as(
+        let (kursskillnad,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(r.ore) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.faktura_id = ? AND k.makulerad = 0 AND r.konto_id IN (?, ?) AND v.datum <= ?",
-        )
+             WHERE k.faktura_id = ? AND r.konto_id IN (?, ?) AND {}",
+            galler_per(4)
+        ))
         .bind(f.id)
         .bind(i64::from(kontoplan::KURSVINST))
         .bind(i64::from(kontoplan::KURSFORLUST))
@@ -465,7 +476,7 @@ async fn samla_obokforda_kontant_poster(
     }
 
     // 2. Leverantörsfakturor som var obetalda på bokslutsdagen och inte bokförts på 2440, även de som betalats sedan dess
-    let lev_underlag: Vec<Underlag> = sqlx::query_as(
+    let lev_underlag: Vec<Underlag> = sqlx::query_as(&format!(
         "SELECT * FROM underlag \
          WHERE foretag_id = ?1 AND ( \
              (status = 'obetald' AND (datum IS NULL OR datum <= ?2)) \
@@ -473,21 +484,22 @@ async fn samla_obokforda_kontant_poster(
                  SELECT 1 FROM koppling k JOIN verifikation v ON v.id = k.verifikation_id \
                  JOIN verifikationrad r ON r.verifikation_id = v.id \
                  WHERE k.underlag_id = underlag.id AND k.makulerad = 0 AND v.datum > ?2 \
-                   AND r.konto_id BETWEEN 1900 AND 1999 AND r.ore < 0))) \
-         ORDER BY datum, id",
-    )
+                   AND {LEV_BETALKONTO} AND r.ore < 0))) \
+         ORDER BY datum, id"
+    ))
     .bind(foretag.id)
     .bind(&ar.slut)
     .fetch_all(&mut *conn)
     .await?;
 
     for u in lev_underlag {
-        let (har_2440,): (i64,) = sqlx::query_as(
+        let (har_2440,): (i64,) = sqlx::query_as(&format!(
             "SELECT COUNT(*) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id = ? AND v.datum <= ?",
-        )
+             WHERE k.underlag_id = ? AND r.konto_id = ? AND {}",
+            galler_per(3)
+        ))
         .bind(u.id)
         .bind(i64::from(kontoplan::LEVSKULD))
         .bind(&ar.slut)
@@ -500,12 +512,13 @@ async fn samla_obokforda_kontant_poster(
         if total.raw() <= 0 {
             continue;
         }
-        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(
+        let (redan_betalt,): (Option<i64>,) = sqlx::query_as(&format!(
             "SELECT SUM(-r.ore) FROM verifikationrad r \
              JOIN verifikation v ON v.id = r.verifikation_id \
              JOIN koppling k ON k.verifikation_id = v.id \
-             WHERE k.underlag_id = ? AND k.makulerad = 0 AND r.konto_id BETWEEN 1900 AND 1999 AND v.datum <= ?",
-        )
+             WHERE k.underlag_id = ? AND {LEV_REGLERAT} AND {}",
+            galler_per(2)
+        ))
         .bind(u.id)
         .bind(&ar.slut)
         .fetch_one(&mut *conn)
@@ -514,12 +527,13 @@ async fn samla_obokforda_kontant_poster(
         if kvar.raw() <= 0 {
             continue;
         }
-        let kk = u.konto_id.map(|k| k as u16).ok_or_else(|| {
-            Fel::regel(format!(
+        let kontering = u.kontering(total, None)?;
+        if kontering.egna.is_none() && kontering.kostnadskonto.is_none() {
+            return Err(Fel::regel(format!(
                 "Obetald leverantörsfaktura '{}' (#{}) saknar kostnadskonto",
                 u.filnamn, u.id
-            ))
-        })?;
+            )));
+        }
         let moms_del = if u.moms_ore > 0 {
             avrunda_kvot(
                 i128::from(u.moms_ore) * i128::from(kvar.raw()),
@@ -528,7 +542,7 @@ async fn samla_obokforda_kontant_poster(
         } else {
             0
         };
-        let mut vrader = kopsrader(konton, foretag.momsregistrerad, &u.omvand, kk, total - kvar, kvar, Ore(moms_del))?;
+        let mut vrader = kopsrader(konton, foretag.momsregistrerad, &kontering, total - kvar, kvar, Ore(moms_del))?;
         vrader.push(NyRad {
             konto: kontoplan::LEVSKULD,
             ore: -kvar,
@@ -841,6 +855,10 @@ pub async fn arsavslut(
     }
     let reskontra_avst = reskontra::avstamning(db, ctx.id(), ar_for_reskontra.slut_date()?).await?;
     let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar_for_reskontra).await?);
+    let ab_hinder = match foretag.bolagsform() {
+        Bolagsform::Ab => crate::ab_bokslut::hinder(db, &ar_for_reskontra).await?,
+        _ => Vec::new(),
+    };
 
     let mut tx = db.begin_handelse(ctx, "arsavslut").await?;
 
@@ -856,6 +874,7 @@ pub async fn arsavslut(
     }
 
     let mut hinder = arsavslut_hinder_fran(&mut tx, &konton, &foretag, &ar, ib_12xx).await?;
+    hinder.extend(ab_hinder);
     for avst in reskontra_avst {
         if !avst.skillnad.is_zero() {
             hinder.push(format!(
@@ -896,19 +915,14 @@ pub async fn arsavslut(
                 });
             }
             Bolagsform::Hb | Bolagsform::Kb => {
-                let delagare: Vec<Delagare> = sqlx::query_as(
-                    "SELECT * FROM delagare WHERE foretag_id = ? ORDER BY plats",
-                )
-                .bind(ctx.id())
-                .fetch_all(&mut *tx)
-                .await?;
+                let delagare = crate::delagare::alla(&mut tx, ctx.id()).await?;
                 if delagare.is_empty() {
                     rader.push(NyRad {
                         konto: kontoplan::ARETS_RESULTAT_BALANS,
                         ore: res,
                     });
                 } else {
-                    for (plats, del) in fordela_hb(&delagare, res) {
+                    for (plats, del) in crate::delagare::fordela(&ar, &delagare, res) {
                         if !del.is_zero() {
                             let k = kontoplan::delagarkonto(plats, "resultat")
                                 .unwrap_or(kontoplan::ARETS_RESULTAT_BALANS);

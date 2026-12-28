@@ -26,6 +26,34 @@ Grundbok består av fyra delar i samma Rust-arbetsyta:
 
 ## 2. Installation & Uppstart
 
+### Installera på den egna datorn
+
+| System | Gör så här |
+|---|---|
+| Windows | Kör `Grundbok-Setup-0.1.0.exe`. Starta sedan **Grundbok** från startmenyn |
+| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.0_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
+| Annan Linux | Se [Installera från källkoden](#installera-från-källkoden) |
+
+Filerna byggs av GitHub Actions (`Grundbok-Setup` och `grundbok-linux-deb` under en körning av `release.yml`).
+
+- Grundbok har inget eget fönster. Det öppnas i webbläsaren, på `http://127.0.0.1:8100/`. Första gången skapar du en användare och ett företag.
+- Stänger du fliken fortsätter programmet i bakgrunden. Starta det igen från menyn för att få tillbaka sidan.
+- **Avsluta Grundbok** uppe till höger stänger av programmet. Det som håller på att sparas blir klart först.
+- Kan Grundbok inte starta, till exempel för att ett annat program använder porten, visas orsaken i webbläsaren.
+- Bokföringen ligger i `%LOCALAPPDATA%\Grundbok` på Windows och `~/.local/share/grundbok` på Linux, och finns kvar om du avinstallerar. Där finns också loggen, `grundbok.log`. Säkerhetskopiera hela mappen när programmet är avslutat.
+- Windows kan varna för att utgivaren är okänd, eftersom installeraren inte är signerad.
+
+### Installera från källkoden
+
+```bash
+cargo build --release -p grundbok-server
+install -Dm755 target/release/grundbok ~/.local/bin/grundbok
+install -Dm644 packaging/linux/grundbok.desktop ~/.local/share/applications/grundbok.desktop
+install -Dm644 clients/web/ikon.svg ~/.local/share/icons/hicolor/scalable/apps/grundbok.svg
+```
+
+`~/.local/bin` behöver finnas i `PATH`. `grundbok --port` och `grundbok --data-dir` väljer en annan port eller mapp.
+
 ### Lokalt / utveckling (Linux, macOS, Windows med Rust)
 
 ```bash
@@ -45,14 +73,17 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 
 ### Använda Grundbok i webbläsaren
 
-Öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
+Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
 - Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
-- Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras".
+- Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
 - Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
-- Kundfakturor och bank görs genom API:et tills de sidorna finns.
+- Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
+- Under **Kunder** lägger du till och ändrar kunder. En utfärdad faktura behåller de gamla uppgifterna.
+- Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
+- Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
 - Glömt lösenord går inte att återställa i webbläsaren än.
@@ -102,14 +133,10 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 - `RUST_LOG` styr hur mycket som visas: `error`, `warn`, `info` (standard), `debug` eller `trace`.
 - Nycklar, frågesträngar, belopp och anropens innehåll loggas inte. Den slumpade start-token skrivs ut vid start om `GRUNDBOK_TOKEN` inte är satt.
 
-### Fristående Windows-installation
+### Bygga installationsfilerna
 
-1. Bygg på Windows (eller ladda ner artefakten från GitHub Actions i `.github/workflows/release.yml`):
-   ```powershell
-   cargo build --release -p grundbok-server
-   ```
-2. Paketera med **Inno Setup** och skriptet `packaging/windows/installer.iss` → skapar `dist/Grundbok-Setup-0.1.0.exe`.
-3. Slutanvändaren kör installeraren (ingen Python eller Rust behövs). All bokföringsdata sparas automatiskt i `%LOCALAPPDATA%\Grundbok\` och bevaras även vid avinstallation.
+- **Windows:** `cargo build --release -p grundbok-server`, och sedan `packaging/windows/installer.iss` med Inno Setup. `packaging/windows/prov.ps1` installerar, startar, avslutar och avinstallerar.
+- **Linux:** `cargo build --release -p grundbok-server`, och sedan `packaging/linux/bygg-deb.sh` på Debian eller Ubuntu. `packaging/linux/prov.sh target/release/grundbok` provar start och avslut utan att röra din egen bokföring.
 
 ---
 
@@ -180,15 +207,18 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 ### Steg 3: Viktiga endpoints
 | Metod & Sökväg | Beskrivning |
 |---|---|
-| `GET /api/v1/commands` | Katalog över alla 39 stödda kommandon, behörigheter och `dry_run`-stöd |
+| `GET /api/v1/commands` | Katalog över alla kommandon, behörigheter, `dry_run`-stöd och om de kan ångras |
 | `POST /api/v1/companies/{id}/commands` | **Gemensam kommandokanal (Single-Lane):** tar `{"command": "...", "payload": {...}}` med `?dry_run=true` och `Idempotency-Key` |
 | `GET /api/v1/companies/{id}/events` | **Realtidsström (SSE):** strömmar varje utfört kommando & uppladdning i realtid till andra anslutna appar/UI:n för samma företag |
 | `GET /openapi.json` & `GET /docs` | OpenAPI 3.1-specifikation och dokumentation |
 | `GET /api/v1/companies/{id}/accounts` | Kontoplan med företagets egna kontoval |
 | `GET/POST /api/v1/companies/{id}/vouchers` | Lista, provkör (`?dry_run=true`) och bokför verifikationer |
-| `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer |
+| `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer. `q` söker i text, motpart, hänvisning, nummer och belopp (`1 250,50`). Varje rad har `nr`, `omslutning` och `antal_underlag` |
 | `GET /api/v1/companies/{id}/vouchers/{vid}` | En verifikation med rader, underlag och rättelser |
 | `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
+| `GET /api/v1/companies/{id}/template` | Mallen för fakturor, offerter och följesedlar |
+| `POST /api/v1/companies/{id}/template/images?falt=…` | Ladda upp logotyp eller brevpapper till mallen (kräver `admin`) |
+| `POST /api/v1/companies/{id}/template/preview/pdf?slag=…` | Visa mallen som PDF med osparade ändringar och påhittade uppgifter |
 | `GET/POST /api/v1/companies/{id}/receipts` | Lista och ladda upp kvitton/underlag (sparas av Grundbok med SHA-256) |
 | `GET /api/v1/companies/{id}/receipts/{rid}/download` | Ladda ner SHA-256-verifierat underlag direkt från Grundbok |
 | `GET /api/v1/companies/{id}/vouchers/{vid}/attachments` | Lista alla kopplade underlag/bilagor för en verifikation |
@@ -198,7 +228,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/reports/general-ledger?konto=...` | Huvudbok för alla konton eller ett |
 | `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
-| `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
+| `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig). `verifikation_id` är årets avskrivning om den är bokförd. `manader` anger hur länge en enskild firma har drivits under det första året, annars används räkenskapsårets längd |
 | `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
@@ -213,9 +243,17 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/ai/discover` | Skanna lokala AI-servrar (Ollama, Strata, LM Studio, vLLM), visa Claude/Codex/AGY-status och färdig MCP-konfig |
 | `GET /api/v1/companies/{id}/ledger/receivables` | Kundreskontra i 4 åldershinkar (`payables` för leverantörer) |
 | `GET /api/v1/companies/{id}/ledger/reconcile` | Avstämning av reskontra mot 1510 och 2440 |
-| `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF (inkl. vektor-QR) |
+| `POST /api/v1/companies/{id}/bank/import/preview` | Visar hur en bankfil (`format: "csv"`) eller inklistrad text (`"klistrad"`) skulle importeras. `delimiter`, `rubrikrad` och `kolumner` gissas om de utelämnas. Varje rad har ett radnummer i `rad` och `finns` om den redan är importerad. Sparar inget |
+| `POST /api/v1/companies/{id}/bank/import` | Importerar. Skicka radnumren i `valda` för att bara ta med några rader, och `spara_kolumner: true` för att komma ihåg kolumnerna |
+| `GET /api/v1/companies/{id}/bank/imports` | Alla importer. De med `kan_angras` kan ångras med `angra_bankimport` |
+| `GET /api/v1/companies/{id}/bank/suggestions` | Förslag för ohanterade bankrader. `forslag` har `slag`, `id`, `konto` och `sakert`, de troligaste först. `slag` är `verifikation`, `kundfaktura`, `leverantorsfaktura`, `kvitto`, `flytt` eller `regel` |
+| `GET /api/v1/companies/{id}/bank/missing-receipts` | Köp som är bokförda från banken men saknar kvitto |
+| `GET /api/v1/companies/{id}/bank/recurring` | Återkommande bankrader som ingen regel passar |
+| `GET /api/v1/companies/{id}/bank/reconciliations?ar_id=...` | Årets avstämningar av bankkonton. `skapa_avstamning` kan provköras och visar då `bokfort_ore`, det bokförda saldot |
+| `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
+| `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF. En faktura som flyttats hit från ett annat program visas som originalet |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
-| `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF |
+| `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF. Utan `/pdf` ges raderna med `netto_ore` och `summor` |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
 | `POST /api/v1/companies/{id}/webhooks` | Registrera signerad webhook (kräver `admin`) |
@@ -226,11 +264,47 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 ### Spara och underteckna årsbokslut
 
-1. Avsluta året med `arsavslut`. Det går från dagen efter bokslutsdagen. Är företaget momsregistrerat ska årets sista momsperiod vara bokförd, även om ingen moms finns.
+1. Avsluta året med `arsavslut`. Det går från dagen efter bokslutsdagen. Är företaget momsregistrerat ska årets sista momsperiod vara bokförd, även om ingen moms finns. Kommandot kan provköras, och svaret är `null` om året inte har något resultat.
 2. `uppratta_arsbokslut` sparar bokslutet som PDF med SHA-256. För enskild firma kan `upplysningar` (`u1`–`u4`) anges. Kan göras om tills ett exemplar är undertecknat.
 3. Skriv under, ladda upp exemplaret med `POST /receipts` och koppla det med `underteckna_arsbokslut`. Därefter är årets bokslut låst, och filen räknas som bilaga.
 
 `spara_systemdokumentation` sparar en ny låst version av systemdokumentationen.
+
+### Årsavslut i aktiebolag
+
+| Kommando | Gör |
+|---|---|
+| `ab_spara_skattejusteringar` | Justeringar i hela kronor per punkt i INK2S: `{ "4.5b": 1000, "4.14a": 5000 }`. Beloppen skrivs utan minus. `4.14a` är underskott från tidigare år. `null` går tillbaka till det beräknade beloppet |
+| `ab_bokfor_periodiseringsfond` | Avsättning, högst 25 %. Kontot 2120–2129 följer årets sista siffra |
+| `ab_aterfor_periodiseringsfond` | Återför från `konto`, eller från de äldsta fonderna först |
+| `ab_bokfor_bolagsskatt` | Bokför `skatt`, eller det beräknade beloppet om det utelämnas |
+| `ab_ta_bort_bolagsskatt` | Vänder årets bolagsskatt och en gjord avräkning av F-skatten, så att skatten kan bokföras och avräknas igen |
+| `ab_spara_genomgang` | Sparar vem som gick igenom bokslutet och när. `klara` ska innehålla alla punkter i `closing/review` |
+| `ab_bokfor_vinstdisposition` | Stämmans beslut. `ordforande` och `justerare` kommer med i protokollet |
+
+| Adress (`/api/v1/companies/{id}/closing/...?ar_id=`) | Visar |
+|---|---|
+| `ink2` | Räkenskapsschema, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut |
+| `allocation-funds` | Periodiseringsfonder per avsättningsår och när de senast ska återföras |
+| `review` | Punkterna att gå igenom, och den sparade genomgången |
+| `meeting-minutes/pdf` | Underlag till stämmoprotokoll. Det som inte är registrerat blir linjer att fylla i |
+
+Alla kommandon som bokför något här kan provköras.
+
+En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fonder på 2110 visar inte vilket år de är från och måste bevakas för hand.
+
+### Delägare i handels- och kommanditbolag
+
+| Kommando | Gör |
+|---|---|
+| `lagg_till_delagare` | Högst fyra. `plats` 1–4 styr kontona 2010–2049 och kan inte bytas |
+| `uppdatera_delagare` | Ändrar namn, nummer, andel, roll eller insats. `slag` kan inte bytas efter det första årsavslutet |
+| `ta_bort_delagare` | Bara en delägare som aldrig har använts |
+| `bekrafta_resultatfordelning` | Fördelar årets resultat efter andelarna, eller med `delar`: `[{ "delagare_id": 1, "belopp": 50000 }]`. Vinst är plus, och summan ska bli årets resultat |
+
+`arsavslut` nekas tills bolaget har minst två delägare, andelarna blir en hel och fördelningen är bekräftad. Ändras resultatet efter bekräftelsen ska det bekräftas igen.
+
+`GET /api/v1/companies/{id}/partners/capital?ar_id=...` visar varje delägares kapital: vid årets början, uttag, insättningar, resultat och vid årets slut. `bekraftad: false` betyder att resultatet är fördelat preliminärt.
 
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
@@ -240,18 +314,56 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 | Kommando | Gör |
 |---|---|
+| `skapa_inventarie` | Lägger till ett inventarie. För ett äldre inventarie i HB, KB eller AB anges det som redan är avskrivet i `avskrivet_ore` |
+| `uppdatera_inventarie` | Ändrar `namn`, `anteckning` eller `anvandningstid` (år). Bokförda avskrivningar ändras inte |
+| `ta_bort_inventarie` | Tar bort ett inventarie som lagts in av misstag. Nekas om det ingår i en bokförd avskrivning |
+| `valj_utan_avskrivning` | Med `utan: true` avstår en enskild firma från årets avskrivning, och årsavslutet kräver den inte |
+| `bokfor_avskrivning_ef` | Årets avskrivning i en enskild firma. `metod` är `huvud`, `alternativ` eller `full`. `manader` gäller bara det första året. Kan provköras |
+| `bokfor_avskrivning_planenlig` | Årets avskrivning i HB, KB och AB, med eller utan `med_overavskrivning`. Kan provköras |
+| `angra_avskrivning` | Vänder årets avskrivning på årets sista dag, så att den kan bokföras om med en annan metod. Kan provköras |
 | `avyttra_inventarie` | `slag` är `sald` (med `ersattning_ore` utan moms och `moms_ore`) eller `utrangerad`. `betalkonto` är 1930 om inget anges. Kan provköras |
 | `angra_avyttring` | Vänder verifikationen, om det finns någon, och tar tillbaka inventariet |
 
 - **Enskild firma** skriver av inventarierna gemensamt. Ersättningen minskar det gemensamma värdet och resten dras av genom årets avskrivning. En utrangering ger därför ingen egen verifikation.
 - **HB, KB och AB** bokför bort anskaffningsvärdet och avskrivningarna. Skillnaden mot ersättningen blir vinst (3973) eller förlust (7973). Förra årets avskrivning måste vara bokförd först.
 - Är försäljningen redan bokförd, till exempel från en faktura, ange `betalkonto: 3970` och ingen moms.
-- Registrera avyttringen före årets avskrivning. Är avskrivningen bokförd måste den rättas först.
+- Registrera avyttringen före årets avskrivning. Är avskrivningen bokförd måste den ångras först, med `angra_avskrivning`.
 
 ### Fakturor och kunder
 
+- `utfarda_faktura` och `kreditera_faktura` kan provköras. Svaret är då `faktura` med numret den skulle få, `rader`, `summor` och `verifikation` (`null` när inget bokförs). `betala_kundfaktura`, `bokfor_kundforlust` och `betala_leverantorsfaktura` ger verifikationen.
+- `skapa_faktura_utkast` tar även `er_referens`, `meddelande` och `momstext` (varför fakturan är utan moms) och `leveransdatum`, som ska anges när leveransen inte skedde på fakturadagen. I `uppdatera_faktura_utkast` tar en tom sträng bort datumet.
 - `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
 - Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
+
+### Offerter och följesedlar
+
+| Kommando | Gör |
+|---|---|
+| `skapa_dokument_utkast` | Utkast till `offert` eller `foljesedel`. Kan ha `datum`, `giltig_till`, `er_referens`, `markning`, `leveransadress`, `fraktsatt`, `kolli`, `vikt` och `meddelande` |
+| `uppdatera_dokument_utkast`, `ta_bort_dokument_utkast` | Gäller bara tills dokumentet har fått sitt nummer |
+| `utfarda_dokument` | Ger utkastet nästa nummer. En offert utan `giltig_till` gäller så många dagar som mallens `offert_dagar`, 30 om inget är valt |
+| `skapa_dokument` | Skapar och numrerar i ett steg |
+| `svara_pa_offert` | `ja`, `nej` eller `oppen` |
+| `kopiera_dokument` | Nytt utkast med samma innehåll |
+| `gor_foljesedel` | Utkast till följesedel av en offert (`dokument_id`) eller faktura (`faktura_id`) |
+| `gor_faktura_av_dokument` | Fakturautkast av en offert eller följesedel. Följesedelns datum blir leveransdatum. Utan `betalningsvillkor` gäller kundens eller företagets. Nekas om dokumentet redan hör till en faktura |
+
+### Händelseloggen
+Allt som händer blir en händelse: vem, när, vilket kommando och hur det gick.
+
+| Anrop | Ger |
+|---|---|
+| `GET /api/v1/companies/{id}/event-log` | Företagets händelser, senaste först. Filter: `fran` och `till` (dagar i UTC), `anvandare_id`, `kommando`, `status`, `slag` och `objekt`, `limit` (högst 1000, förval 100) och `offset` |
+| `GET /api/v1/companies/{id}/event-log/{händelse}` | En händelse med det den ändrade (högst 1000 ändringar), och i `angra` om den kan ångras |
+| `GET /api/v1/event-log` | Händelser utan företag, till exempel anrop med okänd nyckel. Kräver tjänstetoken |
+
+- **En posts historik:** `?slag=Kund&objekt=7` visar allt som hänt kund 7.
+- **`status`** är `ok`, `nekad` eller `fel` (tekniskt fel). `orsak` säger varför.
+- **Svaret från ett kommando** innehåller `handelse_id`.
+- **Nekade anrop** sparas med adress och sökväg, men aldrig med nyckeln, lösenordet eller frågedelen av adressen. Högst 20 per minut och 500 per dygn sparas för varje företag, och lika många för okända tillsammans. När taket nås står det i loggen.
+- **Rensning:** gamla värden utanför bokföringen (`klass` `fritt`) töms efter 12 månader. Vem, vad och när står kvar. Ändra tiden med `{"command": "uppdatera_foretag", "payload": {"logg_manader": 24}}`, där 0 är för alltid. Bokföringens historik (`bokfort` och `regler`) rensas aldrig. Anrop från okända tas bort efter 12 månader. Rensningen körs vid start och en gång per dygn.
+- Det som har rensats kan inte ångras.
 
 ### Ändringsloggen
 `GET /api/v1/companies/{id}/audit-log` visar vem som ändrade vad, när och på vilket sätt (`via`). Raden sparas i samma transaktion som ändringen och går inte att ändra eller ta bort.
@@ -264,11 +376,33 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - **Hemligheter loggas aldrig.** Lösenord, API-nycklar och webhookhemligheter visas som `{"dolt": true}`. För en webhook eller extern modul sparas bara servern i adressen, eftersom resten kan innehålla en nyckel.
 - **Långa texter**, som systemdokumentationen och AI-svar, loggas med sin längd. Texten finns kvar i posten. Nya verifikationer och bankrader loggas utan innehåll av samma skäl.
 - **Löpnummer**, som nästa fakturanummer, loggas inte.
-- **Loggas inte:** provkörningar, och anrop som nekas eller misslyckas.
+- **Loggas inte:** provkörningar och läsningar. Det som nekas eller misslyckas står i händelseloggen.
+
+### Ångra
+`angra_handelse` ångrar allt ett kommando ändrade. `handelse_id` står i ändringsloggen.
+
+```json
+{"command": "angra_handelse", "payload": {"handelse_id": 42}}
+```
+
+Skicka den till `POST …/commands?dry_run=true` först. Då får du veta om det går, utan att något ändras: `mojligt`, `satt`, `orsak` och `forslag`.
+
+| `satt` | Betyder |
+|---|---|
+| `aterstall` | Posterna läggs tillbaka som de var |
+| `kommando` | Företagets inställningar och ingående balans ändras tillbaka med samma kommando. Dess regler prövas först när du ångrar på riktigt, så det kan nekas även om `mojligt` är `true` |
+| `rattelse` | Händelsen är bokförd och kan inte ångras. `forslag` innehåller färdiga kommandon som rättar den. Inget körs av sig självt |
+| `nej` | Går inte. `orsak` säger varför |
+
+- Har samma uppgift ändrats senare måste den ändringen ångras först. Felet säger vilken händelse det är.
+- Ångrat blir en ny händelse. Ångra den för att göra om.
+- Det krävs samma behörighet som för kommandot som ångras. Provkörningen kräver bara `las`.
+- En borttagen webhook eller extern modul kan inte läggas tillbaka, eftersom loggen inte har hela adressen eller hemligheten.
+- `GET /api/v1/commands` visar i `angra` vad som gäller för varje kommando.
 
 ### Händelser (SSE)
 
-`GET /api/v1/companies/{id}/events` skickar händelser med ett `id` som alltid ökar. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat. Svarar servern med händelsen `resync` finns allt inte kvar (till exempel efter en omstart), och då ska klienten läsa om sina uppgifter.
+`GET /api/v1/companies/{id}/events` skickar varje lyckad händelse. `id` är händelsens nummer i händelseloggen. Skicka det senaste i `Last-Event-ID` när du ansluter igen, så kommer det du missat, även efter en omstart av servern. För det du missat är `data` tomt (`null`); hämta detaljerna med `GET …/event-log/{id}`. Svarar servern med händelsen `resync` är numret okänt eller fler än 512 händelser har missats, och då ska klienten läsa om sina uppgifter.
 
 ### Ändra företagets inställningar
 
@@ -276,12 +410,29 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 | Kommando | Gör |
 |---|---|
+| `satt_nasta_nummer` | Fortsätter en nummerserie från ett annat program. `slag` är `faktura`, `offert` eller `foljesedel`. Fakturor: bara innan den första är utfärdad. Övriga: ett högre nummer än det högsta använda |
 | `uppdatera_foretag` | Namn, adress, betalningsuppgifter med mera. Momsregistreringen kan avslutas först när all moms är redovisad |
 | `byt_bokforingsmetod` | `kontant` eller `faktura`. Går bara innan något bokförts i ett öppet år och när inga obokförda, obetalda fakturor finns |
+| `byt_bolagsform` | `enskild`, `hb`, `kb` eller `ab`. Bara innan något är bokfört. Nekas om det finns ingående balans eller delägare |
+| `satt_forsta_rakenskapsar` | `start` och `slut` för det första räkenskapsåret, högst 18 månader. Bara innan något är bokfört. Följande år börjar dagen efter `slut`. En enskild firma måste sluta den 31 december |
 | `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |
 | `spara_kontoval` | Lägger till ett eget konto eller ändrar namn, momskod, kategori och om det är aktivt. Gäller bara det egna företaget |
 | `lagg_till_bankkonto`, `ta_bort_bankkonto` | Företagets bankkonton. Listas med `GET …/bank/accounts` |
-| `uppdatera_mall` | Mall för faktura, offert och följesedel. Läses med `GET …/template`. PDF-filerna använder den inte ännu |
+| `uppdatera_mall` | Mall för faktura, offert och följesedel. Se [Mallen för fakturor](#mallen-för-fakturor) |
+
+### Mallen för fakturor
+
+Mallen styr hur fakturor, offerter och följesedlar ser ut. Den läses med `GET …/template` och ändras med `uppdatera_mall` (kräver `admin`).
+
+1. Ladda upp en bild med `POST …/template/images?falt=logotyp`. `falt` är `logotyp`, `faktura_logotyp`, `offert_logotyp`, `foljesedel_logotyp` eller `brevpapper`. Svaret innehåller `fil`. Bilden används inte än.
+2. Se hur det blir med `POST …/template/preview/pdf?slag=faktura` (eller `offert`, `foljesedel`). Skicka samma fält som till `uppdatera_mall`, till exempel `{"logotyp": "<fil>", "farg": "#1a5fb4"}`. Inget sparas, och kunden och raderna är påhittade.
+3. Spara: `{"command": "uppdatera_mall", "payload": {"logotyp": "<fil>", "farg": "#1a5fb4"}}`. Ett tomt namn tar bort bilden ur mallen.
+
+- Bilder ska vara PNG, JPEG eller WebP, högst 25 MB. Ett brevpapper ska vara stående A4 och får inte vara en PDF.
+- `logotyp_bredd` är 10–95 mm. `topp` är 10–120 mm och anger var texten börjar på ett brevpapper.
+- Med `visa_fot: false` på ett brevpapper skrivs företagets uppgifter på några små rader längst ner i stället för i sidfoten.
+- En faktura, offert eller följesedel behåller mallen den hade när den fick sitt nummer. Utbytta bilder ligger därför kvar på disken.
+- `typsnitt` sparas men används inte. PDF-filerna skrivs alltid med Helvetica.
 
 ### Läsa av kvitton med AI
 
@@ -294,7 +445,14 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 | Kommando | Gör |
 |---|---|
-| `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning` och `omvand`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden) |
+| `spara_underlag_uppgifter` | Sparar `leverantor`, `datum`, `forfallodatum`, `total_ore`, `moms_ore`, `konto`, `beskrivning`, `omvand` och `rader`. Utelämnade fält ändras inte. `omvand` är `eu_tjanst`, `utanfor_eu_tjanst`, `eu_vara` eller `bygg` och kräver att momsen är 0. Då bokförs utgående och ingående moms automatiskt. `rader` är en egen kontering inklusive moms, och en tom lista tar bort den. `obetald: true` godkänner underlaget som obetald leverantörsfaktura (kontantmetoden). `omvand` och `rader` kan inte användas ihop |
+| `bokfor_underlag` | Bokför kvittot med `kostnadskonto` eller `rader`, annars med det som sparats. Minus på `total_ore` och `moms_ore` är en retur. `bankrad_id` bokför köpet från en bankrad. `betalt_med: "privat"` väljer motkonto: 2018 i en enskild firma, 2893 i ett aktiebolag (kräver `person_id`) och delägarens konto i ett handels- eller kommanditbolag (kräver `delagare_id`). Kan provköras |
+| `foresla_bokforing` | Lämnar ett annat kommando som förslag: `{"motivering": "…", "kommando": {"command": "bokfor_underlag", "payload": {…}}}`. Kräver bara `forslag`. Kommandot provkörs, och `resultat` visar verifikationerna och kvittots uppgifter före och efter. Det gäller vanlig bokföring, inte bokslut eller inställningar |
+| `godkann_forslag` | Kör förslaget. Blir utfallet något annat än `resultat`, eller har kvittot ändrats, bokförs inget |
+| `ta_tillbaka_forslag` | Tar tillbaka ett eget väntande förslag |
+| `koppla_bankrad` | Kopplar en bankrad till en verifikation som redan är bokförd, till exempel den andra sidan av en överföring mellan egna konton |
+| `betala_leverantorsfaktura` | Betalar hela eller en del av en obetald leverantörsfaktura från `bankkonto` eller en bankrad. `betalt_med: "privat"` väljer konto på samma sätt som i `bokfor_underlag` och kräver samma `person_id` eller `delagare_id` |
+| `ta_bort_underlag` | Tar bort ett underlag som laddats upp av misstag, och dess fil. Nekas om det är bilaga, godkänt som obetald faktura eller någon gång har varit kopplat till bokföringen. Går inte att ångra |
 | `markera_bilaga` | För avtal och annat som inte ska bokföras. Hindrar inte årsavslut. Spara uppgifter på nytt för att ångra |
 | `komplettera_kvitto` | När köpet redan bokförts från banken: kopplar kvittot till `verifikation_id` och bokför momsen med en ny verifikation. Kan provköras |
 
@@ -317,7 +475,7 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 
 ## 5. Använda från Python / Django
 
-Vill du ha färdiga sidor i ett Django-projekt, använd appen i [`clients/django`](../clients/django/README.md). Den visar resultaträkning, balansräkning och huvudbok.
+Vill du ha färdiga sidor i ett Django-projekt, använd appen i [`clients/django`](../clients/django/README.md). Den visar verifikationer med underlag, resultaträkning, balansräkning och huvudbok.
 
 Annars, eller för att bokföra, använd den beroendefria klienten i `clients/python/grundbok_client.py`:
 
@@ -352,7 +510,7 @@ ver = client.book_voucher(
 
 ## 6. Koppla in Claude (MCP)
 
-`grundbok-mcp` ger en AI-assistent tillgång att läsa bokföringen (`visa_foretag`, `lista_verifikationer`, `visa_resultatrapport`) och lämna förslag (`foresla_verifikation`), men aldrig bokföra direkt:
+`grundbok-mcp` ger en AI-assistent tillgång att läsa bokföringen (`visa_foretag`, `lista_verifikationer`, `visa_resultatrapport`, `lista_kvitton`, `visa_bankforslag`, `visa_forslag`), lämna förslag (`foresla_verifikation`, `foresla_bokforing`) och ta tillbaka dem (`ta_tillbaka_forslag`), men aldrig bokföra direkt:
 
 ```bash
 GRUNDBOK_URL=http://127.0.0.1:8100 \

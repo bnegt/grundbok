@@ -185,6 +185,8 @@ pub struct SessionSvar {
     pub anvandare: Option<SessionAnvandare>,
     pub foretag: Vec<SessionForetag>,
     pub far_skapa_foretag: bool,
+    /// Programmet är startat från skrivbordet och kan avslutas med `POST /api/v1/app/quit`.
+    pub kan_avslutas: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -233,6 +235,7 @@ async fn sessionssvar(state: &AppState, anvandare_id: i64) -> ApiResult<SessionS
             .map(|(id, namn, admin, ratter)| SessionForetag { id, namn, ratter: tolka_ratter(admin, &ratter) })
             .collect(),
         far_skapa_foretag: far_skapa_foretag(state, anvandare_id).await?,
+        kan_avslutas: state.avslut.gar(),
     })
 }
 
@@ -253,6 +256,7 @@ pub(crate) async fn hamta_session_ep(State(state): State<Arc<AppState>>, headers
         anvandare: None,
         foretag: Vec::new(),
         far_skapa_foretag: false,
+        kan_avslutas: state.avslut.gar(),
     }))
 }
 
@@ -348,6 +352,23 @@ pub(crate) async fn forsta_start_ep(
     logga_in(&state, id).await
 }
 
+/// Avslutar programmet när det är startat från skrivbordet. Pågående anrop får bli klara.
+#[utoipa::path(post, path = "/api/v1/app/quit", responses((status = 204), (status = 400), (status = 401)))]
+pub(crate) async fn avsluta_ep(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Response> {
+    let Some(actor) = session_actor(&state, &headers).await? else {
+        return Err(Fel::obehorig("Logga in i webbläsaren för att avsluta Grundbok").into());
+    };
+    if !samma_ursprung(&headers) {
+        return Ok(nekat_ursprung());
+    }
+    if !state.avslut.gar() {
+        return Err(Fel::regel("Den här servern avslutas där den startades").into());
+    }
+    tracing::info!(anvandare = actor.user_id, "Avslutas från webbklienten");
+    state.avslut.begar();
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 const JS: &str = "text/javascript; charset=utf-8";
 const FILER: &[(&str, &str, &str)] = &[
     ("app.js", JS, include_str!("../../../clients/web/app.js")),
@@ -355,6 +376,18 @@ const FILER: &[(&str, &str, &str)] = &[
     ("oversikt.js", JS, include_str!("../../../clients/web/oversikt.js")),
     ("verifikationer.js", JS, include_str!("../../../clients/web/verifikationer.js")),
     ("underlag.js", JS, include_str!("../../../clients/web/underlag.js")),
+    ("bokslut.js", JS, include_str!("../../../clients/web/bokslut.js")),
+    ("delagare.js", JS, include_str!("../../../clients/web/delagare.js")),
+    ("fakturor.js", JS, include_str!("../../../clients/web/fakturor.js")),
+    ("offerter.js", JS, include_str!("../../../clients/web/offerter.js")),
+    ("inventarier.js", JS, include_str!("../../../clients/web/inventarier.js")),
+    ("kunder.js", JS, include_str!("../../../clients/web/kunder.js")),
+    ("foretag.js", JS, include_str!("../../../clients/web/foretag.js")),
+    ("mall.js", JS, include_str!("../../../clients/web/mall.js")),
+    ("bank.js", JS, include_str!("../../../clients/web/bank.js")),
+    ("bankregler.js", JS, include_str!("../../../clients/web/bankregler.js")),
+    ("avstamning.js", JS, include_str!("../../../clients/web/avstamning.js")),
+    ("kopkvitton.js", JS, include_str!("../../../clients/web/kopkvitton.js")),
     ("rapporter.js", JS, include_str!("../../../clients/web/rapporter.js")),
     ("granskning.js", JS, include_str!("../../../clients/web/granskning.js")),
     ("dom.js", JS, include_str!("../../../clients/web/dom.js")),
@@ -363,7 +396,8 @@ const FILER: &[(&str, &str, &str)] = &[
 ];
 
 /// Sidan får bara ladda egna filer och prata med den egna servern, och ingen annan sida får bädda in den.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self'; \
+/// `blob:` i ramar är förhandsvisningen av fakturamallen, som sidan själv har hämtat.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self' blob:; \
 form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn fil(typ: &'static str, innehall: &'static str) -> Response {
@@ -392,6 +426,15 @@ pub(crate) async fn webbfil(Path(namn): Path<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alla_filer_i_webbklienten_finns_med() {
+        let mapp = concat!(env!("CARGO_MANIFEST_DIR"), "/../../clients/web");
+        for fil in std::fs::read_dir(mapp).unwrap() {
+            let namn = fil.unwrap().file_name().into_string().unwrap();
+            assert!(namn == "index.html" || FILER.iter().any(|(n, ..)| *n == namn), "{namn} saknas i FILER");
+        }
+    }
 
     #[test]
     fn sessionen_upphor_efter_en_tid_utan_anrop() {

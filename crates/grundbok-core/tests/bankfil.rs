@@ -1,0 +1,161 @@
+//! Bankfiler: gissade kolumner, förhandsgranskning och val av rader, med påhittade uppgifter.
+
+use grundbok_core::bank;
+use grundbok_core::bankfil::{self, Forhandsgranskning, Granskning, Kolumner};
+use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod};
+
+struct Miljo {
+    db: Db,
+    store: FileStore,
+    ctx: ForetagCtx,
+    _dir: tempfile::TempDir,
+}
+
+async fn miljo() -> Miljo {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "karin", "Karin", "k@example.se", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Snickeri Test".into(),
+        orgnr: "559000-0001".into(),
+        form: Bolagsform::Enskild,
+        metod: Metod::Kontant,
+        momsregistrerad: false,
+        momsperiod: None,
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "karin", "test"));
+    Miljo { db, store, ctx, _dir: dir }
+}
+
+fn fil(innehall: &str) -> Granskning<'_> {
+    Granskning { innehall, konto: 1930, ..Granskning::default() }
+}
+
+impl Miljo {
+    async fn granska(&self, innehall: &str) -> Forhandsgranskning {
+        bankfil::granska_csv(&self.db, &self.ctx, &fil(innehall)).await.unwrap()
+    }
+
+    async fn importera(&self, text: &str, valda: Option<&[usize]>) -> (i64, usize, usize) {
+        let rader = bankfil::las_klistrad(text).valj(valda).unwrap();
+        bank::spara_valda_bankrader(&self.db, &self.store, &self.ctx, "b.txt", 1930, text.as_bytes(), &rader, true)
+            .await
+            .unwrap()
+    }
+}
+
+fn kol(datum: usize, text: usize, belopp: usize, saldo: Option<usize>) -> Option<Kolumner> {
+    Some(Kolumner { datum, text, belopp, saldo })
+}
+
+#[tokio::test]
+async fn kolumnerna_gissas_i_olika_sorters_filer() {
+    let m = miljo().await;
+    // Rader före rubrikerna, flera datum, ett kontonummer och saldo
+    let a = m
+        .granska(
+            "Kontoutdrag;;;;;\nRadnr;Bokföringsdag;Transaktionsdag;Referens;Belopp;Bokfört saldo\n\
+             1;2025-03-02;2025-03-01;Kaffe;-45,00;955,00\n2;2025-03-03;2025-03-03;Hyra;-500,00;455,00\n",
+        )
+        .await;
+    let form = a.fil.unwrap();
+    assert_eq!((form.avgransare, form.rubrikrad, form.kalla.as_str()), (';', 2, "gissade"));
+    assert_eq!(form.kolumner, kol(1, 3, 4, Some(5)));
+    assert_eq!(a.rader.iter().map(|r| (r.rad, r.data.ore.raw())).collect::<Vec<_>>(), [(3, -4500), (4, -50000)]);
+    assert!(a.varningar.is_empty() && a.olasta.is_empty(), "{:?} {:?}", a.varningar, a.olasta);
+
+    // Komma som avgränsare, citerade belopp och BOM
+    let b = m.granska("\u{feff}Datum,Beskrivning,Belopp\n2025-03-02,\"Kaffe, två\",\"-1 045,00\"\n").await;
+    assert_eq!(b.fil.unwrap().kolumner, kol(0, 1, 2, None));
+    assert_eq!((b.rader[0].data.text.as_str(), b.rader[0].data.ore.raw()), ("Kaffe, två", -104_500));
+
+    // Tabb och inga rubriker. Den längre referensen med bara siffror är inte beloppet
+    let c = m.granska("20250302\t5012345678\tKaffe\t-45.00\n20250303\t5012345679\tHyra\t-500.00\n").await;
+    let form = c.fil.unwrap();
+    assert_eq!((form.avgransare, form.rubrikrad), ('\t', 0));
+    assert_eq!(form.kolumner, kol(0, 2, 3, None));
+    assert_eq!(c.rader.len(), 2);
+
+    let d = m.granska("hej\nhopp\n").await;
+    assert_eq!(d.fil.unwrap().kalla, "saknas");
+    assert!(d.rader.is_empty());
+}
+
+#[tokio::test]
+async fn varnar_nar_saldot_inte_gar_ihop() {
+    let m = miljo().await;
+    let granska = |t: &'static str| bankfil::granska_klistrad(&m.db, &m.ctx, 1930, t);
+    let stigande = "2025-03-01\tA\t-10,00\t90,00\n2025-03-02\tB\t-20,00\t70,00\n2025-03-03\tC\t5,00\t75,00";
+    assert!(granska(stigande).await.unwrap().varningar.is_empty());
+    let fallande = "2025-03-03\tC\t5,00\t75,00\n2025-03-02\tB\t-20,00\t70,00\n2025-03-01\tA\t-10,00\t90,00";
+    assert!(granska(fallande).await.unwrap().varningar.is_empty());
+    let lucka = "2025-03-01\tA\t-10,00\t90,00\n2025-03-02\tB\t-20,00\t70,00\n2025-03-04\tD\t-1,00\t74,00\n2025-03-05\tE\t-4,00\t70,00";
+    let v = granska(lucka).await.unwrap().varningar;
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("rad 2 och 3"), "{v:?}");
+}
+
+#[tokio::test]
+async fn bara_valda_rader_laggs_in_och_lika_rader_raknas_ratt() {
+    let m = miljo().await;
+    let text = "Datum\tText\tBelopp\n2025-03-01\tKaffe\t-45,00\n2025-03-01\tKaffe\t-45,00\n2025-03-02\tHyra\t-500,00";
+    let g = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, text).await.unwrap();
+    assert_eq!(g.olasta.len(), 1);
+    assert_eq!(g.rader.iter().map(|r| (r.rad, r.finns)).collect::<Vec<_>>(), [(2, false), (3, false), (4, false)]);
+
+    let (forsta, nya, _) = m.importera(text, Some(&[2])).await;
+    assert_eq!(nya, 1);
+    let g = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, text).await.unwrap();
+    assert_eq!(g.rader.iter().map(|r| r.finns).collect::<Vec<_>>(), [true, false, false]);
+    // Det andra av två lika köp är inte en dubblett
+    assert_eq!(m.importera(text, Some(&[3])).await.1, 1);
+    let (_, nya, dubbletter) = m.importera(text, Some(&[2, 3, 4])).await;
+    assert_eq!((nya, dubbletter), (1, 2));
+
+    assert!(bankfil::las_klistrad(text).valj(Some(&[])).is_err());
+    assert!(bankfil::las_klistrad(text).valj(Some(&[1])).is_err(), "rubrikraden går inte att välja");
+    assert!(bankfil::las_klistrad(text).valj(None).is_err());
+
+    let importer = bank::lista_importer(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(importer.len(), 3);
+    assert!(importer[0].id > importer[2].id && importer.iter().all(|i| i.kan_angras));
+    bank::angra_bankimport(&m.db, &m.ctx, forsta).await.unwrap();
+    assert_eq!(bank::lista_importer(&m.db, m.ctx.id()).await.unwrap().len(), 2);
+    // En rad som ångrats kan läggas in igen
+    assert_eq!(m.importera(text, Some(&[2, 3])).await.1, 1);
+}
+
+#[tokio::test]
+async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
+    let m = miljo().await;
+    let mallar = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM bankmall").fetch_one(m.db.pool()).await.unwrap();
+        n
+    };
+    let forsta = "Datum;Text;Meddelande;Belopp\n2025-03-01;Kortköp;Kaffe;-45,00\n";
+    let valda = Kolumner { datum: 0, text: 2, belopp: 3, saldo: None };
+    assert_ne!(m.granska(forsta).await.fil.unwrap().kolumner, Some(valda));
+    bankfil::spara_kolumnval(&m.db, &m.ctx, &fil(forsta), valda).await.unwrap();
+    let nasta = m.granska("Datum;Text;Meddelande;Belopp\n2025-04-01;Kortköp;Bensin;-450,00\n").await;
+    let form = nasta.fil.unwrap();
+    assert_eq!((form.kalla.as_str(), form.kolumner), ("sparade", Some(valda)));
+    assert_eq!(nasta.rader[0].data.text, "Bensin");
+
+    // Samma val igen ger ingen ny händelse
+    let handelser = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM handelse").fetch_one(m.db.pool()).await.unwrap();
+        n
+    };
+    let fore = handelser().await;
+    bankfil::spara_kolumnval(&m.db, &m.ctx, &fil(forsta), valda).await.unwrap();
+    assert_eq!((handelser().await, mallar().await), (fore, 1));
+
+    // Mallarna delas mellan företag, så en affärshändelse får aldrig sparas som rubrik
+    let utan = Granskning { rubrikrad: Some(1), ..fil("2025-03-01;Lön Karin;x;-45,00\n2025-03-02;Hyra;x;-5,00\n") };
+    bankfil::spara_kolumnval(&m.db, &m.ctx, &utan, valda).await.unwrap();
+    assert_eq!(mallar().await, 1);
+}

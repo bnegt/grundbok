@@ -22,6 +22,22 @@ pub struct SparadFil {
     pub storlek: u64,
 }
 
+/// En fil som väntar på att tas bort.
+pub(crate) struct UndanlagdFil {
+    full: PathBuf,
+    undan: PathBuf,
+}
+
+impl UndanlagdFil {
+    pub(crate) fn ta_bort(self) -> std::io::Result<()> {
+        fs::remove_file(self.undan)
+    }
+
+    pub(crate) fn lagg_tillbaka(self) -> std::io::Result<()> {
+        fs::rename(self.undan, self.full)
+    }
+}
+
 /// Lokal fillagring för kvitton, fakturor, bankfiler och bokslut.
 #[derive(Debug, Clone)]
 pub struct FileStore {
@@ -95,6 +111,21 @@ impl FileStore {
             sha256,
             storlek: data.len() as u64,
         })
+    }
+
+    /// Döper om en fil som ska tas bort, så att den går att lägga tillbaka om resten misslyckas. `None` om den redan saknas.
+    pub(crate) fn lagg_undan(&self, rel_path: &str) -> Result<Option<UndanlagdFil>> {
+        let full = self.resolve_safe(rel_path)?;
+        let undan = full.with_file_name(format!(
+            ".borttagen-{}-{}",
+            uuid::Uuid::new_v4(),
+            full.file_name().and_then(|n| n.to_str()).unwrap_or("fil")
+        ));
+        match fs::rename(&full, &undan) {
+            Ok(()) => Ok(Some(UndanlagdFil { full, undan })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Läser en fil och verifierar valfritt dess SHA-256.

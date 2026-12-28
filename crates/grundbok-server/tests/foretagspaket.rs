@@ -49,6 +49,7 @@ impl Prov {
             service_token_hash: hash_token(TOKEN),
             local_mode: true,
             sessioner: Default::default(),
+            avslut: Default::default(),
         }));
         Self { app, db, store, ctx: ForetagCtx::new(f.id, Actor::new(uid, "anna", "test")), _dir: dir }
     }

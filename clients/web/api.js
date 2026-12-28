@@ -7,7 +7,8 @@ export class ApiFel extends Error {
   }
 }
 
-async function anropa(metod, adress, innehall, huvuden = {}) {
+/** Svaret som det är. Ger ett fel med serverns text om anropet nekas. */
+async function skickaRatt(metod, adress, innehall, huvuden = {}) {
   let svar;
   try {
     svar = await fetch(`/api/v1${adress}`, {
@@ -20,10 +21,26 @@ async function anropa(metod, adress, innehall, huvuden = {}) {
   } catch {
     throw new ApiFel(0, "Grundbok svarar inte. Kontrollera att programmet är igång.");
   }
-  if (svar.status === 204) return null;
-  const data = await svar.json().catch(() => null);
-  if (!svar.ok) throw new ApiFel(svar.status, data?.fel ?? `Något gick fel (${svar.status})`);
-  return data;
+  if (!svar.ok) throw new ApiFel(svar.status, (await svar.json().catch(() => null))?.fel ?? `Något gick fel (${svar.status})`);
+  return svar;
+}
+
+async function anropa(...anrop) {
+  const svar = await skickaRatt(...anrop);
+  return svar.status === 204 ? null : svar.json().catch(() => null);
+}
+
+/** Laddar upp en bild till fakturamallen och ger filens namn. Den används först när namnet sparas i mallen. */
+export async function laddaUppMallbild(foretagId, falt, fil) {
+  const data = new FormData();
+  data.append("fil", fil);
+  return (await anropa("POST", `/companies/${foretagId}/template/images?falt=${falt}`, data)).fil;
+}
+
+/** Mallen som PDF, med ändringar som inte är sparade. */
+export async function forhandsvisaMall(foretagId, slag, andring) {
+  const svar = await skickaRatt("POST", `/companies/${foretagId}/template/preview/pdf?slag=${slag}`, andring);
+  return svar.blob();
 }
 
 export const hamta = (adress) => anropa("GET", adress);

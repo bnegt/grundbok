@@ -335,38 +335,20 @@ fn kan_rattas_statiskt(ver: &Verifikation) -> Option<String> {
     None
 }
 
-async fn kan_rattas_tx(
-    tx: &mut SkrivTx<'_>,
-    ver: &Verifikation,
-) -> Result<Option<String>> {
+pub(crate) async fn kan_rattas_i(conn: &mut SqliteConnection, ver: &Verifikation) -> Result<Option<String>> {
     if let Some(hinder) = kan_rattas_statiskt(ver) {
         return Ok(Some(hinder));
     }
-    let redan: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
-            .bind(ver.id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if redan.is_some() {
-        return Ok(Some("Verifikationen är redan rättad.".to_string()));
-    }
-    Ok(None)
+    let redan: Option<(i64,)> = sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
+        .bind(ver.id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(redan.map(|_| "Verifikationen är redan rättad.".to_string()))
 }
 
 /// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
 pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
-    if let Some(hinder) = kan_rattas_statiskt(ver) {
-        return Ok(Some(hinder));
-    }
-    let redan: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
-            .bind(ver.id)
-            .fetch_optional(db.pool())
-            .await?;
-    if redan.is_some() {
-        return Ok(Some("Verifikationen är redan rättad.".to_string()));
-    }
-    Ok(None)
+    kan_rattas_i(&mut *db.pool().acquire().await?, ver).await
 }
 
 /// Rättar en verifikation genom att skapa en vändande verifikation (och valfritt en ny ersättande)
@@ -429,7 +411,7 @@ pub(crate) async fn ratta_tx(
     .await?
     .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
 
-    if let Some(hinder) = kan_rattas_tx(tx, &ver).await? {
+    if let Some(hinder) = kan_rattas_i(tx, &ver).await? {
         return Err(Fel::regel(hinder));
     }
 
@@ -447,6 +429,10 @@ pub(crate) async fn ratta_tx(
     }
 
     crate::inventarier::aterstall_vid_rattelse(tx, ctx, ver.id, ratt_datum, nya_rader.is_some()).await?;
+    let avskrivning = ver.kalla == "avskrivning";
+    if avskrivning && nya_rader.is_none() {
+        crate::inventarier::glom_avskrivning(tx, &ar, ratt_datum).await?;
+    }
 
     let gamla_rader: Vec<VerifikationRad> =
         sqlx::query_as("SELECT * FROM verifikationrad WHERE verifikation_id = ? ORDER BY id")
@@ -494,7 +480,8 @@ pub(crate) async fn ratta_tx(
                 })
                 .collect(),
             rattar_id: Some(ver.id),
-            i_last_period: false,
+            // En avskrivning får bokföras i en låst momsperiod och därför också vändas där
+            i_last_period: avskrivning,
         },
     )
     .await?;
@@ -727,7 +714,18 @@ pub async fn ingaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
                 let mal = kapitalkonto(k, foretag.bolagsform());
                 *ny_ib.entry(mal).or_insert(Ore::ZERO) += o;
             }
-            if !kvar.is_zero() {
+            let delagare = if foretag.bolagsform().har_delagare() && !kvar.is_zero() {
+                crate::delagare::alla(&mut *db.pool().acquire().await?, foretag.id).await?
+            } else {
+                Vec::new()
+            };
+            if !delagare.is_empty() {
+                // Förra året är inte avslutat än, så delägarnas delar är preliminära
+                for (plats, ore) in crate::delagare::fordela(fore, &delagare, kvar) {
+                    let mal = kontoplan::delagarkonto(plats, "kapital").unwrap_or(kontoplan::EGET_KAPITAL);
+                    *ny_ib.entry(mal).or_insert(Ore::ZERO) += ore;
+                }
+            } else if !kvar.is_zero() {
                 let mal = match foretag.bolagsform() {
                     Bolagsform::Ab => kontoplan::FOREGAENDE_RESULTAT,
                     Bolagsform::Enskild | Bolagsform::Hb | Bolagsform::Kb => kontoplan::EGET_KAPITAL,
@@ -774,7 +772,7 @@ pub async fn utgaende(db: &Db, ar: &Rakenskapsar) -> Result<BTreeMap<u16, Ore>> 
 
 /// Årets resultat som det är bokfört inom en pågående skrivtransaktion (vinst är minus, före årsavslut).
 pub(crate) async fn resultat_tx(
-    tx: &mut SkrivTx<'_>,
+    conn: &mut SqliteConnection,
     ar_id: i64,
 ) -> Result<Ore> {
     let (summa,): (i64,) = sqlx::query_as(
@@ -784,7 +782,7 @@ pub(crate) async fn resultat_tx(
          WHERE v.ar_id = ? AND v.kalla <> 'arsavslut' AND r.konto_id >= 3000",
     )
     .bind(ar_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(conn)
     .await?;
     Ok(Ore(summa))
 }
@@ -925,8 +923,35 @@ pub struct VerifikationDetalj {
     pub rattas_av: Vec<VerifikationRef>,
 }
 
+/// En verifikation i en lista.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct VerifikationListrad {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub verifikation: Verifikation,
+    #[sqlx(default)]
+    pub nr: String,
+    pub omslutning: i64,
+    pub antal_underlag: i64,
+}
+
+/// Ett belopp i en sökning, till exempel `1 250,50` eller `1250 kr`. Tecknet spelar ingen roll.
+fn sokt_belopp(sok: &str) -> Option<i64> {
+    let s: String = sok.chars().filter(|c| !c.is_whitespace()).collect();
+    let s = s.strip_suffix("kr").unwrap_or(&s);
+    let s = s.strip_prefix(['-', '−']).unwrap_or(s);
+    let (kronor, oren) = s.split_once([',', '.']).unwrap_or((s, "0"));
+    let siffror = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !siffror(kronor) || !siffror(oren) || oren.len() > 2 {
+        return None;
+    }
+    let oren = oren.parse::<i64>().ok()? * if oren.len() == 1 { 10 } else { 1 };
+    kronor.parse::<i64>().ok()?.checked_mul(100)?.checked_add(oren)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VerifikationFilter {
+    /// Söker i text, motpart, hänvisning och nummer, och bland radernas belopp.
     pub sok: Option<String>,
     pub fran: Option<NaiveDate>,
     pub tom: Option<NaiveDate>,
@@ -1046,13 +1071,12 @@ pub async fn hamta_verifikation(
     })
 }
 
+/// Samma etikett som [`Rakenskapsar::etikett`]: "2025", eller "2025/26" för ett brutet år.
 fn ar_etikett_fran_str(start: &str, slut: &str) -> String {
     let s = start.get(..4).unwrap_or(start);
-    let e = slut.get(..4).unwrap_or(slut);
-    if s == e {
-        s.to_string()
-    } else {
-        format!("{s}/{e}")
+    match slut.get(..4) {
+        Some(e) if e != s => format!("{s}/{}", &slut[2..4]),
+        _ => s.to_string(),
     }
 }
 
@@ -1061,9 +1085,17 @@ pub async fn lista_verifikationer(
     db: &Db,
     ar_id: i64,
     filter: &VerifikationFilter,
-) -> Result<Vec<Verifikation>> {
+) -> Result<Vec<VerifikationListrad>> {
+    let ar: Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar_id).fetch_one(db.pool()).await?;
     let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
-        sqlx::QueryBuilder::new("SELECT * FROM verifikation WHERE ar_id = ");
+        sqlx::QueryBuilder::new(
+            "SELECT verifikation.*, \
+             (SELECT COALESCE(SUM(MAX(ore, 0)), 0) FROM verifikationrad WHERE verifikation_id = verifikation.id) AS omslutning, \
+             (SELECT COUNT(*) FROM koppling WHERE verifikation_id = verifikation.id AND makulerad = 0 \
+              AND underlag_id IS NOT NULL) AS antal_underlag \
+             FROM verifikation WHERE ar_id = ",
+        );
     qb.push_bind(ar_id);
 
     if let Some(fran) = filter.fran {
@@ -1085,6 +1117,11 @@ pub async fn lista_verifikationer(
                     "REPLACE(REPLACE(REPLACE(REPLACE(LOWER({falt}), 'Å', 'å'), 'Ä', 'ä'), 'Ö', 'ö'), 'É', 'é') LIKE "
                 ));
                 qb.push_bind(monster.clone());
+            }
+            if let Some(ore) = sokt_belopp(sok) {
+                qb.push(" OR id IN (SELECT verifikation_id FROM verifikationrad WHERE ABS(ore) = ");
+                qb.push_bind(ore);
+                qb.push(")");
             }
             qb.push(")");
         }
@@ -1110,6 +1147,9 @@ pub async fn lista_verifikationer(
         (None, None) => {}
     }
 
-    let vers: Vec<Verifikation> = qb.build_query_as().fetch_all(db.pool()).await?;
+    let mut vers: Vec<VerifikationListrad> = qb.build_query_as().fetch_all(db.pool()).await?;
+    for v in &mut vers {
+        v.nr = format!("{}-{}{}", ar.etikett(), v.verifikation.serie, v.verifikation.nummer);
+    }
     Ok(vers)
 }

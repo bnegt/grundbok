@@ -3,9 +3,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grundbok_core::auth::hash_token;
+use grundbok_core::dokument;
+use grundbok_core::faktura::{self, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag};
 use grundbok_core::modul::ModulRegistry;
-use grundbok_core::{Bolagsform, Db, FileStore, Metod};
+use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod};
 use grundbok_server::events::EventBus;
 use grundbok_server::{build_router, AppState};
 use tower::ServiceExt;
@@ -41,6 +43,7 @@ async fn test_app() -> (axum::Router, i64, String, tempfile::TempDir) {
         service_token_hash: hash_token(&token),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     });
     (build_router(state), f.id, token, dir)
 }
@@ -233,6 +236,7 @@ async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
         service_token_hash: hash_token(&token),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     });
     let app = build_router(state);
 
@@ -306,7 +310,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
     let mut body = Vec::new();
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kvitto1.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kvitto på färg.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -398,6 +402,10 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
         .await
         .unwrap();
     assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers()[header::CONTENT_DISPOSITION],
+        "inline; filename=\"kvitto_p__f_rg.pdf\"; filename*=UTF-8''kvitto_p%C3%A5_f%C3%A4rg.pdf"
+    );
     let dl_bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(dl_bytes.as_ref(), payload);
 }
@@ -486,6 +494,7 @@ async fn samtidiga_anrop_med_samma_idempotency_key_bokfor_bara_en_gang() {
         service_token_hash: hash_token(&token),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     });
     let app = build_router(state);
 
@@ -834,6 +843,23 @@ async fn satt_ingaende_balans_via_kommando_och_provkorning() {
     assert_eq!(save.status(), StatusCode::CREATED);
 
     // 3. Balansräkningen ska nu inkludera 500 000 + 10 000 = 510 000 på 1930
+    let kapital = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/companies/{fid}/partners/capital?ar_id={ar_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-actor-id", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kapital.status(), StatusCode::OK);
+    let kapital = axum::body::to_bytes(kapital.into_body(), 1024 * 1024).await.unwrap();
+    let kapital: serde_json::Value = serde_json::from_slice(&kapital).unwrap();
+    assert_eq!((&kapital["ar_id"], &kapital["delagare"]), (&serde_json::json!(ar_id), &serde_json::json!([])));
+
     let bs = app
         .oneshot(
             Request::builder()
@@ -970,6 +996,7 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         service_token_hash: hash_token(&token),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     });
     let app = build_router(state);
 
@@ -1471,6 +1498,8 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
     let (st, d_det) = get_json(format!("/documents/{offert_id}")).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(d_det["rader"].as_array().unwrap().len(), 1);
+    assert_eq!(d_det["rader"][0]["netto_ore"], 50000);
+    assert_eq!((&d_det["summor"]["moms"], &d_det["summor"]["total"]), (&serde_json::json!(12500), &serde_json::json!(62500)));
 
     let pdf_resp = app
         .clone()
@@ -1552,6 +1581,8 @@ async fn lista_och_hamta_kunder_fakturor_dokument_forslag_inventarier_logg_och_d
     let (st, del_list) = get_json("/partners".into()).await;
     assert_eq!(st, StatusCode::OK);
     assert!(del_list.is_array());
+    let (st, kapital) = get_json("/partners/capital".into()).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "inget räkenskapsår än: {kapital}");
 
     let (st, avst_list) = get_json("/bank/reconciliations".into()).await;
     assert_eq!(st, StatusCode::OK);
@@ -1706,6 +1737,60 @@ async fn andra_foretag_metod_momsperiod_kontoval_bankkonto_och_mall() {
     assert_eq!(mall["faktura_avslut"], "Tack för förtroendet!");
     assert_eq!(mall["visa_qr"], false);
 
+    // Ladda upp en logotyp, visa mallen med den innan den sparas, och spara
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(40, 20, image::Rgb([200, 30, 30])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let ladda_upp = |falt: &'static str, innehall: Vec<u8>| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let mut body = b"--gr\r\nContent-Disposition: form-data; name=\"fil\"; filename=\"l.png\"\r\n\r\n".to_vec();
+            body.extend(innehall);
+            body.extend(b"\r\n--gr--\r\n");
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/template/images?falt={falt}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=gr")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let svar: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+            (status, svar)
+        }
+    };
+    let (st, _) = ladda_upp("logotyp", b"ingen bild".to_vec()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, svar) = ladda_upp("logotyp", png.into_inner()).await;
+    assert_eq!(st, StatusCode::CREATED, "{svar}");
+    for (slag, vantat) in [("faktura", StatusCode::OK), ("offert", StatusCode::OK), ("kvitto", StatusCode::BAD_REQUEST)] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/companies/{fid}/template/preview/pdf?slag={slag}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "logotyp": svar["fil"] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), vantat, "{slag}");
+        let bytes = axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(bytes.windows(8).any(|b| b == b"/Logotyp"), vantat == StatusCode::OK, "{slag}");
+    }
+    let (st, sparad) = post_cmd(serde_json::json!({ "command": "uppdatera_mall", "payload": { "logotyp": svar["fil"] } })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sparad["result"]["logotyp"], svar["fil"]);
+
     // 6. Bokför en verifikation -> byte av bokföringsmetod måste nu nekas!
     let (st, _) = post_cmd(serde_json::json!({
         "command": "bokfor_verifikation",
@@ -1791,6 +1876,22 @@ async fn uppratta_underteckna_arsbokslut_k1_pdf_och_systemdokumentation() {
     assert_eq!(k1_pdf.status(), StatusCode::OK);
     let k1_bytes = axum::body::to_bytes(k1_pdf.into_body(), 1024 * 1024).await.unwrap();
     assert!(k1_bytes.starts_with(b"%PDF-1.4"));
+
+    // Genomgången går att läsa, men det här är inget aktiebolag
+    for (adress, vantat) in [("review", 200), ("allocation-funds", 400), ("meeting-minutes/pdf", 400)] {
+        let svar = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/companies/{fid}/closing/{adress}?ar_id={ar_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svar.status(), vantat, "{adress}");
+    }
 
     // 3. Upprätta årsbokslut innan året är stängt -> 400
     let (st, _) = post_cmd(serde_json::json!({
@@ -2235,14 +2336,14 @@ async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
         .unwrap();
     assert_eq!(imp.status(), StatusCode::OK);
 
-    // 2. Ett nummer från före en omstart eller utanför bufferten -> klienten ska läsa om
+    // 2. Ett nummer som inte finns i loggen, till exempel från en äldre version -> klienten ska läsa om
     let sse = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/events"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header("last-event-id", "0")
+                .header("last-event-id", "1766000000000")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2364,4 +2465,176 @@ async fn kontroll_visar_ok_bokforing_och_bankskillnad() {
     assert_eq!(bank["bokfort_ore"], 50000);
     assert_eq!(bank["bank_ore"], 80000);
     assert_eq!(bank["skillnad"], 30000);
+}
+
+#[tokio::test]
+async fn bankfil_granskas_och_valda_rader_importeras_via_api() {
+    let (app, fid, token, _dir) = test_app().await;
+    let anropa = |metod: &'static str, vag: &'static str, data: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let svar = app
+                .oneshot(
+                    Request::builder()
+                        .method(metod)
+                        .uri(format!("/api/v1/companies/{fid}/bank/{vag}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(data.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = svar.status();
+            let data = axum::body::to_bytes(svar.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&data).unwrap())
+        }
+    };
+    let innehall = "Konto;;;\nDatum;Text;Belopp;Saldo\n2025-04-10;Avgift;-50,00;950,00\n2025-04-12;Kund;1250,00;2200,00\n";
+    let (status, g) = anropa("POST", "import/preview", serde_json::json!({ "format": "csv", "innehall": innehall })).await;
+    assert_eq!(status, StatusCode::OK, "{g}");
+    assert_eq!(g["fil"]["kolumner"], serde_json::json!({ "datum": 0, "text": 1, "belopp": 2, "saldo": 3 }));
+    assert_eq!((&g["rader"][1]["rad"], &g["rader"][1]["ore"]), (&serde_json::json!(4), &serde_json::json!(125_000)));
+    assert_eq!(anropa("GET", "imports", serde_json::Value::Null).await.1, serde_json::json!([]), "inget sparas");
+
+    let import = serde_json::json!({
+        "format": "csv", "innehall": innehall, "rubrikrad": 2, "saldo_col": 3, "valda": [4], "spara_kolumner": true
+    });
+    let (status, svar) = anropa("POST", "import", import).await;
+    assert_eq!((status, &svar["nya"]), (StatusCode::OK, &serde_json::json!(1)), "{svar}");
+    let (_, g) = anropa("POST", "import/preview", serde_json::json!({ "format": "csv", "innehall": innehall })).await;
+    assert_eq!(g["fil"]["kalla"], "sparade");
+    assert_eq!((&g["rader"][0]["finns"], &g["rader"][1]["finns"]), (&serde_json::json!(false), &serde_json::json!(true)));
+    let (_, importer) = anropa("GET", "imports", serde_json::Value::Null).await;
+    assert_eq!((&importer[0]["antal_nya"], &importer[0]["kan_angras"]), (&serde_json::json!(1), &serde_json::json!(true)));
+
+    let fel = serde_json::json!({ "format": "csv", "innehall": innehall, "delimiter": "ab" });
+    assert_eq!(anropa("POST", "import/preview", fel).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn en_sparad_pdf_visas_som_originalet() {
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "bengt", "Bengt", "", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Flyttade AB".into(),
+        orgnr: "559000-0001".into(),
+        form: Bolagsform::Enskild,
+        metod: Metod::Kontant,
+        momsregistrerad: true,
+        momsperiod: Some("ar".into()),
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "bengt", "test"));
+    let kund = faktura::skapa_kund(&db, &ctx, "Köparen AB", "Köpgatan 2", "Köpstad", "").await.unwrap();
+    let rad = NyFakturaRad {
+        beskrivning: "Arbete".into(),
+        antal_tusendelar: 1000,
+        enhet: "tim".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let utkast = faktura::skapa_utkast(&db, &ctx, kund.id, 30, std::slice::from_ref(&rad)).await.unwrap();
+    let datum = chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap();
+    let offert = dokument::skapa_och_numrera(&db, &ctx, "offert", kund.id, datum, 30, &[rad]).await.unwrap();
+
+    let original = b"%PDF-1.4 originalet";
+    let sparad = store.write_atomic("bokforing/faktura/1.pdf", original).unwrap();
+    let mut tx = db.begin_handelse(&ctx, "prov").await.unwrap();
+    sqlx::query("UPDATE faktura SET pdf = ?, pdf_sha256 = ? WHERE id = ?")
+        .bind(&sparad.rel_path)
+        .bind(&sparad.sha256)
+        .bind(utkast.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dokument SET pdf = ? WHERE id = ?").bind(&sparad.rel_path).bind(offert.id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let token = "gb_test_service_token".to_string();
+    let app = build_router(Arc::new(AppState {
+        db,
+        store: store.clone(),
+        moduler: ModulRegistry::new(),
+        events: EventBus::new(),
+        service_token_hash: hash_token(&token),
+        local_mode: true,
+        sessioner: Default::default(),
+        avslut: Default::default(),
+    }));
+    let hamta = |adress: String| {
+        let req = Request::builder()
+            .uri(format!("/api/v1/companies/{}/{adress}", f.id))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            (r.status(), axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+        }
+    };
+    let fakturan = format!("invoices/{}/pdf", utkast.id);
+    for adress in [fakturan.clone(), format!("documents/{}/pdf", offert.id)] {
+        let (st, bytes) = hamta(adress).await;
+        assert_eq!((st, &bytes[..]), (StatusCode::OK, &original[..]));
+    }
+    // En ändrad fil visas inte som om den vore originalet
+    store.write_atomic("bokforing/faktura/1.pdf", b"%PDF-1.4 manipulerad").unwrap();
+    assert_eq!(hamta(fakturan).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn avskrivningen_kan_provkoras_bokforas_och_angras() {
+    let (app, fid, token, _dir) = test_app().await;
+    let anropa = |metod: &'static str, adress: String, kropp: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let anrop = Request::builder()
+                .method(metod)
+                .uri(format!("/api/v1/companies/{fid}/{adress}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Actor-Id", "1")
+                .body(if kropp.is_null() { Body::empty() } else { Body::from(kropp.to_string()) })
+                .unwrap();
+            let svar = app.oneshot(anrop).await.unwrap();
+            let status = svar.status();
+            let data = axum::body::to_bytes(svar.into_body(), 1024 * 1024).await.unwrap();
+            assert!(status.is_success(), "{adress}: {}", String::from_utf8_lossy(&data));
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap()
+        }
+    };
+    let kor = |adress: &'static str, kommando: &'static str, uppgifter: serde_json::Value| {
+        anropa("POST", adress.into(), serde_json::json!({ "command": kommando, "payload": uppgifter }))
+    };
+    kor("commands", "bokfor_verifikation", serde_json::json!({
+        "datum": "2025-01-02", "text": "Maskin", "motpart": "Maskinhandlaren", "kalla": "manuell",
+        "rader": [{ "konto": 1220, "ore": 10_000_000 }, { "konto": 1930, "ore": -10_000_000 }]
+    }))
+    .await;
+    kor("commands", "skapa_inventarie", serde_json::json!({
+        "namn": "Maskin", "konto": 1220, "anskaffad": "2025-01-02", "anskaffning_ore": 10_000_000
+    }))
+    .await;
+    let lage = || anropa("GET", "depreciation".into(), serde_json::Value::Null);
+    let ar_id = anropa("GET", "fiscal-years".into(), serde_json::Value::Null).await[0]["id"].clone();
+    let uppgifter = || serde_json::json!({ "ar_id": ar_id, "metod": "huvud" });
+
+    assert!(lage().await["verifikation_id"].is_null());
+    let prov = kor("commands?dry_run=true", "bokfor_avskrivning_ef", uppgifter()).await;
+    assert_eq!((&prov["result"]["datum"], &prov["result"]["omslutning"]), (&serde_json::json!("2025-12-31"), &serde_json::json!(3_000_000)));
+    assert!(lage().await["verifikation_id"].is_null(), "provkörningen sparade");
+
+    let ver = kor("commands", "bokfor_avskrivning_ef", uppgifter()).await;
+    assert_eq!(lage().await["verifikation_id"], ver["result"]["verifikation"]["id"]);
+    kor("commands?dry_run=true", "angra_avskrivning", serde_json::json!({ "ar_id": ar_id })).await;
+    assert!(!lage().await["verifikation_id"].is_null(), "provkörningen ångrade");
+    kor("commands", "angra_avskrivning", serde_json::json!({ "ar_id": ar_id })).await;
+    assert!(lage().await["verifikation_id"].is_null());
 }

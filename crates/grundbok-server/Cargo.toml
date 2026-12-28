@@ -3,6 +3,7 @@ name = "grundbok-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "grundbok-server"
 
 [features]
 default = []

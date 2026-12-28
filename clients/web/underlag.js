@@ -110,6 +110,12 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
       uppgift("Varav moms", u.moms_ore > 0 && `${kr(u.moms_ore)} kr`), uppgift("Beskrivning", u.beskrivning)))];
   }
 
+  const kop = await hamta(`/companies/${foretag.id}/receipts/${u.id}/bank-matches`);
+  const redanBokfort = kop.length > 0 && el("div", { class: "obs" },
+    el("p", {}, "Köpet verkar redan vara bokfört från banken. Koppla ihop dem, så att det inte bokförs två gånger."),
+    kop.map((k) => el("p", {}, `${k.datum} ${k.text} `,
+      el("a", { href: `#/${foretag.id}/bank/kvitton?kop=${k.verifikation_id}&kvitto=${u.id}` }, `Koppla till ${k.verifikation_nr}`))));
+
   const val = betalsatt(foretaget, bankkonton, konton);
   const kostnader = konton.filter((k) => k.aktiv && k.nummer >= 1000 && !(k.nummer >= 1900 && k.nummer < 3000));
   const formularet = medGranskning({
@@ -177,5 +183,15 @@ async function visaUnderlag({ foretag, del, adress, farSkriva, gaTill }) {
       fel.textContent = e.message;
     }
   } }, "Ska inte bokföras");
-  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, varningar(u), formularet, bilaga, fel))];
+  const bort = !["bilaga", "obetald"].includes(u.status) && el("button", { type: "button", class: "lank", onclick: async () => {
+    if (!confirm("Ta bort kvittot och filen? Det går inte att ångra.")) return;
+    try {
+      await utfor(foretag.id, "ta_bort_underlag", { underlag_id: u.id });
+      gaTill(adress);
+    } catch (e) {
+      fel.textContent = e.message;
+    }
+  } }, "Ta bort kvittot");
+  return [...huvud, el("div", { class: "sidvid" }, forhandsbild(foretag, u), el("div", {}, redanBokfort, varningar(u), formularet,
+    el("div", { class: "knappar" }, bilaga, bort), fel))];
 }

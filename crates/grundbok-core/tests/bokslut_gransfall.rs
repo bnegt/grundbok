@@ -17,6 +17,11 @@ fn dag(ar: i32, manad: u32, dag: u32) -> NaiveDate {
 }
 
 async fn miljo(form: Bolagsform, metod: Metod) -> (Db, ForetagCtx) {
+    miljo_fran(form, metod, 1).await
+}
+
+/// Som `miljo`, men räkenskapsåret börjar i `manad`.
+async fn miljo_fran(form: Bolagsform, metod: Metod, manad: u8) -> (Db, ForetagCtx) {
     let db = Db::connect_memory().await.unwrap();
     let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123")
         .await
@@ -31,7 +36,7 @@ async fn miljo(form: Bolagsform, metod: Metod) -> (Db, ForetagCtx) {
             metod,
             momsregistrerad: true,
             momsperiod: Some("ar".into()),
-            ar_borjar: Some(1),
+            ar_borjar: Some(manad),
         },
     )
     .await
@@ -212,11 +217,26 @@ async fn sokning_hittar_stora_och_sma_svenska_bokstaver() {
     )
     .await
     .unwrap();
-    for (sok, antal) in [("örebro", 1), ("ÖREBRO", 1), ("återköp", 1), ("a2", 1), ("saknas", 0)] {
+    for (sok, antal) in [("örebro", 1), ("ÖREBRO", 1), ("återköp", 1), ("a2", 1), ("saknas", 0), ("100", 1), ("-50,00 kr", 1), ("50.0", 1), ("50,001", 0), (",", 0)] {
         let filter = tjanst::VerifikationFilter { sok: Some(sok.into()), ..Default::default() };
         let traffar = tjanst::lista_verifikationer(&db, ar.id, &filter).await.unwrap();
         assert_eq!(traffar.len(), antal, "sökning på {sok}");
     }
+    let alla = tjanst::lista_verifikationer(&db, ar.id, &Default::default()).await.unwrap();
+    let rader: Vec<_> = alla.iter().map(|v| (v.nr.as_str(), v.omslutning, v.antal_underlag)).collect();
+    assert_eq!(rader, [("2025-A2", 5_000, 0), ("2025-A1", 10_000, 0)]);
+}
+
+#[tokio::test]
+async fn numret_ar_detsamma_overallt_for_ett_brutet_ar() {
+    let (db, ctx) = miljo_fran(Bolagsform::Ab, Metod::Faktura, 7).await;
+    let ar = boka(&db, &ctx, dag(2025, 8, 1), &[(6110, 100), (1930, -100)]).await;
+    let v = tjanst::lista_verifikationer(&db, ar.id, &Default::default()).await.unwrap()[0].verifikation.id;
+    let (vandning, _) = tjanst::ratta(&db, &ctx, v, Some(dag(2025, 8, 2)), None, None).await.unwrap();
+    let detalj = tjanst::hamta_verifikation(&db, ctx.id(), v).await.unwrap();
+    assert_eq!((detalj.nr.as_str(), detalj.rattas_av[0].nr.as_str()), ("2025/26-A1", "2025/26-A2"));
+    let detalj = tjanst::hamta_verifikation(&db, ctx.id(), vandning.verifikation.id).await.unwrap();
+    assert_eq!((detalj.nr.as_str(), detalj.rattar.unwrap().nr.as_str()), ("2025/26-A2", "2025/26-A1"));
 }
 
 #[tokio::test]

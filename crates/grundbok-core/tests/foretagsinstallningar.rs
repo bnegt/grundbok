@@ -4,7 +4,8 @@ mod common;
 
 use common::andra;
 use chrono::NaiveDate;
-use grundbok_core::faktura::{self, NyFakturaRad};
+use grundbok_core::dokument;
+use grundbok_core::faktura::{self, NyFakturaRad, UppdateraFakturaUtkast};
 use grundbok_core::foretag::{self, NyttForetag, UppdateraForetag};
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
 use grundbok_core::underlag::{self, UnderlagUppgifter};
@@ -176,7 +177,7 @@ async fn flyttade_egna_konton_syns_bara_i_det_egna_foretaget() {
     }
 
     boka(&db, &annat, &[(5460, 10_000), (1930, -10_000)]).await.unwrap();
-    let ar: grundbok_core::foretag::Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ?")
+    let ar: foretag::Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ?")
         .bind(annat.id())
         .fetch_one(db.pool())
         .await
@@ -201,4 +202,130 @@ async fn eget_konto_som_redan_ar_bokfort_visas_med_neutralt_namn() {
 
     let deras = foretag::alla_konton(&db, annat.id()).await.unwrap();
     assert_eq!((deras[&5999].namn.as_str(), deras[&5999].kategori.as_str()), ("Eget konto 5999", ""));
+}
+
+#[tokio::test]
+async fn nummerserien_kan_fortsatta_fran_ett_annat_program() {
+    let (db, uid, ctx) = miljo().await;
+    let annat = foretaget(&db, uid, "559111-4455").await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund", "", "", "").await.unwrap().id;
+    let rad = [NyFakturaRad {
+        beskrivning: "Arbete".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 10_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    }];
+
+    for (slag, nummer) in [("faktura", 0), ("faktura", -1), ("kvitto", 5)] {
+        assert!(foretag::satt_nasta_nummer(&db, &ctx, slag, nummer).await.is_err());
+    }
+    let utkast = faktura::skapa_utkast(&db, &ctx, kund, 30, &rad).await.unwrap();
+    foretag::satt_nasta_nummer(&db, &ctx, "faktura", 700).await.unwrap();
+    // Går att ändra igen så länge ingen faktura är utfärdad
+    foretag::satt_nasta_nummer(&db, &ctx, "faktura", 501).await.unwrap();
+    let (falt,): (String,) =
+        sqlx::query_as("SELECT falt FROM andring WHERE namn = 'Nummerserie' ORDER BY id DESC LIMIT 1").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(falt, r#"{"nasta_fakturanr":[700,501]}"#);
+    assert_eq!(faktura::utfarda(&db, &ctx, utkast.id, dag(2, 3)).await.unwrap().nummer, Some(501));
+    let fel = foretag::satt_nasta_nummer(&db, &ctx, "faktura", 900).await.unwrap_err();
+    assert!(fel.to_string().contains("luckor"), "{fel}");
+    assert_eq!(foretag::hamta_foretag(&db, ctx.id()).await.unwrap().nasta_fakturanr, 502);
+
+    foretag::satt_nasta_nummer(&db, &ctx, "offert", 40).await.unwrap();
+    let ny = |slag| dokument::skapa_och_numrera(&db, &ctx, slag, kund, dag(2, 3), 30, &rad);
+    assert_eq!(ny("offert").await.unwrap().nummer, Some(40));
+    assert_eq!(ny("foljesedel").await.unwrap().nummer, Some(1));
+    assert!(foretag::satt_nasta_nummer(&db, &ctx, "offert", 40).await.is_err());
+    foretag::satt_nasta_nummer(&db, &ctx, "offert", 50).await.unwrap();
+    assert_eq!(ny("offert").await.unwrap().nummer, Some(50));
+
+    assert_eq!(foretag::hamta_foretag(&db, annat.id()).await.unwrap().nasta_fakturanr, 1);
+}
+
+#[tokio::test]
+async fn leveransdatum_kan_andras_och_tas_bort_pa_ett_utkast() {
+    let (db, _, ctx) = miljo().await;
+    let kund = faktura::skapa_kund(&db, &ctx, "Kund", "", "", "").await.unwrap().id;
+    let rad = [NyFakturaRad {
+        beskrivning: "Arbete".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 10_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    }];
+    let f = faktura::skapa_utkast(&db, &ctx, kund, 30, &rad).await.unwrap();
+    assert_eq!(f.leveransdatum, None);
+    let andra = |d: Option<&str>| UppdateraFakturaUtkast { leveransdatum: d.map(Into::into), ..Default::default() };
+    for (nytt, vantat) in [(Some("2025-01-31"), Some("2025-01-31")), (None, Some("2025-01-31")), (Some(""), None)] {
+        let f = faktura::uppdatera_utkast(&db, &ctx, f.id, &andra(nytt)).await.unwrap();
+        assert_eq!(f.leveransdatum.as_deref(), vantat);
+    }
+    assert!(faktura::uppdatera_utkast(&db, &ctx, f.id, &andra(Some("31 januari"))).await.is_err());
+    faktura::utfarda(&db, &ctx, f.id, dag(2, 3)).await.unwrap();
+    assert!(faktura::uppdatera_utkast(&db, &ctx, f.id, &andra(Some("2025-01-30"))).await.is_err());
+}
+
+#[tokio::test]
+async fn bolagsform_och_rakenskapsar_kan_andras_tills_nagot_ar_bokfort() {
+    let (db, _, ctx) = miljo().await;
+    let ar = |start: (i32, u32, u32), slut: (i32, u32, u32)| {
+        let d = |(ar, m, dag)| NaiveDate::from_ymd_opt(ar, m, dag).unwrap();
+        foretag::satt_forsta_rakenskapsar(&db, &ctx, d(start), d(slut))
+    };
+    foretag::byt_bolagsform(&db, &ctx, Bolagsform::Enskild).await.unwrap();
+    let fel = ar((2025, 7, 1), (2026, 6, 30)).await.unwrap_err();
+    assert!(fel.to_string().contains("kalenderår"), "{fel}");
+    foretag::byt_bolagsform(&db, &ctx, Bolagsform::Ab).await.unwrap();
+
+    // 18 månader går, även från mitt i en månad, men inte en dag till
+    assert!(ar((2025, 3, 15), (2026, 9, 30)).await.is_err());
+    assert!(ar((2025, 1, 1), (2026, 7, 31)).await.is_err());
+    assert!(ar((2025, 1, 1), (2025, 12, 30)).await.is_err());
+    assert!(ar((2025, 5, 1), (2025, 4, 30)).await.is_err());
+    assert_eq!(ar((2025, 3, 15), (2026, 8, 31)).await.unwrap().start, "2025-03-15");
+    let forsta = ar((2025, 1, 1), (2026, 6, 30)).await.unwrap();
+    assert_eq!(foretag::hamta_foretag(&db, ctx.id()).await.unwrap().ar_borjar, 7);
+    let fel = foretag::byt_bolagsform(&db, &ctx, Bolagsform::Enskild).await.unwrap_err();
+    assert!(fel.to_string().contains("kalenderår"), "{fel}");
+
+    // Den ingående balansen ligger kvar tills användaren själv tar bort den
+    let balans = [(1930, Ore(100)), (2081, Ore(-100))];
+    foretag::satt_ingaende_balans(&db, &ctx, forsta.id, &balans).await.unwrap();
+    assert!(foretag::byt_bolagsform(&db, &ctx, Bolagsform::Hb).await.unwrap_err().to_string().contains("ingående balansen"));
+    assert!(ar((2025, 2, 1), (2026, 6, 30)).await.unwrap_err().to_string().contains("ingående balansen"));
+    assert_eq!(ar((2025, 1, 1), (2026, 4, 30)).await.unwrap().id, forsta.id);
+    let (antal,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ingaendebalans").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(antal, 2);
+    foretag::satt_ingaende_balans(&db, &ctx, forsta.id, &[]).await.unwrap();
+    ar((2025, 1, 1), (2026, 4, 30)).await.unwrap();
+
+    boka(&db, &ctx, &[(6110, 10_000), (1930, -10_000)]).await.unwrap();
+    assert!(ar((2025, 1, 1), (2025, 12, 31)).await.unwrap_err().to_string().contains("innan något är bokfört"));
+    assert!(foretag::byt_bolagsform(&db, &ctx, Bolagsform::Hb).await.is_err());
+    // Nästa år börjar där det första slutar
+    let ny = NyVerifikation {
+        datum: NaiveDate::from_ymd_opt(2026, 5, 2).unwrap(),
+        text: "Papper".into(),
+        motpart: "Butiken".into(),
+        hanvisning: String::new(),
+        kalla: "manuell".into(),
+        rader: vec![NyRad { konto: 6110, ore: Ore(5_000) }, NyRad { konto: 1930, ore: Ore(-5_000) }],
+        rattar_id: None,
+        i_last_period: false,
+    };
+    let nasta = tjanst::bokfor(&db, &ctx, &ny).await.unwrap().verifikation.ar_id;
+    let ar: foretag::Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(nasta).fetch_one(db.pool()).await.unwrap();
+    assert_eq!((ar.start.as_str(), ar.slut.as_str()), ("2026-05-01", "2027-04-30"));
+
+    // Översikten håller isär samma månad i ett förlängt år
+    let forsta: foretag::Rakenskapsar =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(forsta.id).fetch_one(db.pool()).await.unwrap();
+    let manader = grundbok_core::oversikt::manadsoversikt(&db, &forsta).await.unwrap().manader;
+    assert_eq!(manader.len(), 16);
+    assert_eq!((manader[12].ar, manader[12].manad), (2026, 1));
+    assert_eq!(manader.iter().map(|m| m.ut_ore.raw()).sum::<i64>(), 10_000);
 }

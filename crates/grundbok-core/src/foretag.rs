@@ -43,6 +43,8 @@ pub struct Foretag {
     pub avlasare: String,
     pub claude_modell: String,
     pub lokal_modell: String,
+    /// Så länge gamla värden utanför bokföringen sparas i händelseloggen. 0 = för alltid.
+    pub logg_manader: i64,
 }
 
 impl Foretag {
@@ -686,6 +688,10 @@ async fn spara_delagare(
         return Err(Fel::regel("Andelen måste vara större än noll"));
     }
     let mut tx = db.begin_handelse(ctx, "lagg_till_delagare").await?;
+    let (form,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if !matches!(form.as_str(), "hb" | "kb") {
+        return Err(Fel::regel("Bara handels- och kommanditbolag har delägare"));
+    }
     let res = sqlx::query(
         "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -731,6 +737,74 @@ pub struct UppdateraForetag {
     pub verksamhet: Option<String>,
     pub arkivplats: Option<String>,
     pub ovriga_bokforingar: Option<String>,
+    pub logg_manader: Option<i64>,
+}
+
+/// Nästa nummer i en serie, efter [`satt_nasta_nummer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Nummerserie {
+    pub slag: String,
+    pub nasta_nummer: i64,
+}
+
+/// Väljer nästa nummer för `faktura`, `offert` eller `foljesedel`, för den som fortsätter en serie från ett annat program.
+/// Fakturor ska ha en obruten serie, så den går bara att välja innan den första är utfärdad.
+pub async fn satt_nasta_nummer(db: &Db, ctx: &ForetagCtx, slag: &str, nummer: i64) -> Result<Nummerserie> {
+    let (tabell, nyckel, objekt, kolumn) = match slag {
+        "faktura" => ("foretag", "id", "Foretag", "nasta_fakturanr"),
+        "offert" => ("mall", "foretag_id", "Mall", "nasta_offert"),
+        "foljesedel" => ("mall", "foretag_id", "Mall", "nasta_foljesedel"),
+        _ => return Err(Fel::regel("Välj slag: faktura, offert eller foljesedel")),
+    };
+    if !(1..=999_999_999).contains(&nummer) {
+        return Err(Fel::regel("Numret ska vara mellan 1 och 999999999"));
+    }
+    let mut tx = db.begin_handelse(ctx, "satt_nasta_nummer").await?;
+    let hogsta: Option<i64> = if slag == "faktura" {
+        sqlx::query_scalar("SELECT MAX(nummer) FROM faktura WHERE foretag_id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?
+    } else {
+        sqlx::query_scalar("SELECT MAX(nummer) FROM dokument WHERE foretag_id = ? AND slag = ?")
+            .bind(ctx.id())
+            .bind(slag)
+            .fetch_one(&mut *tx)
+            .await?
+    };
+    match hogsta {
+        Some(_) if slag == "faktura" => {
+            return Err(Fel::regel("Numret kan bara väljas innan den första fakturan är utfärdad. Serien får inte ha luckor."));
+        }
+        Some(h) if nummer <= h => {
+            return Err(Fel::regel(format!("Nummer {h} är redan använt. Välj ett högre nummer.")));
+        }
+        _ => {}
+    }
+    if tabell == "mall" {
+        sqlx::query("INSERT OR IGNORE INTO mall (foretag_id) VALUES (?)").bind(ctx.id()).execute(&mut *tx).await?;
+    }
+    let (id, fore): (i64, i64) = sqlx::query_as(&format!("SELECT id, {kolumn} FROM {tabell} WHERE {nyckel} = ?"))
+        .bind(ctx.id())
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(&format!("UPDATE {tabell} SET {kolumn} = ? WHERE id = ?")).bind(nummer).bind(id).execute(&mut *tx).await?;
+    if fore != nummer {
+        let handelse_id = tx.handelse_id();
+        // Löpnumren loggas inte av triggrarna, eftersom de räknas upp hela tiden. Ett eget val ska synas.
+        sqlx::query(
+            "INSERT INTO andring (handelse_id, foretag_id, tid, anvandare_id, via, slag, objekt, handling, namn, falt, klass) \
+             SELECT id, foretag_id, tid, anvandare_id, via, ?, ?, 'andrad', 'Nummerserie', json_object(?, json_array(?, ?)), 'regler' \
+             FROM handelse WHERE id = ?",
+        )
+        .bind(objekt)
+        .bind(id)
+        .bind(kolumn)
+        .bind(fore)
+        .bind(nummer)
+        .bind(handelse_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Nummerserie { slag: slag.to_string(), nasta_nummer: nummer })
 }
 
 /// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
@@ -743,6 +817,9 @@ pub async fn uppdatera_foretag(
         if v < 0 {
             return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
         }
+    }
+    if andring.logg_manader.is_some_and(|m| !(0..=1200).contains(&m)) {
+        return Err(Fel::regel("Loggens lagringstid ska vara 0–1200 månader. 0 är för alltid."));
     }
     if let Some(ref n) = andring.namn {
         if n.trim().is_empty() {
@@ -806,7 +883,7 @@ pub async fn uppdatera_foretag(
          namn = ?, orgnr = ?, momsregnr = ?, adress = ?, postnr = ?, ort = ?, sate = ?, \
          i_likvidation = ?, epost = ?, telefon = ?, bankgiro = ?, plusgiro = ?, swish = ?, \
          iban = ?, f_skatt = ?, momsregistrerad = ?, betalningsvillkor = ?, verksamhet = ?, \
-         arkivplats = ?, ovriga_bokforingar = ? \
+         arkivplats = ?, ovriga_bokforingar = ?, logg_manader = ? \
          WHERE id = ?",
     )
     .bind(namn)
@@ -829,6 +906,7 @@ pub async fn uppdatera_foretag(
     .bind(verksamhet)
     .bind(arkivplats)
     .bind(ovriga_bokforingar)
+    .bind(andring.logg_manader.unwrap_or(fore.logg_manader))
     .bind(ctx.id())
     .execute(&mut *tx)
     .await?;
@@ -909,6 +987,150 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
         .await?;
     tx.commit().await?;
     Ok(uppd)
+}
+
+async fn krav_inget_bokfort(tx: &mut SkrivTx<'_>, foretag_id: i64, vad: &str) -> Result<()> {
+    let (bokfort,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE a.foretag_id = ?1) \
+             OR EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ?1 AND stangt = 1) \
+             OR EXISTS (SELECT 1 FROM momsperiod WHERE foretag_id = ?1 AND aterkallad = 0)",
+    )
+    .bind(foretag_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if bokfort {
+        return Err(Fel::regel(format!("{vad} kan bara ändras innan något är bokfört")));
+    }
+    Ok(())
+}
+
+async fn har_ingaende_balans(tx: &mut SkrivTx<'_>, foretag_id: i64) -> Result<bool> {
+    let (finns,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM ingaendebalans b JOIN rakenskapsar a ON a.id = b.ar_id WHERE a.foretag_id = ?)",
+    )
+    .bind(foretag_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(finns)
+}
+
+/// Byter bolagsform så länge inget är bokfört. Kontona för eget kapital skiljer sig mellan formerna, så en ingående
+/// balans måste tas bort först.
+pub async fn byt_bolagsform(db: &Db, ctx: &ForetagCtx, form: Bolagsform) -> Result<Foretag> {
+    let mut tx = db.begin_handelse(ctx, "byt_bolagsform").await?;
+    let fore: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if fore.form == form.as_str() {
+        return Ok(fore);
+    }
+    krav_inget_bokfort(&mut tx, ctx.id(), "Bolagsformen").await?;
+    if har_ingaende_balans(&mut tx, ctx.id()).await? {
+        return Err(Fel::regel("Ta bort den ingående balansen först. Eget kapital har andra konton i den nya bolagsformen."));
+    }
+    let (delagare, annat_ar): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ?1), \
+                EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ?1 AND slut NOT LIKE '%-12-31')",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if delagare {
+        return Err(Fel::regel("Företaget har delägare. Ta bort dem innan bolagsformen byts."));
+    }
+    if form == Bolagsform::Enskild && (annat_ar || fore.ar_borjar != 1) {
+        return Err(Fel::regel("En enskild firma har kalenderår. Ändra räkenskapsåret så att det slutar den 31 december först."));
+    }
+    sqlx::query("UPDATE foretag SET form = ? WHERE id = ?")
+        .bind(form.as_str())
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    let uppd = sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Väljer företagets första räkenskapsår så länge inget är bokfört. Det kan vara kortare eller längre än tolv månader,
+/// men högst 18 (bokföringslagen 3 kap. 3 §). Följande år börjar dagen efter `slut`.
+pub async fn satt_forsta_rakenskapsar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    start: NaiveDate,
+    slut: NaiveDate,
+) -> Result<Rakenskapsar> {
+    let i_ar = crate::types::idag().year();
+    if !(i_ar - 7..=i_ar + 1).contains(&start.year()) {
+        return Err(Fel::regel(format!("Kontrollera startdatumet, året {} ser fel ut", start.year())));
+    }
+    if slut <= start {
+        return Err(Fel::regel("Räkenskapsåret måste sluta efter att det börjar"));
+    }
+    let dagen_efter = slut + chrono::Duration::days(1);
+    if dagen_efter.day() != 1 {
+        return Err(Fel::regel("Räkenskapsåret måste sluta den sista dagen i en månad"));
+    }
+    if start.checked_add_months(chrono::Months::new(18)).is_none_or(|langst| dagen_efter > langst) {
+        return Err(Fel::regel("Räkenskapsåret får vara högst 18 månader"));
+    }
+
+    let mut tx = db.begin_handelse(ctx, "satt_forsta_rakenskapsar").await?;
+    krav_inget_bokfort(&mut tx, ctx.id(), "Räkenskapsåret").await?;
+    let foretag: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
+        return Err(Fel::regel("En enskild firma har kalenderår. Räkenskapsåret måste sluta den 31 december."));
+    }
+    let befintliga: Vec<Rakenskapsar> =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? ORDER BY start")
+            .bind(ctx.id())
+            .fetch_all(&mut *tx)
+            .await?;
+    let (start_str, slut_str) = (start.format("%Y-%m-%d").to_string(), slut.format("%Y-%m-%d").to_string());
+    let id = match befintliga.as_slice() {
+        [] => sqlx::query("INSERT INTO rakenskapsar (foretag_id, start, slut, metod) VALUES (?, ?, ?, ?)")
+            .bind(ctx.id())
+            .bind(&start_str)
+            .bind(&slut_str)
+            .bind(&foretag.metod)
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid(),
+        [ar] => {
+            if ar.start != start_str && har_ingaende_balans(&mut tx, ctx.id()).await? {
+                return Err(Fel::regel(format!(
+                    "Den ingående balansen gäller den {}. Ta bort den innan startdatumet ändras.",
+                    ar.start
+                )));
+            }
+            let (utanfor,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM avstamning WHERE ar_id = ? AND datum NOT BETWEEN ? AND ?)",
+            )
+            .bind(ar.id)
+            .bind(&start_str)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+            if utanfor {
+                return Err(Fel::regel("Det finns en bankavstämning med ett datum utanför det nya räkenskapsåret"));
+            }
+            sqlx::query("UPDATE rakenskapsar SET start = ?, slut = ? WHERE id = ?")
+                .bind(&start_str)
+                .bind(&slut_str)
+                .bind(ar.id)
+                .execute(&mut *tx)
+                .await?;
+            ar.id
+        }
+        _ => return Err(Fel::regel("Företaget har redan flera räkenskapsår")),
+    };
+    sqlx::query("UPDATE foretag SET ar_borjar = ? WHERE id = ?")
+        .bind(i64::from(dagen_efter.month()))
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    let ar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(ar)
 }
 
 /// Byter momsperiod (`ar`, `kvartal`, `manad`).
@@ -1120,6 +1342,7 @@ pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, FromRow)]
+#[serde(default)]
 pub struct Mall {
     pub id: i64,
     pub foretag_id: i64,
@@ -1160,6 +1383,14 @@ pub struct Mall {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UppdateraMall {
+    /// Namnet från uppladdningen av bilden. Tomt tar bort den ur mallen.
+    pub logotyp: Option<String>,
+    /// Logotypens bredd, 10–95 mm
+    pub logotyp_bredd: Option<i64>,
+    pub faktura_logotyp: Option<String>,
+    pub offert_logotyp: Option<String>,
+    pub foljesedel_logotyp: Option<String>,
+    pub brevpapper: Option<String>,
     pub farg: Option<String>,
     pub typsnitt: Option<String>,
     pub fylld_tabell: Option<bool>,
@@ -1183,7 +1414,7 @@ pub struct UppdateraMall {
 
 impl Mall {
     /// Det som gäller innan företaget har sparat något. Samma värden som schemats standardvärden.
-    fn standard(foretag_id: i64) -> Self {
+    pub(crate) fn standard(foretag_id: i64) -> Self {
         Self {
             foretag_id,
             logotyp_bredd: 45,
@@ -1215,6 +1446,46 @@ pub async fn hamta_mall(db: &Db, foretag_id: i64) -> Result<Mall> {
     Ok(mall.unwrap_or_else(|| Mall::standard(foretag_id)))
 }
 
+impl UppdateraMall {
+    /// Mallen som den blir med ändringen. Inget sparas.
+    pub(crate) fn tillampa(&self, fore: &Mall) -> Result<Mall> {
+        let mut m = fore.clone();
+        macro_rules! satt {
+            ($($falt:ident),*) => { $(if let Some(v) = &self.$falt { m.$falt = v.clone(); })* };
+        }
+        satt!(
+            logotyp, faktura_logotyp, offert_logotyp, foljesedel_logotyp, brevpapper, logotyp_bredd,
+            farg, typsnitt, fylld_tabell, topp, visa_fot, var_referens, fot_text, faktura_inledning,
+            faktura_avslut, offert_rubrik, offert_inledning, offert_avslut, offert_dagar,
+            offert_underskrift, foljesedel_rubrik, foljesedel_inledning, foljesedel_avslut,
+            foljesedel_underskrift, visa_qr
+        );
+        let bilder = [
+            (&m.logotyp, &fore.logotyp),
+            (&m.faktura_logotyp, &fore.faktura_logotyp),
+            (&m.offert_logotyp, &fore.offert_logotyp),
+            (&m.foljesedel_logotyp, &fore.foljesedel_logotyp),
+            (&m.brevpapper, &fore.brevpapper),
+        ];
+        for (i, (ny, gammal)) in bilder.into_iter().enumerate() {
+            if !ny.is_empty() && ny != gammal {
+                crate::mall::kontrollera_bildnamn(fore.foretag_id, ny, i == 4)?;
+            }
+        }
+        let hex = m.farg.strip_prefix('#').is_some_and(|f| f.len() == 6 && f.bytes().all(|b| b.is_ascii_hexdigit()));
+        if m.farg != fore.farg && !hex {
+            return Err(Fel::regel("Färgen ska skrivas som #rrggbb, till exempel #1a5fb4"));
+        }
+        if m.logotyp_bredd != fore.logotyp_bredd && !(10..=95).contains(&m.logotyp_bredd) {
+            return Err(Fel::regel("Logotypens bredd ska vara 10–95 mm"));
+        }
+        if m.topp != fore.topp && !(10..=120).contains(&m.topp) {
+            return Err(Fel::regel("Avståndet från toppen ska vara 10–120 mm"));
+        }
+        Ok(m)
+    }
+}
+
 /// Uppdaterar företagets faktura- och dokumentmall och loggar ändringen.
 pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) -> Result<Mall> {
     let mut tx = db.begin_handelse(ctx, "uppdatera_mall").await?;
@@ -1226,77 +1497,45 @@ pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) 
         .bind(ctx.id())
         .fetch_one(&mut *tx)
         .await?;
-
-    let farg = andring.farg.as_deref().unwrap_or(&fore.farg);
-    let typsnitt = andring.typsnitt.as_deref().unwrap_or(&fore.typsnitt);
-    let fylld_tabell = andring.fylld_tabell.unwrap_or(fore.fylld_tabell);
-    let topp = andring.topp.unwrap_or(fore.topp);
-    let visa_fot = andring.visa_fot.unwrap_or(fore.visa_fot);
-    let var_referens = andring.var_referens.as_deref().unwrap_or(&fore.var_referens);
-    let fot_text = andring.fot_text.as_deref().unwrap_or(&fore.fot_text);
-    let faktura_inledning = andring
-        .faktura_inledning
-        .as_deref()
-        .unwrap_or(&fore.faktura_inledning);
-    let faktura_avslut = andring.faktura_avslut.as_deref().unwrap_or(&fore.faktura_avslut);
-    let offert_rubrik = andring.offert_rubrik.as_deref().unwrap_or(&fore.offert_rubrik);
-    let offert_inledning = andring.offert_inledning.as_deref().unwrap_or(&fore.offert_inledning);
-    let offert_avslut = andring.offert_avslut.as_deref().unwrap_or(&fore.offert_avslut);
-    let offert_dagar = andring.offert_dagar.unwrap_or(fore.offert_dagar);
-    let offert_underskrift = andring.offert_underskrift.unwrap_or(fore.offert_underskrift);
-    let foljesedel_rubrik = andring
-        .foljesedel_rubrik
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_rubrik);
-    let foljesedel_inledning = andring
-        .foljesedel_inledning
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_inledning);
-    let foljesedel_avslut = andring
-        .foljesedel_avslut
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_avslut);
-    let foljesedel_underskrift = andring
-        .foljesedel_underskrift
-        .unwrap_or(fore.foljesedel_underskrift);
-    let visa_qr = andring.visa_qr.unwrap_or(fore.visa_qr);
-
+    let ny = andring.tillampa(&fore)?;
     sqlx::query(
         "UPDATE mall SET \
-         farg = ?, typsnitt = ?, fylld_tabell = ?, topp = ?, visa_fot = ?, \
-         var_referens = ?, fot_text = ?, faktura_inledning = ?, faktura_avslut = ?, \
+         logotyp = ?, faktura_logotyp = ?, offert_logotyp = ?, foljesedel_logotyp = ?, \
+         brevpapper = ?, logotyp_bredd = ?, farg = ?, typsnitt = ?, fylld_tabell = ?, topp = ?, \
+         visa_fot = ?, var_referens = ?, fot_text = ?, faktura_inledning = ?, faktura_avslut = ?, \
          offert_rubrik = ?, offert_inledning = ?, offert_avslut = ?, offert_dagar = ?, \
          offert_underskrift = ?, foljesedel_rubrik = ?, foljesedel_inledning = ?, \
          foljesedel_avslut = ?, foljesedel_underskrift = ?, visa_qr = ? \
          WHERE id = ?",
     )
-    .bind(farg)
-    .bind(typsnitt)
-    .bind(fylld_tabell)
-    .bind(topp)
-    .bind(visa_fot)
-    .bind(var_referens)
-    .bind(fot_text)
-    .bind(faktura_inledning)
-    .bind(faktura_avslut)
-    .bind(offert_rubrik)
-    .bind(offert_inledning)
-    .bind(offert_avslut)
-    .bind(offert_dagar)
-    .bind(offert_underskrift)
-    .bind(foljesedel_rubrik)
-    .bind(foljesedel_inledning)
-    .bind(foljesedel_avslut)
-    .bind(foljesedel_underskrift)
-    .bind(visa_qr)
+    .bind(&ny.logotyp)
+    .bind(&ny.faktura_logotyp)
+    .bind(&ny.offert_logotyp)
+    .bind(&ny.foljesedel_logotyp)
+    .bind(&ny.brevpapper)
+    .bind(ny.logotyp_bredd)
+    .bind(&ny.farg)
+    .bind(&ny.typsnitt)
+    .bind(ny.fylld_tabell)
+    .bind(ny.topp)
+    .bind(ny.visa_fot)
+    .bind(&ny.var_referens)
+    .bind(&ny.fot_text)
+    .bind(&ny.faktura_inledning)
+    .bind(&ny.faktura_avslut)
+    .bind(&ny.offert_rubrik)
+    .bind(&ny.offert_inledning)
+    .bind(&ny.offert_avslut)
+    .bind(ny.offert_dagar)
+    .bind(ny.offert_underskrift)
+    .bind(&ny.foljesedel_rubrik)
+    .bind(&ny.foljesedel_inledning)
+    .bind(&ny.foljesedel_avslut)
+    .bind(ny.foljesedel_underskrift)
+    .bind(ny.visa_qr)
     .bind(fore.id)
     .execute(&mut *tx)
     .await?;
-
-    let uppd: Mall = sqlx::query_as("SELECT * FROM mall WHERE id = ?")
-        .bind(fore.id)
-        .fetch_one(&mut *tx)
-        .await?;
     tx.commit().await?;
-    Ok(uppd)
+    Ok(ny)
 }

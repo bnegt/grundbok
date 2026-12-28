@@ -2,25 +2,30 @@
 
 pub mod events;
 pub mod logg;
+pub mod skrivbord;
+pub mod start;
 pub mod webb;
 
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::NaiveDate;
-use events::EventBus;
+use events::{EventBus, LiveEvent};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use grundbok_core::ab;
+use grundbok_core::ab_bokslut;
 use grundbok_core::ai_providers;
 use grundbok_core::arsbokslut;
 use grundbok_core::auth::hash_token;
@@ -32,21 +37,24 @@ use grundbok_core::dokument::{Dokument, DokumentRad};
 use grundbok_core::faktura::{self, Faktura, FakturaRad, FakturaSummor, Kund};
 use grundbok_core::foretag::{self, Bankkonto, Delagare, Foretag, Konto, Mall, NyttForetag, Rakenskapsar};
 use grundbok_core::forslag::Forslag;
+use grundbok_core::handelselogg::{self, Forsok, Handelse, HandelseDetalj, HandelseFilter};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier::{self, Inventarie};
 use grundbok_core::k2_ab;
+use grundbok_core::mall;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
 use grundbok_core::paket;
 use grundbok_core::pdf;
+use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
 use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
-use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
+use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
 use grundbok_core::underlag;
-use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
+use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
@@ -62,6 +70,8 @@ pub struct AppState {
     pub local_mode: bool,
     /// Inloggade webbläsare.
     pub sessioner: webb::Sessioner,
+    /// Om webbklienten får avsluta programmet.
+    pub avslut: start::Avslut,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -86,6 +96,10 @@ impl From<Fel> for ApiError {
     }
 }
 
+/// Felet i ett svar, så att [`logga_nekade`] slipper läsa kroppen.
+#[derive(Clone)]
+struct Orsak(String);
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         // Databasens egna spärrar, till exempel mot att ändra en bokförd verifikation. Texten är skriven för användaren.
@@ -104,7 +118,8 @@ impl IntoResponse for ApiError {
             }
             Fel::Databas(_) | Fel::Io(_) | Fel::Json(_) => return logg::internt_fel(&self.0),
         };
-        (status, Json(FelSvar::ny(self.0.to_string()))).into_response()
+        let orsak = Orsak(self.0.to_string());
+        (status, Extension(orsak.clone()), Json(FelSvar::ny(orsak.0))).into_response()
     }
 }
 
@@ -197,6 +212,13 @@ pub struct ArQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AvskrivningQuery {
+    pub ar_id: Option<i64>,
+    /// Månader som en enskild firma har drivits under sitt första år. Räkenskapsårets längd om inget anges.
+    pub manader: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MomsQuery {
     pub fran: String,
     pub tom: String,
@@ -247,11 +269,16 @@ fn default_version() -> String {
         webb::logga_in_ep,
         webb::logga_ut_ep,
         webb::forsta_start_ep,
+        webb::avsluta_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
         lista_bankkonton_ep,
+        granska_bankimport_ep,
+        lista_bankimporter_ep,
         hamta_mall_ep,
+        ladda_upp_mallbild_ep,
+        forhandsvisa_mall_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
         hamta_verifikation_ep,
@@ -271,6 +298,9 @@ fn default_version() -> String {
         k1_pdf_ep,
         k2_ep,
         k2_pdf_ep,
+        periodiseringsfonder_ep,
+        genomgang_ep,
+        stammoprotokoll_pdf_ep,
         lista_arsbokslut_ep,
         hamta_arsbokslut_ep,
         sparat_arsbokslut_pdf_ep,
@@ -292,10 +322,14 @@ fn default_version() -> String {
         hamta_inventarie_ep,
         lista_delagare_ep,
         hamta_delagare_ep,
+        delagarkapital_ep,
         lista_avstamningar_ep,
         hamta_avstamning_ep,
         lista_andringar_ep,
         hamta_andring_ep,
+        lista_handelser_ep,
+        hamta_handelse_ep,
+        lista_handelser_utan_foretag_ep,
         lista_dokumentation_ep,
         hamta_dokumentation_ep,
         skapa_webhook_ep,
@@ -560,7 +594,7 @@ async fn skapa_anvandare_ep(
             return Err(Fel::obehorig("Fler användare skapas med tjänstetoken eller en API-nyckel").into());
         }
     };
-    let id = foretag::skapa_anvandare_som(
+    let svar = foretag::skapa_anvandare_som(
         &state.db,
         &actor,
         foretag_id,
@@ -569,7 +603,8 @@ async fn skapa_anvandare_ep(
         &req.epost,
         &req.losenord,
     )
-    .await?;
+    .await;
+    let id = med_logg(&state, foretag_id, &actor, "skapa_anvandare", svar).await?;
     Ok((StatusCode::CREATED, Json(IdSvar { id })))
 }
 
@@ -595,7 +630,7 @@ async fn skapa_foretag_ep(
             actor
         }
     };
-    let f = foretag::skapa_foretag_som(
+    let svar = foretag::skapa_foretag_som(
         &state.db,
         &actor,
         req.user_id,
@@ -609,7 +644,8 @@ async fn skapa_foretag_ep(
             ar_borjar: None,
         },
     )
-    .await?;
+    .await;
+    let f = med_logg(&state, None, &actor, "skapa_foretag", svar).await?;
     Ok((StatusCode::CREATED, Json(f)))
 }
 
@@ -654,6 +690,47 @@ async fn hamta_mall_ep(
     Ok(Json(foretag::hamta_mall(&state.db, ctx.id()).await?))
 }
 
+#[derive(Deserialize)]
+struct MallbildQuery {
+    /// Fältet i mallen som bilden är till för, till exempel `logotyp` eller `brevpapper`.
+    falt: String,
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/template/images", responses((status = 201), (status = 400)))]
+async fn ladda_upp_mallbild_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<MallbildQuery>,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
+    let falt = multipart.next_field().await.map_err(|e| Fel::regel(format!("Fel vid filuppladdning: {e}")))?;
+    let falt = falt.ok_or_else(|| Fel::regel("Ingen fil skickades med"))?;
+    let bytes = falt.bytes().await.map_err(|e| Fel::regel(format!("Kunde inte läsa fil: {e}")))?;
+    let fil = mall::spara_bild(&state.store, &ctx, &q.falt, &bytes)?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "falt": q.falt, "fil": fil }))))
+}
+
+#[derive(Deserialize)]
+struct MallslagQuery {
+    slag: Option<String>,
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/template/preview/pdf", request_body = serde_json::Value, responses((status = 200), (status = 400)))]
+async fn forhandsvisa_mall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<MallslagQuery>,
+    Json(andring): Json<foretag::UppdateraMall>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let slag = q.slag.as_deref().unwrap_or("faktura");
+    let bytes = mall::forhandsvisning(&state.db, &state.store, ctx.id(), slag, &andring).await?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/fiscal-years", responses((status = 200)))]
 async fn lista_ar_ep(
     State(state): State<Arc<AppState>>,
@@ -694,7 +771,7 @@ async fn lista_verifikationer_ep(
     headers: HeaderMap,
     Path(company_id): Path<i64>,
     Query(q): Query<VerifikationQuery>,
-) -> ApiResult<Json<Vec<Verifikation>>> {
+) -> ApiResult<Json<Vec<VerifikationListrad>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let fran = match q.fran.as_deref() {
@@ -809,7 +886,14 @@ async fn dispatch_command(
     cmd: Command,
     dry_run: bool,
 ) -> ApiResult<(StatusCode, CommandResponse)> {
-    let ctx = authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?;
+    let ctx = match cmd {
+        // Samma behörighet som för det som ångras
+        Command::AngraHandelse { handelse_id } if !dry_run => {
+            let ratt = angra::kravd_ratt(&state.db, company_id, handelse_id).await?;
+            authenticate(state, headers, company_id, ratt).await?
+        }
+        _ => authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?,
+    };
     let cmd_name = cmd.namn();
 
     let idem_key = headers
@@ -870,12 +954,81 @@ async fn dispatch_command(
             .await
             .map_err(Fel::Databas)?;
         }
-        state
-            .events
-            .publish(ctx.id(), cmd_name, &ctx.actor.username, resp.result.clone());
+        sand_handelse(state, &ctx, resp.handelse_id, resp.result.clone()).await;
     }
 
     Ok((status, resp))
+}
+
+/// Skickar händelsen, och det den ledde till, till anslutna klienter. Utan id ändrades inget.
+async fn sand_handelse(state: &AppState, ctx: &ForetagCtx, id: Option<i64>, data: serde_json::Value) {
+    let Some(id) = id else { return };
+    match handelselogg::med_foljder(&state.db, ctx.id(), id).await {
+        Ok(rader) => {
+            for h in rader {
+                let mut ev = LiveEvent::ur_loggen(ctx.id(), h);
+                if ev.seq == id {
+                    ev.actor.clone_from(&ctx.actor.username);
+                    ev.data = data.clone();
+                }
+                state.events.publish(ev);
+            }
+        }
+        // Kommandot är redan sparat, och klienten får händelsen nästa gång den ansluter
+        Err(e) => tracing::warn!("Händelse {id} kunde inte skickas i strömmen: {e}"),
+    }
+}
+
+/// Loggar om något utanför kommandokanalen misslyckades.
+async fn med_logg<T>(state: &AppState, foretag_id: Option<i64>, actor: &Actor, kommando: &str, svar: Result<T, Fel>) -> Result<T, Fel> {
+    if let Err(fel) = &svar {
+        let forsok = Forsok { foretag_id, actor: Some(actor), kommando, ..Forsok::default() };
+        handelselogg::misslyckades(&state.db, forsok, fel).await;
+    }
+    svar
+}
+
+/// Middleware: sparar nekade anrop i händelseloggen, även från okända. Nyckeln sparas aldrig.
+async fn logga_nekade(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let huvuden = req.headers().clone();
+    let anrop = format!("{} {}", req.method(), req.uri().path());
+    let kalla = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+    let svar = next.run(req).await;
+    let status = svar.status();
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+        return svar;
+    }
+    let (foretag_id, actor) = match status {
+        StatusCode::UNAUTHORIZED => vem_nekades(&state, &huvuden, &anrop).await,
+        // En främmande sida kan ha skickat med webbläsarens cookie. Det var inte användaren.
+        _ => (None, None),
+    };
+    let orsak = svar.extensions().get::<Orsak>().map_or_else(
+        || match status {
+            StatusCode::TOO_MANY_REQUESTS => "För många inloggningsförsök".to_string(),
+            _ => "Anropet kom från en otillåten sida eller ett otillåtet värdnamn".to_string(),
+        },
+        |o| o.0.clone(),
+    );
+    let forsok = Forsok { foretag_id, actor: actor.as_ref(), kommando: &anrop, kalla: &kalla, orsakad_av: None };
+    handelselogg::nekades(&state.db, forsok, &orsak).await;
+    svar
+}
+
+/// Företaget och användaren bakom ett nekat anrop, om de är kända. Företaget i adressen räcker inte som bevis.
+async fn vem_nekades(state: &AppState, headers: &HeaderMap, anrop: &str) -> (Option<i64>, Option<Actor>) {
+    match inloggad(state, headers).await {
+        Ok(Inloggad::Nyckel { foretag_id, actor, .. }) => (Some(foretag_id), Some(actor)),
+        Ok(Inloggad::Session(actor)) => {
+            let id = anrop.split("/companies/").nth(1).and_then(|s| s.split('/').next()?.parse().ok());
+            let medlem = match id {
+                Some(id) => matches!(webb::ratter(state, id, actor.user_id).await, Ok(Some(_))),
+                None => false,
+            };
+            (id.filter(|_| medlem), Some(actor))
+        }
+        _ => (None, None),
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/commands", responses((status = 200, description = "Katalog över alla kommandon")))]
@@ -966,6 +1119,24 @@ async fn lista_underlag_ep(
     Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
 }
 
+/// `Content-Disposition` med filens namn. HTTP-huvuden tål bara ASCII, så å, ä och ö skickas i `filename*` (RFC 6266).
+fn content_disposition(satt: &str, filnamn: &str) -> String {
+    let namn = FileStore::sanitize_filename(filnamn);
+    let enkelt: String = namn.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    if enkelt == namn {
+        return format!("{satt}; filename=\"{namn}\"");
+    }
+    let kodat: String = namn
+        .bytes()
+        .map(|b| match b {
+            b'.' | b'-' | b'_' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{satt}; filename=\"{enkelt}\"; filename*=UTF-8''{kodat}")
+}
+
 async fn ladda_ner_underlag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -980,7 +1151,7 @@ async fn ladda_ner_underlag_ep(
         "application/pdf" | "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/heic"
     );
     let satt = if visas { "inline" } else { "attachment" };
-    let disp = format!("{satt}; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
+    let disp = content_disposition(satt, &u.filnamn);
     Ok((
         [
             (header::CONTENT_TYPE, u.mime),
@@ -1023,11 +1194,11 @@ async fn upload_receipt_ep(
             .bytes()
             .await
             .map_err(|e| Fel::regel(format!("Kunde inte läsa fil: {e}")))?;
-        let u = underlag::spara(&state.db, &state.store, &ctx, &filnamn, &mime, &bytes).await?;
+        let ctx = ctx.for_kommando("ladda_upp_underlag");
+        let svar = underlag::spara(&state.db, &state.store, &ctx, &filnamn, &mime, &bytes).await;
+        let u = med_logg(&state, Some(ctx.id()), &ctx.actor, "ladda_upp_underlag", svar).await?;
         let val = serde_json::to_value(&u).map_err(Fel::Json)?;
-        state
-            .events
-            .publish(ctx.id(), "underlag_uppladdat", &ctx.actor.username, val.clone());
+        sand_handelse(&state, &ctx, ctx.handelse_id(), val.clone()).await;
         return Ok((StatusCode::CREATED, Json(val)));
     }
     Err(Fel::regel("Ingen fil skickades med").into())
@@ -1287,6 +1458,59 @@ async fn k2_pdf_ep(
         .into_response())
 }
 
+/// Aktiebolagets periodiseringsfonder vid årets slut, per avsättningsår.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/allocation-funds", responses((status = 200)))]
+async fn periodiseringsfonder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<Vec<ab_bokslut::Periodiseringsfond>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(ab_bokslut::periodiseringsfonder(&state.db, &ar).await?))
+}
+
+/// Punkterna att gå igenom före årsavslutet, och vem som har gjort det och när.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/review", responses((status = 200)))]
+async fn genomgang_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let punkter: Vec<_> =
+        ab_bokslut::GENOMGANG.iter().map(|(id, text)| serde_json::json!({ "id": id, "text": text })).collect();
+    Ok(Json(serde_json::json!({
+        "ar_id": ar.id,
+        "punkter": punkter,
+        "genomgang": ab_bokslut::genomgang(&ar),
+    })))
+}
+
+/// Underlag till årsstämmans protokoll. `ar_id` är året som stämman behandlar.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/meeting-minutes/pdf", responses((status = 200)))]
+async fn stammoprotokoll_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let bytes = pdf::stammoprotokoll_pdf(&ab_bokslut::stammoprotokoll(&state.db, &ar).await?);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf"),
+            (header::CONTENT_DISPOSITION, "inline; filename=\"stammoprotokoll.pdf\""),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink2", responses((status = 200)))]
 async fn ink2_ep(
     State(state): State<Arc<AppState>>,
@@ -1361,18 +1585,21 @@ async fn avskrivning_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<AvskrivningQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let f = foretag::hamta_foretag(&state.db, ctx.id()).await?;
-    if f.bolagsform().juridisk() {
-        let p = planenlig::berakna(&state.db, &ar).await?;
-        Ok(Json(serde_json::to_value(p).map_err(Fel::Json)?))
+    let mut svar = if f.bolagsform().juridisk() {
+        serde_json::to_value(planenlig::berakna(&state.db, &ar).await?)
     } else {
-        let ef = inventarier::berakna(&state.db, &ar, 12).await?;
-        Ok(Json(serde_json::to_value(ef).map_err(Fel::Json)?))
+        let manader = q.manader.map_or_else(|| planenlig::manader_i_ar(&ar), Ok)?;
+        serde_json::to_value(inventarier::berakna(&state.db, &ar, manader).await?)
     }
+    .map_err(Fel::Json)?;
+    let mut conn = state.db.pool().acquire().await.map_err(Fel::Databas)?;
+    svar["verifikation_id"] = serde_json::json!(inventarier::arets_avskrivning(&mut conn, ar.id).await?);
+    Ok(Json(svar))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/ledger/{kind}", responses((status = 200)))]
@@ -1415,14 +1642,31 @@ async fn reskontra_avstamning_ep(
 #[derive(Serialize)]
 struct FakturaDetalj {
     faktura: Faktura,
-    rader: Vec<FakturaRad>,
+    rader: Vec<RadMedNetto>,
     summor: FakturaSummor,
+}
+
+#[derive(Serialize)]
+struct RadMedNetto {
+    #[serde(flatten)]
+    rad: FakturaRad,
+    /// Radens belopp utan moms
+    netto_ore: Ore,
 }
 
 #[derive(Serialize)]
 struct DokumentDetalj {
     dokument: Dokument,
-    rader: Vec<DokumentRad>,
+    rader: Vec<DokumentradMedNetto>,
+    summor: FakturaSummor,
+}
+
+#[derive(Serialize)]
+struct DokumentradMedNetto {
+    #[serde(flatten)]
+    rad: DokumentRad,
+    /// Radens belopp utan moms
+    netto_ore: Ore,
 }
 
 #[derive(Deserialize)]
@@ -1534,6 +1778,7 @@ async fn hamta_faktura_ep(
             .await
             .map_err(Fel::Databas)?;
     let summor = faktura::fakturasummor(&rader);
+    let rader = rader.into_iter().map(|rad| RadMedNetto { netto_ore: rad.netto(), rad }).collect();
     Ok(Json(FakturaDetalj { faktura, rader, summor }))
 }
 
@@ -1585,7 +1830,17 @@ async fn hamta_dokument_ep(
             .fetch_all(state.db.pool())
             .await
             .map_err(Fel::Databas)?;
-    Ok(Json(DokumentDetalj { dokument, rader }))
+    let som_faktura: Vec<FakturaRad> = rader.iter().map(DokumentRad::som_fakturarad).collect();
+    let summor = faktura::fakturasummor(&som_faktura);
+    let rader =
+        rader.into_iter().zip(&som_faktura).map(|(rad, f)| DokumentradMedNetto { rad, netto_ore: f.netto() }).collect();
+    Ok(Json(DokumentDetalj { dokument, rader, summor }))
+}
+
+/// En PDF som sparades när dokumentet skickades, till exempel i programmet det flyttades från. Den visas som den är.
+fn originalet(state: &AppState, fil: &str, sha256: &str) -> ApiResult<Response> {
+    let bytes = state.store.read_verified(fil, Some(sha256).filter(|s| !s.is_empty()))?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/documents/{document_id}/pdf", responses((status = 200), (status = 404)))]
@@ -1602,6 +1857,9 @@ async fn dokument_pdf_ep(
         .await
         .map_err(Fel::Databas)?
         .ok_or_else(|| Fel::saknas("Dokumentet finns inte"))?;
+    if !dok.pdf.is_empty() {
+        return originalet(&state, &dok.pdf, "");
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(dok.kund_id)
         .fetch_one(state.db.pool())
@@ -1615,7 +1873,8 @@ async fn dokument_pdf_ep(
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
     let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, dok.kopia.as_deref());
-    let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader)?;
+    let utseende = mall::utseende(&state.db, &state.store, ctx.id(), &dok.slag, dok.nummer, dok.kopia.as_deref()).await?;
+    let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader, &utseende)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
@@ -1730,6 +1989,19 @@ async fn hamta_delagare_ep(
     Ok(Json(row))
 }
 
+/// Varje delägares kapital under ett räkenskapsår. Plus är delägarens tillgodohavande.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/partners/capital", responses((status = 200)))]
+async fn delagarkapital_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<grundbok_core::delagare::Kapital>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(grundbok_core::delagare::kapital(&state.db, &ctx, &ar).await?))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/reconciliations", responses((status = 200)))]
 async fn lista_avstamningar_ep(
     State(state): State<Arc<AppState>>,
@@ -1802,6 +2074,42 @@ async fn hamta_andring_ep(
     Ok(Json(state.db.hamta_andring(ctx.id(), entry_id).await?))
 }
 
+/// Händelseloggen: allt som har hänt i företaget, även det som nekades. Senaste först.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/event-log", responses((status = 200)))]
+async fn lista_handelser_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<HandelseFilter>,
+) -> ApiResult<Json<Vec<Handelse>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(handelselogg::lista(&state.db, Some(ctx.id()), &q).await?))
+}
+
+/// En händelse med det den ändrade, och om den kan ångras.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/event-log/{event_id}", responses((status = 200), (status = 404)))]
+async fn hamta_handelse_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, event_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<HandelseDetalj>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(handelselogg::hamta(&state.db, &ctx, event_id).await?))
+}
+
+/// Händelser som inte hör till något företag, till exempel anrop med okänd nyckel. Kräver tjänstetoken.
+#[utoipa::path(get, path = "/api/v1/event-log", responses((status = 200)))]
+async fn lista_handelser_utan_foretag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HandelseFilter>,
+) -> ApiResult<Json<Vec<Handelse>>> {
+    if !matches!(inloggad(&state, &headers).await?, Inloggad::Tjanst) {
+        return Err(Fel::obehorig("Serverns händelselogg kräver tjänstetoken").into());
+    }
+    Ok(Json(handelselogg::lista(&state.db, None, &q).await?))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/system-docs", responses((status = 200)))]
 async fn lista_dokumentation_ep(
     State(state): State<Arc<AppState>>,
@@ -1850,6 +2158,9 @@ async fn faktura_pdf_ep(
         .await
         .map_err(Fel::Databas)?
         .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    if !f.pdf.is_empty() {
+        return originalet(&state, &f.pdf, &f.pdf_sha256);
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(state.db.pool())
@@ -1863,7 +2174,8 @@ async fn faktura_pdf_ep(
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
     let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, f.kopia.as_deref());
-    let bytes = pdf::faktura_pdf(&foretag, &kund, &f, &rader)?;
+    let utseende = mall::utseende(&state.db, &state.store, ctx.id(), "faktura", f.nummer, f.kopia.as_deref()).await?;
+    let bytes = pdf::faktura_pdf(&foretag, &kund, &f, &rader, &utseende)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
@@ -1934,9 +2246,36 @@ async fn bank_forslag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-) -> ApiResult<Json<Vec<grundbok_core::bank::BankradForslag>>> {
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::BankradForslag>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
-    Ok(Json(grundbok_core::bank::foresla_fran_regler(&state.db, ctx.id()).await?))
+    Ok(Json(grundbok_core::bankforslag::foresla(&state.db, ctx.id()).await?))
+}
+
+async fn bankkop_utan_kvitto_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::KopUtanKvitto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::saknar_kvitto(&state.db, ctx.id()).await?))
+}
+
+async fn aterkommande_bankrader_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::Aterkommande>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::aterkommande(&state.db, ctx.id()).await?))
+}
+
+async fn bankkop_for_kvitto_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, receipt_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::KopUtanKvitto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::kop_for_kvitto(&state.db, ctx.id(), receipt_id).await?))
 }
 
 async fn lista_momsperioder_ep(
@@ -1985,8 +2324,43 @@ pub struct BankImportReq {
     #[serde(default = "default_belopp_col")]
     pub belopp_col: usize,
     pub saldo_col: Option<usize>,
+    /// Raden med rubrikerna i en CSV-fil. Rader till och med den hoppas över.
+    #[serde(default = "default_rubrikrad")]
+    pub rubrikrad: usize,
+    /// Radnumren från förhandsgranskningen som ska importeras. Utan den importeras alla.
+    pub valda: Option<Vec<usize>>,
+    /// Kom ihåg kolumnerna till nästa fil med samma rubriker.
+    #[serde(default)]
+    pub spara_kolumner: bool,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BankGranskaReq {
+    /// `"csv"` eller `"klistrad"` (standard `"klistrad"`).
+    #[serde(default = "default_klistrad")]
+    pub format: String,
+    #[serde(default = "default_bankkonto")]
+    pub konto: u16,
+    pub innehall: String,
+    /// Gissas om den utelämnas.
+    pub delimiter: Option<String>,
+    /// Gissas om den utelämnas. Noll om filen saknar rubriker.
+    pub rubrikrad: Option<usize>,
+    /// Numret på varje kolumn från noll. Utan dem används det sparade valet, annars gissas de.
+    #[schema(value_type = Option<Object>)]
+    pub kolumner: Option<Kolumner>,
+}
+
+fn avgransaren(s: &str) -> ApiResult<u8> {
+    match s.as_bytes() {
+        [b @ (b';' | b',' | b'\t' | b'|')] => Ok(*b),
+        _ => Err(Fel::regel("Avgränsaren ska vara semikolon, komma, tabb eller |").into()),
+    }
+}
+
+fn default_rubrikrad() -> usize {
+    1
+}
 fn default_klistrad() -> String {
     "klistrad".to_string()
 }
@@ -2016,26 +2390,27 @@ async fn importera_bank_ep(
     let min_ratt = if q.dry_run { "las" } else { "skriv" };
     let ctx = authenticate(&state, &headers, company_id, min_ratt).await?;
 
-    let (rader, inklistrad) = match req.format.as_str() {
+    let kolumner =
+        Kolumner { datum: req.datum_col, text: req.text_col, belopp: req.belopp_col, saldo: req.saldo_col };
+    let valda = req.valda.as_deref();
+    let mut avgransare = b';';
+    let (markerade, inklistrad) = match req.format.as_str() {
         "csv" => {
-            let delim = req.delimiter.as_bytes().first().copied().unwrap_or(b';');
-            let r = grundbok_core::bank::tolka_csv(
-                req.innehall.as_bytes(),
-                delim,
-                req.datum_col,
-                req.text_col,
-                req.belopp_col,
-                req.saldo_col,
-            )?;
-            (r, false)
+            avgransare = avgransaren(&req.delimiter)?;
+            (bankfil::las_csv(&req.innehall, avgransare, kolumner, req.rubrikrad).valj(valda)?, false)
         }
-        "klistrad" => (grundbok_core::bank::tolka_klistrad(&req.innehall)?, true),
+        "klistrad" if valda.is_some() => (bankfil::las_klistrad(&req.innehall).valj(valda)?, true),
+        "klistrad" => {
+            let rader = grundbok_core::bank::tolka_klistrad(&req.innehall)?;
+            (rader.into_iter().map(|r| (r, true)).collect(), true)
+        }
         other => {
             return Err(ApiError(Fel::regel(format!(
                 "Okänt bankformat '{other}'. Använd 'csv' eller 'klistrad'."
             ))));
         }
     };
+    let rader: Vec<_> = markerade.iter().filter(|(_, vald)| *vald).map(|(r, _)| r).collect();
 
     if q.dry_run {
         return Ok(Json(serde_json::json!({
@@ -2045,17 +2420,33 @@ async fn importera_bank_ep(
         })));
     }
 
-    let (imp_id, nya, dubbletter) = grundbok_core::bank::spara_bankimport(
+    let utan_kommando = ctx.clone();
+    let ctx = ctx.for_kommando("importera_bank");
+    let svar = grundbok_core::bank::spara_valda_bankrader(
         &state.db,
         &state.store,
         &ctx,
         &req.filnamn,
         req.konto,
         req.innehall.as_bytes(),
-        &rader,
+        &markerade,
         inklistrad,
     )
-    .await?;
+    .await;
+    let (imp_id, nya, dubbletter) = med_logg(&state, Some(ctx.id()), &ctx.actor, "importera_bank", svar).await?;
+    if req.spara_kolumner && !inklistrad {
+        let fil = Granskning {
+            innehall: &req.innehall,
+            konto: req.konto,
+            avgransare: Some(avgransare),
+            rubrikrad: Some(req.rubrikrad),
+            kolumner: None,
+        };
+        // Raderna är redan sparade, så importen ska inte se ut att ha misslyckats
+        if let Err(e) = bankfil::spara_kolumnval(&state.db, &utan_kommando, &fil, kolumner).await {
+            tracing::warn!("Kolumnvalet kunde inte sparas: {e}");
+        }
+    }
 
     let val = serde_json::json!({
         "dry_run": false,
@@ -2064,19 +2455,52 @@ async fn importera_bank_ep(
         "dubbletter": dubbletter,
         "rader": rader,
     });
-    state.events.publish(
-        ctx.id(),
-        "bank_importerad",
-        &ctx.actor.username,
-        serde_json::json!({
-            "import_id": imp_id,
-            "konto": req.konto,
-            "nya": nya,
-            "dubbletter": dubbletter,
-        }),
-    );
+    let data = serde_json::json!({
+        "import_id": imp_id,
+        "konto": req.konto,
+        "nya": nya,
+        "dubbletter": dubbletter,
+    });
+    sand_handelse(&state, &ctx, ctx.handelse_id(), data).await;
 
     Ok(Json(val))
+}
+
+/// Visar hur en bankfil eller inklistrad text skulle importeras. Sparar inget.
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/bank/import/preview", request_body = BankGranskaReq, responses((status = 200)))]
+async fn granska_bankimport_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<BankGranskaReq>,
+) -> ApiResult<Json<bankfil::Forhandsgranskning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let svar = match req.format.as_str() {
+        "csv" => {
+            let avgransare = req.delimiter.as_deref().map(avgransaren).transpose()?;
+            let fil = Granskning {
+                innehall: &req.innehall,
+                konto: req.konto,
+                avgransare,
+                rubrikrad: req.rubrikrad,
+                kolumner: req.kolumner,
+            };
+            bankfil::granska_csv(&state.db, &ctx, &fil).await?
+        }
+        "klistrad" => bankfil::granska_klistrad(&state.db, &ctx, req.konto, &req.innehall).await?,
+        annat => return Err(Fel::regel(format!("Okänt bankformat '{annat}'. Använd 'csv' eller 'klistrad'.")).into()),
+    };
+    Ok(Json(svar))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/bank/imports", responses((status = 200)))]
+async fn lista_bankimporter_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bank::Bankimport>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bank::lista_importer(&state.db, ctx.id()).await?))
 }
 
 async fn lista_bankrader_ep(
@@ -2121,28 +2545,22 @@ async fn events_sse_ep(
     let rx = state.events.subscribe();
 
     let mut initial: Vec<std::result::Result<Event, Infallible>> = Vec::new();
-    let mut min_live_seq: u64 = 0;
+    let mut skickade: HashSet<i64> = HashSet::new();
 
-    if let Some(last_id) = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    if let Some(last_id) =
+        headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<i64>().ok())
     {
-        match state.events.replay_since(fid, last_id) {
-            events::ReplayResult::Events(missed) => {
-                for ev in missed {
-                    min_live_seq = min_live_seq.max(ev.seq);
-                    let json = serde_json::to_string(&ev).unwrap_or_default();
-                    initial.push(Ok(Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event)
-                        .data(json)));
+        match handelselogg::efter(&state.db, fid, last_id, events::MAX_MISSADE).await? {
+            Some(missade) => {
+                for h in missade {
+                    skickade.insert(h.id);
+                    initial.push(Ok(sse_handelse(&LiveEvent::ur_loggen(fid, h))));
                 }
             }
-            events::ReplayResult::ResyncRequired => {
+            None => {
                 let data = serde_json::json!({
                     "reason": "history_truncated",
-                    "message": "Last-Event-ID är för gammalt; läs om aktuell status."
+                    "message": "Last-Event-ID är okänt eller för gammalt; läs om aktuell status."
                 });
                 initial.push(Ok(Event::default().event("resync").data(data.to_string())));
             }
@@ -2150,13 +2568,7 @@ async fn events_sse_ep(
     }
 
     let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(ev) if ev.foretag_id == fid && ev.seq > min_live_seq => {
-            let json = serde_json::to_string(&ev).unwrap_or_default();
-            Some(Ok(Event::default()
-                .id(ev.seq.to_string())
-                .event(ev.event)
-                .data(json)))
-        }
+        Ok(ev) if ev.foretag_id == fid && !skickade.contains(&ev.seq) => Some(Ok(sse_handelse(&ev))),
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
             let data = serde_json::json!({
                 "reason": "lagged",
@@ -2170,6 +2582,11 @@ async fn events_sse_ep(
 
     let stream = tokio_stream::iter(initial).chain(live);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+}
+
+fn sse_handelse(ev: &LiveEvent) -> Event {
+    let json = serde_json::to_string(ev).unwrap_or_default();
+    Event::default().id(ev.seq.to_string()).event(&ev.event).data(json)
 }
 
 /// Bygger hela Axum-routern med säkerhetsmiddleware och storleksgränser.
@@ -2189,11 +2606,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
         )
         .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
+        .route("/api/v1/app/quit", post(webb::avsluta_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))
         .route("/api/v1/companies/{company_id}/bank/accounts", get(lista_bankkonton_ep))
         .route("/api/v1/companies/{company_id}/template", get(hamta_mall_ep))
+        .route("/api/v1/companies/{company_id}/template/images", post(ladda_upp_mallbild_ep))
+        .route("/api/v1/companies/{company_id}/template/preview/pdf", post(forhandsvisa_mall_ep))
         .route("/api/v1/companies/{company_id}/fiscal-years", get(lista_ar_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers",
@@ -2228,7 +2648,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
+        .route("/api/v1/companies/{company_id}/bank/missing-receipts", get(bankkop_utan_kvitto_ep))
+        .route("/api/v1/companies/{company_id}/bank/recurring", get(aterkommande_bankrader_ep))
+        .route("/api/v1/companies/{company_id}/receipts/{receipt_id}/bank-matches", get(bankkop_for_kvitto_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))
+        .route("/api/v1/companies/{company_id}/bank/import/preview", post(granska_bankimport_ep))
+        .route("/api/v1/companies/{company_id}/bank/imports", get(lista_bankimporter_ep))
         .route("/api/v1/companies/{company_id}/bank/transactions", get(lista_bankrader_ep))
         .route(
             "/api/v1/companies/{company_id}/bank/reconciliations",
@@ -2260,7 +2685,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/assets", get(lista_inventarier_ep))
         .route("/api/v1/companies/{company_id}/assets/{asset_id}", get(hamta_inventarie_ep))
         .route("/api/v1/companies/{company_id}/partners", get(lista_delagare_ep))
+        .route("/api/v1/companies/{company_id}/partners/capital", get(delagarkapital_ep))
         .route("/api/v1/companies/{company_id}/partners/{partner_id}", get(hamta_delagare_ep))
+        .route("/api/v1/event-log", get(lista_handelser_utan_foretag_ep))
+        .route("/api/v1/companies/{company_id}/event-log", get(lista_handelser_ep))
+        .route("/api/v1/companies/{company_id}/event-log/{event_id}", get(hamta_handelse_ep))
         .route("/api/v1/companies/{company_id}/audit-log", get(lista_andringar_ep))
         .route("/api/v1/companies/{company_id}/audit-log/{entry_id}", get(hamta_andring_ep))
         .route("/api/v1/companies/{company_id}/system-docs", get(lista_dokumentation_ep))
@@ -2274,6 +2703,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/allocation-funds", get(periodiseringsfonder_ep))
+        .route("/api/v1/companies/{company_id}/closing/review", get(genomgang_ep))
+        .route("/api/v1/companies/{company_id}/closing/meeting-minutes/pdf", get(stammoprotokoll_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/statements", get(lista_arsbokslut_ep))
         .route(
             "/api/v1/companies/{company_id}/closing/statements/{statement_id}",
@@ -2299,6 +2731,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn(webb::sessionsskydd))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), logga_nekade))
         .layer(middleware::from_fn(logg::logga_anrop))
         .with_state(state)
 }

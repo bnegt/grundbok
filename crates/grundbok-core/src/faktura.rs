@@ -9,9 +9,9 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::{Db, SkrivTx};
-use crate::foretag::{alla_konton, Foretag};
+use crate::foretag::{alla_konton, Foretag, Mall};
 use crate::kontoplan;
-use crate::tjanst::{self, NyRad, NyVerifikation};
+use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -149,7 +149,22 @@ pub async fn skapa_kund(
     Ok(k)
 }
 
-/// Skapar ett fakturautkast med rader.
+/// Texter på en faktura. Tomt betyder att raden inte skrivs ut.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Fakturatexter {
+    #[serde(default)]
+    pub er_referens: String,
+    #[serde(default)]
+    pub meddelande: String,
+    /// Varför fakturan är utan moms
+    #[serde(default)]
+    pub momstext: String,
+    /// När varan eller tjänsten levererades, om det inte är på fakturadagen
+    #[serde(default)]
+    pub leveransdatum: Option<NaiveDate>,
+}
+
+/// Skapar ett fakturautkast (kan ändras tills det utfärdas).
 pub async fn skapa_utkast(
     db: &Db,
     ctx: &ForetagCtx,
@@ -157,8 +172,33 @@ pub async fn skapa_utkast(
     betalningsvillkor: i64,
     rader: &[NyFakturaRad],
 ) -> Result<Faktura> {
+    skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, rader, &Fakturatexter::default()).await
+}
+
+/// Som [`skapa_utkast`], med referens, meddelande och momstext.
+pub async fn skapa_utkast_med_texter(
+    db: &Db,
+    ctx: &ForetagCtx,
+    kund_id: i64,
+    betalningsvillkor: i64,
+    rader: &[NyFakturaRad],
+    texter: &Fakturatexter,
+) -> Result<Faktura> {
+    if betalningsvillkor < 0 {
+        return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
+    }
     let mut tx = db.begin_handelse(ctx, "skapa_faktura_utkast").await?;
     let f = skapa_utkast_tx(&mut tx, ctx, kund_id, betalningsvillkor, rader).await?;
+    let f = sqlx::query_as(
+        "UPDATE faktura SET er_referens = ?, meddelande = ?, momstext = ?, leveransdatum = ? WHERE id = ? RETURNING *",
+    )
+        .bind(texter.er_referens.trim())
+        .bind(texter.meddelande.trim())
+        .bind(texter.momstext.trim())
+        .bind(texter.leveransdatum.map(|d| d.format("%Y-%m-%d").to_string()))
+        .bind(f.id)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(f)
 }
@@ -303,6 +343,8 @@ pub struct UppdateraFakturaUtkast {
     pub meddelande: Option<String>,
     pub momsfritt: Option<String>,
     pub momstext: Option<String>,
+    /// ÅÅÅÅ-MM-DD. Tom sträng tar bort datumet.
+    pub leveransdatum: Option<String>,
     pub rader: Option<Vec<NyFakturaRad>>,
 }
 
@@ -373,10 +415,20 @@ pub async fn uppdatera_utkast(
         .as_deref()
         .map(str::trim)
         .unwrap_or(&fore.momstext);
+    let leveransdatum = match andring.leveransdatum.as_deref().map(str::trim) {
+        None => fore.leveransdatum.clone(),
+        Some("") => None,
+        Some(d) => {
+            let d = NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt leveransdatum. Skriv ÅÅÅÅ-MM-DD."))?;
+            Some(d.format("%Y-%m-%d").to_string())
+        }
+    };
 
     sqlx::query(
         "UPDATE faktura SET \
-         kund_id = ?, betalningsvillkor = ?, er_referens = ?, meddelande = ?, momsfritt = ?, momstext = ? \
+         kund_id = ?, betalningsvillkor = ?, er_referens = ?, meddelande = ?, momsfritt = ?, momstext = ?, \
+         leveransdatum = ? \
          WHERE id = ?",
     )
     .bind(kund_id)
@@ -385,6 +437,7 @@ pub async fn uppdatera_utkast(
     .bind(meddelande)
     .bind(momsfritt)
     .bind(momstext)
+    .bind(leveransdatum)
     .bind(fore.id)
     .execute(&mut *tx)
     .await?;
@@ -440,8 +493,10 @@ pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Resul
     Ok(())
 }
 
-/// Säljarens och köparens uppgifter som de är när fakturan eller dokumentet får sitt nummer.
-pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+/// Säljarens och köparens uppgifter och mallen, som de är när fakturan eller dokumentet får sitt nummer.
+pub(crate) async fn uppgifter_nu(tx: &mut SkrivTx<'_>, foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+    let mall: Option<Mall> =
+        sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?").bind(foretag.id).fetch_optional(&mut **tx).await?;
     Ok(serde_json::json!({
         "foretag": {
             "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr,
@@ -450,6 +505,7 @@ pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serd
             "bankgiro": foretag.bankgiro, "plusgiro": foretag.plusgiro, "swish": foretag.swish, "iban": foretag.iban,
         },
         "kund": kund,
+        "mall": mall.unwrap_or_else(|| Mall::standard(foretag.id)),
     }))
 }
 
@@ -474,14 +530,25 @@ pub fn uppgifter_vid_utfardandet(foretag: Foretag, kund: Kund, kopia: Option<&st
     (med_sparade(foretag, &sparat["foretag"]), med_sparade(kund, &sparat["kund"]))
 }
 
+/// En faktura som fått sitt nummer, och hur den bokfördes. Vid kontantmetoden bokförs den oftast först när den betalas.
+pub(crate) struct Utfardad {
+    pub faktura: Faktura,
+    pub rader: Vec<FakturaRad>,
+    pub verifikation: Option<VerifikationMedRader>,
+}
+
 /// Utfärdar en faktura: ger nästa fakturanummer (låser raden via BFL-trigger) och bokför mot 1510
 /// vid faktureringsmetoden – allt inom en enda atomär skrivtransaktion.
-pub async fn utfarda(
+pub async fn utfarda(db: &Db, ctx: &ForetagCtx, faktura_id: i64, datum: NaiveDate) -> Result<Faktura> {
+    Ok(utfarda_med_verifikation(db, ctx, faktura_id, datum).await?.faktura)
+}
+
+pub(crate) async fn utfarda_med_verifikation(
     db: &Db,
     ctx: &ForetagCtx,
     faktura_id: i64,
     datum: NaiveDate,
-) -> Result<Faktura> {
+) -> Result<Utfardad> {
     let konton = alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_handelse(ctx, "utfarda_faktura").await?;
 
@@ -521,7 +588,7 @@ pub async fn utfarda(
         .await?;
 
     let forfallodatum = datum + Duration::days(f.betalningsvillkor);
-    let kopia = parternas_uppgifter(&foretag, &kund)?;
+    let kopia = uppgifter_nu(&mut tx, &foretag, &kund).await?;
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(
@@ -542,6 +609,7 @@ pub async fn utfarda(
         .await?;
 
     // Vid faktureringsmetoden bokförs kundfordran direkt mot 1510 i samma transaktion
+    let mut verifikation = None;
     if foretag.bokforingsmetod() == Metod::Faktura {
         let summor = fakturasummor(&rader);
         let mut vrader = vec![NyRad {
@@ -585,10 +653,11 @@ pub async fn utfarda(
         .bind(ctx.actor.user_id)
         .execute(&mut *tx)
         .await?;
+        verifikation = Some(ver);
     }
 
     tx.commit().await?;
-    Ok(utfardad)
+    Ok(Utfardad { faktura: utfardad, rader, verifikation })
 }
 
 /// Fakturans rader tillsammans med raderna på dess utfärdade kreditfakturor, alltså det som återstår av den.
@@ -621,6 +690,17 @@ pub async fn kreditera(
     rader: Option<&[NyFakturaRad]>,
     meddelande: &str,
 ) -> Result<Faktura> {
+    Ok(kreditera_med_verifikation(db, ctx, original_id, datum, rader, meddelande).await?.faktura)
+}
+
+pub(crate) async fn kreditera_med_verifikation(
+    db: &Db,
+    ctx: &ForetagCtx,
+    original_id: i64,
+    datum: NaiveDate,
+    rader: Option<&[NyFakturaRad]>,
+    meddelande: &str,
+) -> Result<Utfardad> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_handelse(ctx, "kreditera_faktura").await?;
 
@@ -755,7 +835,7 @@ pub async fn kreditera(
         .await?;
 
     let forfallodatum = datum + Duration::days(orig.betalningsvillkor);
-    let mut kopia = parternas_uppgifter(&foretag, &kund)?;
+    let mut kopia = uppgifter_nu(&mut tx, &foretag, &kund).await?;
     kopia["krediterar_nummer"] = orig_nr.into();
     let nu = Utc::now().to_rfc3339();
 
@@ -787,6 +867,7 @@ pub async fn kreditera(
     .fetch_one(&mut *tx)
     .await?;
 
+    let mut verifikation = None;
     if foretag.bokforingsmetod() == Metod::Faktura || kvar_1510 > 0 {
         let ny_ver = bygg_kredit_verifikation(&utfardad, orig_nr, &kund.namn, &kredit_rader, datum);
         let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &ny_ver).await?;
@@ -807,10 +888,11 @@ pub async fn kreditera(
         .bind(ctx.actor.user_id)
         .execute(&mut *tx)
         .await?;
+        verifikation = Some(ver);
     }
 
     tx.commit().await?;
-    Ok(utfardad)
+    Ok(Utfardad { faktura: utfardad, rader: kredit_rader, verifikation })
 }
 
 /// Bygger verifikationen för en utfärdad kreditfaktura mot 1510, intäkts- och momskonton.

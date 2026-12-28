@@ -1,0 +1,197 @@
+//! Aktiebolagets steg runt årsavslutet, med påhittade uppgifter.
+
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use grundbok_core::foretag::{self, NyttForetag, Rakenskapsar};
+use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
+use grundbok_core::{ab, ab_bokslut, bokslut, ink2, pdf, Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
+
+struct Miljo {
+    db: Db,
+    ctx: ForetagCtx,
+}
+
+async fn miljo() -> Miljo {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Bokslutsbolaget AB".into(),
+        orgnr: "559222-3344".into(),
+        form: Bolagsform::Ab,
+        metod: Metod::Faktura,
+        momsregistrerad: false,
+        momsperiod: None,
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "eva", "test"));
+    Miljo { db, ctx }
+}
+
+impl Miljo {
+    /// Bokför i kronor den 1 maj och ger räkenskapsåret.
+    async fn bokfor(&self, ar: i32, rader: &[(u16, i64)]) -> Rakenskapsar {
+        let ny = NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(ar, 5, 1).unwrap(),
+            text: "Prov".into(),
+            motpart: "Prov".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader: rader.iter().map(|&(konto, kr)| NyRad { konto, ore: Ore(kr * 100) }).collect(),
+            rattar_id: None,
+            i_last_period: false,
+        };
+        let v = tjanst::bokfor(&self.db, &self.ctx, &ny).await.unwrap();
+        self.ar(v.verifikation.ar_id).await
+    }
+
+    async fn ar(&self, id: i64) -> Rakenskapsar {
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(self.db.pool()).await.unwrap()
+    }
+
+    async fn ink2(&self, ar: &Rakenskapsar) -> ink2::Ink2Underlag {
+        ink2::berakna(&self.db, &self.ar(ar.id).await).await.unwrap()
+    }
+
+    async fn justera(&self, ar: &Rakenskapsar, belopp: &[(&str, Option<i64>)]) -> grundbok_core::Result<ink2::Ink2Underlag> {
+        let belopp: BTreeMap<String, Option<i64>> = belopp.iter().map(|(p, kr)| (p.to_string(), *kr)).collect();
+        ab_bokslut::spara_justeringar(&self.db, &self.ctx, ar.id, &belopp).await
+    }
+
+    async fn saldo(&self, ar: &Rakenskapsar, konto: u16) -> i64 {
+        tjanst::utgaende(&self.db, ar).await.unwrap().get(&konto).map_or(0, |o| o.raw() / 100)
+    }
+}
+
+fn rad<'a>(u: &'a ink2::Ink2Underlag, punkt: &str) -> &'a ink2::Skattejustering {
+    u.justeringar.iter().find(|r| r.punkt == punkt).unwrap()
+}
+
+#[tokio::test]
+async fn fonder_foljs_per_ar_och_maste_aterforas_efter_sex_ar() {
+    let m = miljo().await;
+    let vinst = [(1930, 100_000), (3004, -100_000)];
+    let mut aren = Vec::new();
+    for ar in 2019..=2025 {
+        aren.push(m.bokfor(ar, &vinst).await);
+    }
+    let (ar19, ar24, ar25) = (&aren[0], &aren[5], &aren[6]);
+    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar19, Ore(1_000_000)).await.unwrap();
+    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar24, Ore(500_000)).await.unwrap();
+
+    let fonder = |ar| ab_bokslut::periodiseringsfonder(&m.db, ar);
+    assert!(fonder(ar24).await.unwrap().iter().all(|f| !f.maste_aterforas));
+    let f: Vec<_> = fonder(ar25).await.unwrap().into_iter().map(|f| (f.konto, f.avsatt_ar, f.belopp.raw() / 100, f.maste_aterforas)).collect();
+    assert_eq!(f, [(2129, Some(2019), 10_000, true), (2124, Some(2024), 5_000, false)]);
+    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar25.id).await.unwrap().join(" ");
+    assert!(hinder.contains("Periodiseringsfonden från 2019"), "{hinder}");
+
+    // Schablonintäkt på 15 000 kr med 1,96 %
+    assert_eq!(rad(&m.ink2(ar25).await, "4.6a").kronor, 294);
+
+    let aterfor = |kr: i64, konto| ab::aterfor_periodiseringsfond(&m.db, &m.ctx, ar25, Ore(kr * 100), konto);
+    assert!(aterfor(5_001, Some(2124)).await.is_err());
+    aterfor(1_000, Some(2124)).await.unwrap();
+    // Utan konto tas den äldsta först
+    let v = aterfor(11_000, None).await.unwrap();
+    let rader: Vec<_> = v.rader.iter().map(|r| (r.konto_id, r.ore / 100)).collect();
+    assert_eq!(rader, [(2129, 10_000), (2124, 1_000), (8819, -11_000)]);
+    assert!(aterfor(3_001, None).await.is_err());
+    assert_eq!(m.saldo(ar25, 2124).await, -3_000);
+    // Fonden från 2019 räknas upp med 4 %, den från 2024 inte
+    let u = m.ink2(ar25).await;
+    assert_eq!((rad(&u, "4.6d").kronor, u.varningar.len()), (400, 0));
+    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar25.id).await.unwrap().join(" ");
+    assert!(!hinder.contains("Periodiseringsfond"), "{hinder}");
+}
+
+#[tokio::test]
+async fn underskott_och_justeringar_raknas_in_i_skatten() {
+    let m = miljo().await;
+    let ar23 = m.bokfor(2023, &[(5410, 30_000), (1930, -30_000)]).await;
+    let ar24 = m.bokfor(2024, &[(1930, 10_000), (3004, -10_000)]).await;
+    let ar25 = m.bokfor(2025, &[(1930, 100_005), (3004, -100_005)]).await;
+    assert_eq!(m.ink2(&ar23).await.underskott_kvar_kr, 30_000);
+    assert_eq!(m.ink2(&ar24).await.underskott_kvar_kr, 20_000);
+    let u = m.ink2(&ar25).await;
+    assert_eq!((u.skattemassigt_resultat_kr, u.skatteunderlag_kr, u.beraknad_bolagsskatt_kr), (80_005, 80_000, 16_480));
+
+    // Underskott från åren innan bokföringen började
+    m.justera(&ar23, &[("4.14a", Some(5_000))]).await.unwrap();
+    assert_eq!(rad(&m.ink2(&ar25).await, "4.14a").kronor, 25_000);
+    let u = m.justera(&ar25, &[("4.5b", Some(10_000)), ("4.3c", Some(2_000))]).await.unwrap();
+    assert_eq!(u.skattemassigt_resultat_kr, 100_005 - 25_000 - 10_000 + 2_000);
+    assert_eq!((rad(&u, "4.3c").sparat, rad(&u, "4.3c").beraknat_kr), (true, 0));
+    let u = m.justera(&ar25, &[("4.5b", None)]).await.unwrap();
+    assert_eq!(u.skattemassigt_resultat_kr, 77_005, "bara den punkten återställs");
+
+    assert!(m.justera(&ar25, &[("4.3a", Some(1))]).await.is_err(), "skatten räknas ur bokföringen");
+    assert!(m.justera(&ar25, &[("9.9", Some(1))]).await.is_err());
+    assert!(m.justera(&ar25, &[("4.5b", Some(-1))]).await.is_err());
+}
+
+#[tokio::test]
+async fn bolagsskatten_kan_tas_bort_och_raknas_om() {
+    let m = miljo().await;
+    let ar = m.bokfor(2024, &[(1930, 100_000), (3004, -100_000)]).await;
+    m.bokfor(2024, &[(2518, 15_000), (1930, -15_000)]).await;
+    let bokfor = || ab::bokfor_bolagsskatt(&m.db, &m.ctx, &ar, None);
+    let ta_bort = || ab_bokslut::ta_bort_bolagsskatt(&m.db, &m.ctx, ar.id);
+    assert!(ta_bort().await.is_err(), "inget är bokfört");
+    bokfor().await.unwrap();
+    assert!(bokfor().await.unwrap_err().to_string().contains("redan bokförd"));
+    ab::avrakna_fskatt(&m.db, &m.ctx, &ar).await.unwrap();
+    assert_eq!((m.saldo(&ar, 2510).await, m.saldo(&ar, 2518).await), (-5_600, 0));
+
+    m.bokfor(2024, &[(5410, 20_000), (1930, -20_000)]).await;
+    assert_eq!(ta_bort().await.unwrap().len(), 2, "avräkningen vänds också");
+    for (konto, kr) in [(8910, 0), (2510, 0), (2512, 0), (2518, 15_000)] {
+        assert_eq!(m.saldo(&ar, konto).await, kr, "{konto}");
+    }
+    let v = bokfor().await.unwrap();
+    assert_eq!(v.rader[0].ore, 1_648_000);
+    ab::avrakna_fskatt(&m.db, &m.ctx, &ar).await.unwrap();
+    assert_eq!(m.saldo(&ar, 2510).await, -1_480);
+}
+
+#[tokio::test]
+async fn genomgangen_och_protokollet() {
+    let m = miljo().await;
+    let ar = m.bokfor(2024, &[(1910, 100_000), (3004, -100_000)]).await;
+    let mut klara: Vec<String> = ab_bokslut::GENOMGANG.iter().map(|(id, _)| id.to_string()).collect();
+    let sista = klara.pop().unwrap();
+    let spara = |klara: Vec<String>| {
+        let (m, id) = (&m, ar.id);
+        async move { ab_bokslut::spara_genomgang(&m.db, &m.ctx, id, &klara).await }
+    };
+    assert!(spara(klara.clone()).await.unwrap_err().to_string().contains(&sista));
+    assert!(ab_bokslut::genomgang(&m.ar(ar.id).await).is_none());
+    klara.push(sista);
+    spara(klara.clone()).await.unwrap();
+    let g = ab_bokslut::genomgang(&m.ar(ar.id).await).unwrap();
+    assert!(g.av == "eva" && g.tid.ends_with('Z'), "{g:?}");
+
+    let protokoll = async || ab_bokslut::stammoprotokoll(&m.db, &m.ar(ar.id).await).await.unwrap();
+    let p = protokoll().await;
+    assert_eq!((p.datum, p.till_forfogande_kr), (None, 100_000));
+    bokslut::arsavslut(&m.db, &m.ctx, ar.id).await.unwrap();
+    assert!(spara(klara).await.is_err(), "året är avslutat");
+    assert!(ab_bokslut::ta_bort_bolagsskatt(&m.db, &m.ctx, ar.id).await.is_err());
+
+    let stamma = NaiveDate::from_ymd_opt(2025, 5, 20).unwrap();
+    let v = ab::bokfor_vinstdisposition(&m.db, &m.ctx, stamma, None, Ore(4_000_000), "Eva Test", "Bo Prov").await.unwrap();
+    let p = protokoll().await;
+    assert_eq!((p.datum.as_deref(), p.ordforande.as_deref()), (Some("2025-05-20"), Some("Eva Test")));
+    assert_eq!((p.till_forfogande_kr, p.utdelning_kr), (100_000, 40_000));
+    let fil = pdf::stammoprotokoll_pdf(&p);
+    let text = String::from_utf8_lossy(&fil);
+    assert!(text.contains("Bo Prov") && text.contains("40 000,00 kr"));
+    if let Ok(mapp) = std::env::var("PDF_UT") {
+        std::fs::write(format!("{mapp}/protokoll.pdf"), &fil).unwrap();
+    }
+
+    // Rättas beslutet gäller det inte längre
+    tjanst::ratta(&m.db, &m.ctx, v.verifikation.id, None, None, None).await.unwrap();
+    assert_eq!(protokoll().await.datum, None);
+}

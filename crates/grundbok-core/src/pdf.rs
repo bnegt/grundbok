@@ -728,3 +728,58 @@ pub fn k2_arsredovisning_pdf(k2: &K2Arsredovisning) -> Result<Vec<u8>> {
 
     Ok(build_multi_page_pdf(&[p1.buf, p2.buf, p3.buf, p4.buf]))
 }
+
+/// Underlag till årsstämmans protokoll. Det som saknas blir linjer att fylla i för hand.
+pub fn stammoprotokoll_pdf(p: &crate::ab_bokslut::Stammoprotokoll) -> Vec<u8> {
+    const LINJE: &str = "______________________";
+    let falt = |v: &Option<String>| v.clone().unwrap_or_else(|| LINJE.to_string());
+    let kr = |kr: i64| format!("{} kr", Ore(kr * 100).kr());
+    let (ordforande, justerare) = (falt(&p.ordforande), falt(&p.justerare));
+    let ny_rakning = kr(p.till_forfogande_kr - p.utdelning_kr);
+    let disposition = if p.utdelning_kr > 0 {
+        format!("dela ut {} till aktieägarna och föra över {ny_rakning} i ny räkning", kr(p.utdelning_kr))
+    } else {
+        format!("föra över {ny_rakning} i ny räkning, utan utdelning")
+    };
+    let punkter = [
+        format!("Stämman öppnades. Till ordförande valdes {ordforande}."),
+        format!("Röstlängden godkändes. {LINJE} av {LINJE} aktier var företrädda."),
+        format!("Till att justera protokollet valdes {justerare}."),
+        "Stämman förklarades vara behörigen sammankallad.".to_string(),
+        "Dagordningen godkändes.".to_string(),
+        format!("Styrelsen lade fram årsredovisningen för räkenskapsåret {} – {}.", p.start, p.slut),
+        "Stämman fastställde resultaträkningen och balansräkningen i årsredovisningen.".to_string(),
+        format!("Till stämmans förfogande står {}. Stämman beslutade att {disposition}.", kr(p.till_forfogande_kr)),
+        "Styrelsens ledamöter, och verkställande direktören om det finns en, beviljades ansvarsfrihet för räkenskapsåret."
+            .to_string(),
+        format!("Till styrelse fram till nästa årsstämma valdes {LINJE}{LINJE}."),
+        "Stämman avslutades.".to_string(),
+    ];
+
+    let mut c = PdfCanvas::new();
+    c.text("F2", 16.0, VANSTER, 785.0, "Protokoll fört vid årsstämma");
+    let mut y = 760.0;
+    let mut stycke = |c: &mut PdfCanvas, nr: &str, text: &str| {
+        c.text("F1", 10.5, VANSTER, y, nr);
+        for rad in bryt_till_bredd("F1", 10.5, HOGER - VANSTER - 25.0, text) {
+            c.text("F1", 10.5, VANSTER + 25.0, y, &rad);
+            y -= 14.5;
+        }
+        y -= 7.0;
+    };
+    stycke(&mut c, "", &format!("{}, org.nr {}", p.foretag, p.orgnr));
+    let ort = if p.ort.is_empty() { LINJE } else { &p.ort };
+    stycke(&mut c, "", &format!("Datum: {}    Plats: {ort}", falt(&p.datum)));
+    for (i, punkt) in punkter.iter().enumerate() {
+        stycke(&mut c, &format!("{}.", i + 1), punkt);
+    }
+    y -= 45.0;
+    for (x, roll, namn) in [(VANSTER, "Ordförande", &p.ordforande), (310.0, "Justeras", &p.justerare)] {
+        c.hline(x, x + 220.0, y);
+        c.text("F1", 9.0, x, y - 12.0, roll);
+        if let Some(namn) = namn {
+            c.text("F1", 9.0, x, y - 24.0, namn);
+        }
+    }
+    build_single_page_pdf(&c.buf)
+}

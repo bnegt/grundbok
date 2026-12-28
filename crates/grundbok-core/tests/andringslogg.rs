@@ -350,6 +350,11 @@ impl Miljo {
         self.kor(&c, "bokfor_avskrivning_planenlig", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_bokfor_periodiseringsfond", json!({ "ar_id": ar, "belopp": 1_000_000 })).await;
         self.kor(&c, "ab_bokfor_bolagsskatt", json!({ "ar_id": ar, "skatt": 1_000_000 })).await;
+        self.kor(&c, "ab_ta_bort_bolagsskatt", json!({ "ar_id": ar })).await;
+        self.kor(&c, "ab_spara_skattejusteringar", json!({ "ar_id": ar, "justeringar": { "4.5b": 1_000, "4.14a": 500 } })).await;
+        let klara: Vec<&str> = grundbok_core::ab_bokslut::GENOMGANG.iter().map(|(id, _)| *id).collect();
+        self.kor(&c, "ab_spara_genomgang", json!({ "ar_id": ar, "klara": klara })).await;
+        self.kor(&c, "ab_bokfor_bolagsskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_avrakna_fskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_bokfor_agarskuld", json!({ "datum": "2024-05-01", "namn": "Ägaren", "slag": "lan", "motkonto": 1910, "belopp": 1_000, "text": "Lån" })).await;
         self.kor(&c, "arsavslut", json!({ "ar_id": ar })).await;

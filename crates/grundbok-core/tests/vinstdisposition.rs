@@ -54,7 +54,7 @@ async fn bokfor(db: &Db, ctx: &ForetagCtx, datum: NaiveDate, rader: &[(u16, i64)
 }
 
 async fn besluta(db: &Db, ctx: &ForetagCtx, resultat: Option<i64>, utdelning: i64) -> grundbok_core::Result<VerifikationMedRader> {
-    ab::bokfor_vinstdisposition(db, ctx, dag(2026, 4, 15), resultat.map(Ore), Ore(utdelning)).await
+    ab::bokfor_vinstdisposition(db, ctx, dag(2026, 4, 15), resultat.map(Ore), Ore(utdelning), "", "").await
 }
 
 fn rad(v: &VerifikationMedRader, konto: i64) -> i64 {

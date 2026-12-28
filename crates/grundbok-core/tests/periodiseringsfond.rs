@@ -106,6 +106,7 @@ async fn aterforing_kontrollerar_kvarvarande_saldo_och_fungerar_via_kommando() {
         let cmd = grundbok_core::command::Command::AbAterforPeriodiseringsfond {
             ar_id: ar.id,
             belopp: Ore(belopp),
+            konto: None,
         };
         grundbok_core::command::execute(&db, &moduler, &ctx, cmd, false).await
     };
@@ -115,7 +116,7 @@ async fn aterforing_kontrollerar_kvarvarande_saldo_och_fungerar_via_kommando() {
     assert!(via_kommando(600_000).await.is_err(), "bara 5 000 kr är kvar");
     via_kommando(500_000).await.unwrap();
     let ub = tjanst::utgaende(&db, &ar).await.unwrap();
-    assert_eq!(ub.get(&2110).copied().unwrap_or(Ore::ZERO), Ore::ZERO);
+    assert_eq!(ub.get(&2124).copied().unwrap_or(Ore::ZERO), Ore::ZERO);
 }
 
 #[tokio::test]
@@ -124,8 +125,8 @@ async fn arets_egen_avsattning_kan_inte_aterforas() {
     let (_, ar25) = fond_fran_2024(&db, &ctx).await;
     ab::bokfor_periodiseringsfond(&db, &ctx, &ar25, Ore(1_000_000)).await.unwrap();
     // Annars höjer återföringen underlaget, så att mer än 25 % går att sätta av
-    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_100)).await.is_err());
-    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_000)).await.unwrap();
+    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_100), None).await.is_err());
+    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(2_000_000), None).await.unwrap();
 }
 
 #[tokio::test]
@@ -138,6 +139,6 @@ async fn fond_som_aterforts_ett_senare_ar_kan_inte_aterforas_igen() {
     let ar24 = hamta_ar(&db, v24.verifikation.ar_id).await;
     let v25 = bokfor(&db, &ctx, dag(2025, 5, 1), &[(1930, 100), (3001, -100)]).await;
     let ar25 = hamta_ar(&db, v25.verifikation.ar_id).await;
-    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(1_000_000)).await.unwrap();
-    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar24, Ore(1_000_000)).await.is_err());
+    ab::aterfor_periodiseringsfond(&db, &ctx, &ar25, Ore(1_000_000), None).await.unwrap();
+    assert!(ab::aterfor_periodiseringsfond(&db, &ctx, &ar24, Ore(1_000_000), None).await.is_err());
 }

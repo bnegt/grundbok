@@ -309,6 +309,9 @@ pub async fn arsavslut_hinder(db: &Db, foretag_id: i64, ar_id: i64) -> Result<Ve
     let mut conn = db.pool().acquire().await?;
     let mut hinder = arsavslut_hinder_fran(&mut conn, &konton, &foretag, &ar, ib_12xx).await?;
     drop(conn);
+    if foretag.bolagsform() == Bolagsform::Ab {
+        hinder.extend(crate::ab_bokslut::hinder(db, &ar).await?);
+    }
 
     // 8. Reskontra mot 1510 och 2440 per bokslutsdagen
     for avst in reskontra::avstamning(db, foretag_id, ar.slut_date()?).await? {
@@ -852,6 +855,10 @@ pub async fn arsavslut(
     }
     let reskontra_avst = reskontra::avstamning(db, ctx.id(), ar_for_reskontra.slut_date()?).await?;
     let ib_12xx = inventarier::summa_12xx(&tjanst::ingaende(db, &ar_for_reskontra).await?);
+    let ab_hinder = match foretag.bolagsform() {
+        Bolagsform::Ab => crate::ab_bokslut::hinder(db, &ar_for_reskontra).await?,
+        _ => Vec::new(),
+    };
 
     let mut tx = db.begin_handelse(ctx, "arsavslut").await?;
 
@@ -867,6 +874,7 @@ pub async fn arsavslut(
     }
 
     let mut hinder = arsavslut_hinder_fran(&mut tx, &konton, &foretag, &ar, ib_12xx).await?;
+    hinder.extend(ab_hinder);
     for avst in reskontra_avst {
         if !avst.skillnad.is_zero() {
             hinder.push(format!(

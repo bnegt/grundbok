@@ -1172,6 +1172,127 @@ pub async fn satt_forsta_rakenskapsar(
     Ok(ar)
 }
 
+/// Lägger om slutdatumet för ett pågående (öppet, senaste) räkenskapsår (högst 18 månader, 3 kap. 3 § BFL),
+/// eller förkortar det sista räkenskapsåret vid avveckling (`avveckling = true`).
+/// Vid omläggning (`!avveckling`) uppdateras även `foretag.ar_borjar` så efterföljande år följer det nya slutet.
+pub async fn andra_rakenskapsar_slut(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+    nytt_slut: NaiveDate,
+    avveckling: bool,
+) -> Result<Rakenskapsar> {
+    let mut tx = db.begin_handelse(ctx, "andra_rakenskapsar_slut").await?;
+    let foretag: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if ar.stangt {
+        return Err(Fel::regel("Ett avslutat räkenskapsår kan inte ändras"));
+    }
+    let (finns_senare,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ? AND start > ?)")
+            .bind(ctx.id())
+            .bind(&ar.start)
+            .fetch_one(&mut *tx)
+            .await?;
+    if finns_senare {
+        return Err(Fel::regel("Bara det senaste räkenskapsåret kan läggas om eller förkortas"));
+    }
+
+    let start = ar.start_date()?;
+    let gammalt_slut = ar.slut_date()?;
+    if nytt_slut <= start {
+        return Err(Fel::regel("Räkenskapsåret måste sluta efter att det börjar"));
+    }
+    let dagen_efter = nytt_slut + chrono::Duration::days(1);
+    if start.checked_add_months(chrono::Months::new(18)).is_none_or(|langst| dagen_efter > langst) {
+        return Err(Fel::regel("Räkenskapsåret får vara högst 18 månader (3 kap. 3 § BFL)"));
+    }
+
+    if avveckling {
+        if nytt_slut > gammalt_slut {
+            return Err(Fel::regel("Vid avveckling kan räkenskapsåret bara förkortas, inte förlängas (3 kap. 3 § BFL)"));
+        }
+    } else {
+        if dagen_efter.day() != 1 {
+            return Err(Fel::regel("Räkenskapsåret måste sluta den sista dagen i en månad"));
+        }
+        if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
+            return Err(Fel::regel(
+                "En enskild firma har kalenderår (3 kap. 1 § BFL). Använd avveckling = true för att förkorta sista året.",
+            ));
+        }
+        if matches!(foretag.bolagsform(), Bolagsform::Hb | Bolagsform::Kb) && dagen_efter.month() != 1 {
+            let (fysisk,): (bool,) =
+                sqlx::query_as("SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ? AND slag = 'person')")
+                    .bind(ctx.id())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if fysisk {
+                return Err(Fel::regel(
+                    "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+                     Använd avveckling = true för att förkorta sista året.",
+                ));
+            }
+        }
+    }
+
+    let slut_str = nytt_slut.format("%Y-%m-%d").to_string();
+    let (ver_efter,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM verifikation WHERE ar_id = ? AND datum > ?)")
+            .bind(ar.id)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+    if ver_efter {
+        return Err(Fel::regel("Det finns bokförda verifikationer efter det nya slutdatumet"));
+    }
+    let (moms_efter,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM momsperiod WHERE foretag_id = ? AND aterkallad = 0 AND slut > ? AND start >= ?)",
+    )
+    .bind(ctx.id())
+    .bind(&slut_str)
+    .bind(&ar.start)
+    .fetch_one(&mut *tx)
+    .await?;
+    if moms_efter || ar.last_till.as_deref().is_some_and(|l| l > slut_str.as_str()) {
+        return Err(Fel::regel("Det finns en låst momsperiod efter det nya slutdatumet"));
+    }
+    let (avst_efter,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM avstamning WHERE ar_id = ? AND datum > ?)")
+            .bind(ar.id)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+    if avst_efter {
+        return Err(Fel::regel("Det finns en bankavstämning efter det nya slutdatumet"));
+    }
+
+    sqlx::query("UPDATE rakenskapsar SET slut = ? WHERE id = ?")
+        .bind(&slut_str)
+        .bind(ar.id)
+        .execute(&mut *tx)
+        .await?;
+    if !avveckling {
+        sqlx::query("UPDATE foretag SET ar_borjar = ? WHERE id = ?")
+            .bind(i64::from(dagen_efter.month()))
+            .bind(ctx.id())
+            .execute(&mut *tx)
+            .await?;
+    }
+    let uppd: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(ar.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
 /// Byter momsperiod (`ar`, `kvartal`, `manad`).
 /// Tillåts inte om ett öppet räkenskapsår redan har låsta momsperioder.
 pub async fn byt_momsperiod(db: &Db, ctx: &ForetagCtx, ny_period: &str) -> Result<Foretag> {

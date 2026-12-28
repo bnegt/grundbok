@@ -26,6 +26,7 @@ use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
 use crate::handelselogg::{self, Forsok};
 use crate::forslag;
+use crate::kundfil;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
 use crate::moms;
@@ -139,6 +140,9 @@ pub enum Command {
         kund_id: i64,
         #[serde(flatten)]
         andring: faktura::UppdateraKund,
+    },
+    ImporteraKunder {
+        kunder: Vec<kundfil::Importkund>,
     },
     SkapaFakturaUtkast {
         kund_id: i64,
@@ -545,6 +549,13 @@ pub enum Command {
         start: NaiveDate,
         slut: NaiveDate,
     },
+    /// Lägg om eller förkorta det senaste öppna räkenskapsåret (3 kap. 3 § BFL)
+    AndraRakenskapsarSlut {
+        ar_id: i64,
+        slut: NaiveDate,
+        #[serde(default)]
+        avveckling: bool,
+    },
     /// Fortsätt en nummerserie från ett annat program
     SattNastaNummer {
         /// `faktura`, `offert` eller `foljesedel`
@@ -616,6 +627,7 @@ impl Command {
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
             Self::UppdateraKund { .. } => "uppdatera_kund",
+            Self::ImporteraKunder { .. } => "importera_kunder",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
             Self::UppdateraFakturaUtkast { .. } => "uppdatera_faktura_utkast",
             Self::TaBortFakturaUtkast { .. } => "ta_bort_faktura_utkast",
@@ -687,6 +699,7 @@ impl Command {
             Self::BytMomsperiod { .. } => "byt_momsperiod",
             Self::BytBolagsform { .. } => "byt_bolagsform",
             Self::SattForstaRakenskapsar { .. } => "satt_forsta_rakenskapsar",
+            Self::AndraRakenskapsarSlut { .. } => "andra_rakenskapsar_slut",
             Self::SattNastaNummer { .. } => "satt_nasta_nummer",
             Self::SparaKontoval { .. } => "spara_kontoval",
             Self::LaggTillBankkonto { .. } => "lagg_till_bankkonto",
@@ -710,6 +723,7 @@ impl Command {
             | Self::BytMomsperiod { .. }
             | Self::BytBolagsform { .. }
             | Self::SattForstaRakenskapsar { .. }
+            | Self::AndraRakenskapsarSlut { .. }
             | Self::SattNastaNummer { .. }
             | Self::SparaKontoval { .. }
             | Self::LaggTillBankkonto { .. }
@@ -733,6 +747,7 @@ impl Command {
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra uppgifter på en befintlig kund" },
+            CommandSpec { command: "importera_kunder", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till flera kunder, eller ändra dem som har kund_id. Alla sparas eller ingen" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
             CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
@@ -803,6 +818,7 @@ impl Command {
             CommandSpec { command: "satt_nasta_nummer", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Välj det gamla numret med satt_nasta_nummer."), beskrivning: "Välj nästa nummer för fakturor (innan den första är utfärdad), offerter eller följesedlar" },
             CommandSpec { command: "byt_bolagsform", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bolagsform (enskild/hb/kb/ab) innan något är bokfört" },
             CommandSpec { command: "satt_forsta_rakenskapsar", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Välj det gamla räkenskapsåret med satt_forsta_rakenskapsar."), beskrivning: "Välj det första räkenskapsårets start och slut (högst 18 månader) innan något är bokfört" },
+            CommandSpec { command: "andra_rakenskapsar_slut", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Nej("Ändra slutdatumet tillbaka med andra_rakenskapsar_slut."), beskrivning: "Lägg om eller förkorta det senaste öppna räkenskapsåret (högst 18 månader, 3 kap. 3 § BFL)" },
             CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
             CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
             CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
@@ -1086,6 +1102,9 @@ async fn kor(
         }
         Command::UppdateraKund { kund_id, andring } => {
             serde_json::to_value(Box::pin(faktura::uppdatera_kund(db, ctx, kund_id, &andring)).await?)?
+        }
+        Command::ImporteraKunder { kunder } => {
+            serde_json::to_value(Box::pin(kundfil::importera(db, ctx, &kunder)).await?)?
         }
         Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader, texter } => {
             let f = Box::pin(faktura::skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, &rader, &texter)).await?;
@@ -1462,6 +1481,9 @@ async fn kor(
         }
         Command::SattForstaRakenskapsar { start, slut } => {
             serde_json::to_value(Box::pin(foretag::satt_forsta_rakenskapsar(db, ctx, start, slut)).await?)?
+        }
+        Command::AndraRakenskapsarSlut { ar_id, slut, avveckling } => {
+            serde_json::to_value(Box::pin(foretag::andra_rakenskapsar_slut(db, ctx, ar_id, slut, avveckling)).await?)?
         }
         Command::SattNastaNummer { slag, nummer } => {
             serde_json::to_value(Box::pin(foretag::satt_nasta_nummer(db, ctx, &slag, nummer)).await?)?

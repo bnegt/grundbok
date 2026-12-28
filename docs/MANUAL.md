@@ -37,6 +37,7 @@ Grundbok består av fyra delar i samma Rust-arbetsyta:
 Filerna byggs av GitHub Actions (`Grundbok-Setup` och `grundbok-linux-deb` under en körning av `release.yml`).
 
 - Grundbok har inget eget fönster. Det öppnas i webbläsaren, på `http://127.0.0.1:8100/`. Första gången skapar du en användare och ett företag.
+- Första gången väljer du om du ska arbeta på den här datorn eller mot en [gemensam server](#flera-datorer-mot-en-gemensam-server). Byt senare med **Byt server i Grundbok** i startmenyn på Windows, eller genom att högerklicka på Grundbok i programmenyn på Linux. Svarar inte servern får du också välja igen.
 - Stänger du fliken fortsätter programmet i bakgrunden. Starta det igen från menyn för att få tillbaka sidan.
 - **Avsluta Grundbok** uppe till höger stänger av programmet. Det som håller på att sparas blir klart först.
 - Kan Grundbok inte starta, till exempel för att ett annat program använder porten, visas orsaken i webbläsaren.
@@ -81,7 +82,7 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
 - Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
-- Under **Kunder** lägger du till och ändrar kunder. En utfärdad faktura behåller de gamla uppgifterna.
+- Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
@@ -126,6 +127,34 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
 
 Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
 
+### Flera datorer mot en gemensam server
+
+Flera personer kan arbeta i samma bokföring från var sin dator. Bokföringen ligger då på en server, och de andra datorerna når den krypterat. Använd det på ett eget nät eller genom VPN. Lägg inte servern öppet på internet, eftersom Grundbok inte har tvåstegsinloggning.
+
+Grundbok lyssnar bara på den egna datorn. En proxy på samma dator sköter HTTPS och certifikatet:
+
+1. Installera servern som [Linux-tjänst](#drift-som-linux-tjänst-systemd), eller kör `grundbok-server` på annat sätt.
+2. Skapa den första användaren och företaget **innan** du ställer in namnet, i webbläsaren på serverns dator (`http://127.0.0.1:8100/`) eller med [tjänstetoken](#steg-1-skapa-användare-och-företag).
+3. Ställ in namnet som de andra datorerna använder, och starta om. Som tjänst läggs det i `/etc/grundbok/grundbok.env`:
+   ```bash
+   GRUNDBOK_SERVER_NAME=bokforing.example.se
+   ```
+   Annars startar du med `--server-name bokforing.example.se`. Flera namn skiljs med komma.
+4. Starta en proxy:
+   - **Caddy** skaffar och förnyar certifikatet själv. Lägg det här i `/etc/caddy/Caddyfile`. På ett nät som inte nås från internet behövs en [DNS-kontroll](https://caddyserver.com/docs/automatic-https#dns-challenge) för certifikatet, eller `tls internal` och att Caddys rotcertifikat installeras på varje dator.
+     ```
+     bokforing.example.se {
+         reverse_proxy 127.0.0.1:8100
+     }
+     ```
+   - **Tailscale** ger både nätet och certifikatet. Slå på HTTPS för nätet i Tailscale och kör `tailscale serve --bg 8100`. Namnet är datorns fulla namn, till exempel `kontoret.namn.ts.net`.
+5. Lägg till de andra användarna i företaget och välj vad de får göra.
+6. På varje dator startar du Grundbok, väljer **Mot en server** och skriver `https://bokforing.example.se`. Det går också att öppna adressen direkt i webbläsaren.
+
+- Andra namn än de inställda nekas, liksom anrop som proxyn har tagit emot okrypterat (`X-Forwarded-Proto: http`). Proxyn måste skicka vidare det ursprungliga `Host`-namnet, vilket Caddy gör. För nginx behövs `proxy_set_header Host $host;` och `proxy_set_header X-Forwarded-Proto $scheme;`.
+- Ett glömt lösenord återställs på serverns dator: starta tillfälligt utan servernamn och välj **Glömt lösenordet?** där.
+- Kryptera serverns disk, till exempel med LUKS eller BitLocker. HTTPS skyddar bara trafiken.
+
 ### Driftlogg och felkoder
 
 Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med `journalctl -u grundbok`.
@@ -144,7 +173,7 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 
 ## 3. Säkerhet
 
-- **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
+- **Lokal isolering:** Servern vägrar starta på annat än `127.0.0.1` / `::1`. Den tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker. Med `--server-name` godtas också de namnen, men bara över HTTPS, och sessionscookien får `Secure`.
 - **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
 - **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut. När lösenordet ändras slutar användarens andra sessioner att gälla.
 - **Glömt lösenord:** Den som kan läsa filerna i datakatalogen kan välja ett nytt lösenord åt en användare, och kommer ändå åt hela bokföringen där. Koden visas aldrig i svaret eller loggen. Det går bara i lokalt läge.
@@ -258,6 +287,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET`, `POST /api/v1/companies/{id}/members` | Användare med tillgång till företaget, och lägg till en (`anvandarnamn`, `roll`: `las`, `forslag`, `skriv` eller `admin`, `ny`, `namn`). En ny användares lösenord står bara i svaret. Kräver `admin` |
 | `PUT`, `DELETE /api/v1/companies/{id}/members/{användar-id}` | Ändra `roll`, eller ta bort tillgången. Kräver `admin` |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
+| `GET /api/v1/companies/{id}/customers/export` | Kunderna som CSV (semikolon, UTF-8). En cell som ett kalkylprogram hade tolkat som en formel får en apostrof först |
+| `POST /api/v1/companies/{id}/customers/import/preview` | Visar hur en CSV-fil (`innehall`, valfritt `kolumner`) skulle importeras. Importera med kommandot `importera_kunder` |
 | `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF. Utan `/pdf` ges raderna med `netto_ore` och `summor` |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |
@@ -564,11 +595,13 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
-2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler och undertecknade årsbokslut).
+2. Ladda ner allt under **Företaget → Exportera bokföringen**, eller med `GET /api/v1/companies/{id}/package`. Zip-filen innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler, undertecknade årsbokslut och fakturamallens bilder.
+
+Zip-filen är till för arkivet, revisorn eller ett annat program, och går inte att läsa in i Grundbok igen. För att kunna återställa Grundbok behövs `--data-dir`.
 
 Saknas en fil eller stämmer den inte med sin kontrollsumma nekas exporten med `409` och en lista på filerna. Leta då upp filen i en äldre säkerhetskopia. Behöver du paketet ändå lägger du till `?tillat_trasiga=true`. Filerna som fattas står då under `trasiga_filer` i manifestet, och antalet i svarshuvudet `X-Grundbok-Trasiga-Filer`.
 
-Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler och sparade dokument har ingen kontrollsumma, så för dem märks bara om filen saknas.
+Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler, sparade dokument och fakturamallens bilder har ingen kontrollsumma, så för dem märks bara om filen saknas.
 
 ### Nya versioner av Grundbok
 En ny version uppgraderar databasens schema själv när den startar. Går något fel ändras ingenting. Säkerhetskopiera ändå `--data-dir` först, eftersom en äldre version inte ska användas på en uppgraderad databas.

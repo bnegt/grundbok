@@ -275,6 +275,18 @@ pub async fn uppdatera_kund(
     kund_id: i64,
     andring: &UppdateraKund,
 ) -> Result<Kund> {
+    let mut tx = db.begin_handelse(ctx, "uppdatera_kund").await?;
+    let kund = andra_kund_i(&mut tx, ctx, kund_id, andring).await?;
+    tx.commit().await?;
+    Ok(kund)
+}
+
+pub(crate) async fn andra_kund_i(
+    tx: &mut SkrivTx<'_>,
+    ctx: &ForetagCtx,
+    kund_id: i64,
+    andring: &UppdateraKund,
+) -> Result<Kund> {
     if let Some(ref n) = andring.namn {
         if n.trim().is_empty() {
             return Err(Fel::regel("Kundens namn får inte vara tomt"));
@@ -286,11 +298,10 @@ pub async fn uppdatera_kund(
         }
     }
 
-    let mut tx = db.begin_handelse(ctx, "uppdatera_kund").await?;
     let fore: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ? AND foretag_id = ?")
         .bind(kund_id)
         .bind(ctx.id())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| Fel::saknas("Kunden finns inte"))?;
 
@@ -324,14 +335,13 @@ pub async fn uppdatera_kund(
     .bind(betalningsvillkor)
     .bind(aktiv)
     .bind(fore.id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     let uppd: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(fore.id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-    tx.commit().await?;
     Ok(uppd)
 }
 

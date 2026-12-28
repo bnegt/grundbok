@@ -222,6 +222,13 @@ impl Miljo {
         let rad = self.tal("SELECT MIN(id) FROM banktransaktion WHERE status = 'ny'").await;
         self.kor(&c, "ignorera_bankrad", json!({ "bankrad_id": rad })).await;
         self.kor(&c, "aterstall_bankrad", json!({ "bankrad_id": rad })).await;
+        let andra = self.tal("SELECT MAX(id) FROM banktransaktion WHERE status = 'ny'").await;
+        assert_ne!(rad, andra);
+        let ore = self.tal(&format!("SELECT ore FROM banktransaktion WHERE id = {andra}")).await;
+        let konto = "SELECT i.konto_id FROM bankimport i JOIN banktransaktion t ON t.imp_id = i.id WHERE t.id =";
+        let konto = self.tal(&format!("{konto} {andra}")).await as u16;
+        let ver = self.bokfor(&c, "2025-06-10", &[(konto, ore), (6110, -ore)]).await["verifikation"]["id"].clone();
+        self.kor(&c, "koppla_bankrad", json!({ "bankrad_id": andra, "verifikation_id": ver })).await;
         self.kor(&c, "bokfor_bankrad", json!({ "bankrad_id": rad, "motkonto": 6110, "motpart": "Butiken" })).await;
         let fore = self.loggrader().await;
         let csv = "Datum;Text;Belopp\n2025-06-01;PROV;-5,00\n";
@@ -356,6 +363,15 @@ async fn alla_kommandon_loggas_och_kan_angras_eller_nekas() {
     m.bolag().await;
 
     let katalog: BTreeSet<&str> = Command::katalog().iter().map(|k| k.command).collect();
+    // Namnen i `Command::namn`, så att ett kommando som saknas i katalogen märks
+    let kod = include_str!("../src/command.rs");
+    let namn: BTreeSet<&str> = kod
+        .lines()
+        .filter(|r| r.trim_start().starts_with("Self::") && r.ends_with("\","))
+        .filter_map(|r| r.split("=> \"").nth(1)?.strip_suffix("\","))
+        .filter(|n| !["las", "forslag", "skriv", "admin"].contains(n))
+        .collect();
+    assert_eq!(namn, katalog, "alla kommandon ska finnas i katalogen");
     let undantag: BTreeSet<&str> = UNDANTAG.iter().map(|(kommando, _)| *kommando).collect();
     let saknas: Vec<_> = katalog.iter().filter(|k| !m.provade.contains(*k) && !undantag.contains(*k)).collect();
     assert!(saknas.is_empty(), "Lägg till ett prov för nya kommandon, eller ett undantag med orsak: {saknas:?}");

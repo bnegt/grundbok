@@ -591,6 +591,7 @@ impl Command {
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
             CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
             CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
             CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },

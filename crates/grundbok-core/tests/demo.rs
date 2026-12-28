@@ -8,6 +8,8 @@ use std::path::Path;
 use chrono::NaiveDate;
 use grundbok_core::foretag::Rakenskapsar;
 use grundbok_core::{bank, demo, rapporter, reskontra, Db, FileStore, Ore};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::Connection;
 
 async fn skapad(idag: NaiveDate) -> (Db, i64, tempfile::TempDir) {
     let db = Db::connect_memory().await.unwrap();
@@ -114,13 +116,17 @@ async fn riktig_bokforing_kan_inte_bli_demo_eller_aterstallas() {
     let riktig = dir.path().join("riktig");
     let db = Db::connect_sqlite(riktig.join(demo::DATABASFIL)).await.unwrap();
     db.pool().close().await;
-    // SQLite stänger filen i en egen tråd och flyttar då över WAL-filen till databasen
+    // Stängs poolens anslutningar samtidigt blir WAL-filen kvar. En ensam anslutning flyttar över den till databasen.
     let wal = riktig.join(format!("{}-wal", demo::DATABASFIL));
-    for _ in 0..1000 {
+    for _ in 0..200 {
         if !wal.exists() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let ensam = SqliteConnectOptions::new().filename(riktig.join(demo::DATABASFIL));
+        let mut ensam = SqliteConnection::connect_with(&ensam).await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM foretag").execute(&mut ensam).await.unwrap();
+        ensam.close().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(!wal.exists(), "databasen stängdes inte");
     let fore = innehall(&riktig);

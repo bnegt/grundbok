@@ -347,7 +347,8 @@ pub const EGET_KAPITAL_OCH_SKULDER: &[Ruta] = &[
     },
 ];
 
-/// 4000–4799 hör enligt BAS till både 3.5 och 3.6. Här räknas de som handelsvaror.
+/// 4000–4799 hör enligt BAS till både 3.5 och 3.6. Här står de som handelsvaror, men
+/// företaget kan välja (`ink2_blankett::VARUINKOP`).
 pub const RESULTAT: &[Ruta] = &[
     Ruta {
         ruta: "3.1",

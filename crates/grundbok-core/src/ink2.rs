@@ -14,36 +14,57 @@ use crate::kontoplan;
 use crate::tjanst;
 use crate::types::{avrunda_kvot, Ore, Result};
 
-const EJ_AVDRAG_AB: &[u16] = &[6072, 6980, 6982, 6992, 6993, 8423];
+pub(crate) const EJ_AVDRAG_AB: &[u16] = &[6072, 6980, 6982, 6992, 6993, 8423];
 /// Skatten på årets resultat. Läggs alltid tillbaka och kan inte ändras.
 pub const SKATT: &str = "4.3a";
 /// Underskott från tidigare år.
 pub const UNDERSKOTT: &str = "4.14a";
 const UPPRAKNING: &str = "4.6d";
+pub(crate) const SPARRAT_UNDERSKOTT: &str = "4.14c";
 
-/// INK2S: (punkt, text, 1 om beloppet läggs till och -1 om det dras av).
-pub const JUSTERINGAR: &[(&str, &str, i64)] = &[
-    (SKATT, "Skatt på årets resultat", 1),
-    ("4.3b", "Nedskrivning av finansiella tillgångar", 1),
-    ("4.3c", "Andra bokförda kostnader som inte ska dras av", 1),
-    ("4.4a", "Lämnade koncernbidrag som inte är bokförda", -1),
-    ("4.4b", "Andra kostnader som ska dras av men inte är bokförda", -1),
-    ("4.5a", "Ackordsvinst", -1),
-    ("4.5b", "Skattefri utdelning", -1),
-    ("4.5c", "Andra bokförda intäkter som inte ska tas upp", -1),
-    ("4.6a", "Schablonintäkt på periodiseringsfonder", 1),
-    ("4.6b", "Schablonintäkt på fondandelar", 1),
-    (UPPRAKNING, "Andra intäkter som ska tas upp men inte är bokförda", 1),
-    ("4.9+", "Bokförda avskrivningar på byggnader och markanläggningar", 1),
-    ("4.9-", "Skattemässiga avdrag på byggnader och markanläggningar", -1),
-    (UNDERSKOTT, "Outnyttjat underskott från tidigare år", -1),
+/// INK2S: (punkt, text, 1 om beloppet läggs till och -1 om det dras av, Skatteverkets fältkod).
+pub const JUSTERINGAR: &[(&str, &str, i64, u16)] = &[
+    (SKATT, "Skatt på årets resultat", 1, 7651),
+    ("4.3b", "Nedskrivning av finansiella tillgångar", 1, 7652),
+    ("4.3c", "Andra bokförda kostnader som inte ska dras av", 1, 7653),
+    ("4.4a", "Lämnade koncernbidrag som inte är bokförda", -1, 7751),
+    ("4.4b", "Andra kostnader som ska dras av men inte är bokförda", -1, 7764),
+    ("4.5a", "Ackordsvinst", -1, 7752),
+    ("4.5b", "Skattefri utdelning", -1, 7753),
+    ("4.5c", "Andra bokförda intäkter som inte ska tas upp", -1, 7754),
+    ("4.6a", "Schablonintäkt på periodiseringsfonder", 1, 7654),
+    ("4.6b", "Schablonintäkt på fondandelar", 1, 7668),
+    ("4.6c", "Mottagna koncernbidrag som inte är bokförda", 1, 7655),
+    (UPPRAKNING, "Uppräknat belopp vid återföring av periodiseringsfond", 1, 7673),
+    ("4.6e", "Andra intäkter som ska tas upp men inte är bokförda", 1, 7665),
+    ("4.7a", "Avyttring av delägarrätter: bokförd vinst", -1, 7755),
+    ("4.7b", "Avyttring av delägarrätter: bokförd förlust", 1, 7656),
+    ("4.7c", "Avyttring av delägarrätter: uppskov med kapitalvinst enligt blankett N4", -1, 7756),
+    ("4.7d", "Avyttring av delägarrätter: återfört uppskov enligt blankett N4", 1, 7657),
+    ("4.7e", "Avyttring av delägarrätter: årets kapitalvinst", 1, 7658),
+    ("4.7f", "Avyttring av delägarrätter: kapitalförlust som ska dras av", -1, 7757),
+    ("4.8a", "Andel i handelsbolag: bokförd intäkt eller vinst", -1, 7758),
+    ("4.8b", "Andel i handelsbolag: skattemässigt överskott enligt N3B", 1, 7659),
+    ("4.8c", "Andel i handelsbolag: bokförd kostnad eller förlust", 1, 7660),
+    ("4.8d", "Andel i handelsbolag: skattemässigt underskott enligt N3B", -1, 7759),
+    ("4.9+", "Bokförda avskrivningar på byggnader och markanläggningar", 1, 7666),
+    ("4.9-", "Skattemässiga avdrag på byggnader och markanläggningar", -1, 7765),
+    ("4.10+", "Avyttring av näringsfastighet och näringsbostadsrätt, läggs till", 1, 7661),
+    ("4.10-", "Avyttring av näringsfastighet och näringsbostadsrätt, dras av", -1, 7760),
+    ("4.11", "Skogs- eller substansminskningsavdrag (blankett N8)", -1, 7761),
+    ("4.12", "Återföringar vid avyttring av fastighet", 1, 7662),
+    ("4.13+", "Andra skattemässiga justeringar, läggs till", 1, 7663),
+    ("4.13-", "Andra skattemässiga justeringar, dras av", -1, 7762),
+    (UNDERSKOTT, "Outnyttjat underskott från tidigare år", -1, 7763),
+    ("4.14b", "Minskning av underskottet: beloppsspärr, ackord, konkurs m.m.", 1, 7671),
+    (SPARRAT_UNDERSKOTT, "Minskning av underskottet: koncernbidragsspärr, fusionsspärr m.m.", 1, 7672),
 ];
 
 /// Statslåneräntan den 30 november året före det år då räkenskapsåret slutar, i hundradels procent (30 kap. 6 a § IL).
 const STATSLANERANTA: &[(i32, i64)] =
     &[(2021, 50), (2022, 50), (2023, 194), (2024, 262), (2025, 196), (2026, 255), (2027, 288)];
 
-const EJ_SKATTEPLIKTIGA_AB: &[u16] = &[8314]; // Skattefria ränteintäkter på skattekonto
+pub(crate) const EJ_SKATTEPLIKTIGA_AB: &[u16] = &[8314]; // Skattefria ränteintäkter på skattekonto
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ink2Post {
@@ -54,6 +75,9 @@ pub struct Ink2Post {
     /// Skatteverkets fältkod. Saknas i årsredovisningar som sparades innan koden fanns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kod: Option<u16>,
+    /// Kontona i rutan
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub konton: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,7 +245,7 @@ async fn arets_justeringar(db: &Db, ar: &Rakenskapsar, underskott_fore: i64) -> 
     }
     let rader: Vec<Skattejustering> = JUSTERINGAR
         .iter()
-        .map(|&(punkt, namn, tecken)| {
+        .map(|&(punkt, namn, tecken, _)| {
             let (beraknat_kr, varfor) = forslag.remove(punkt).unwrap_or_default();
             let sparat = sparade.get(punkt).copied();
             Skattejustering {
@@ -258,19 +282,30 @@ async fn justeringar(db: &Db, ar: &Rakenskapsar) -> Result<Arsjustering> {
 }
 
 /// Summerar kontona per ruta i blankettens ordning. Konton utan ruta läggs i `utan_ruta`.
+/// `varuinkop` är rutan för 4000–4799.
 ///
 /// Rutorna avrundas så att de tillsammans blir den avrundade summan: kronan läggs på rutan som avrundats mest åt andra hållet.
 fn summera(
     tabell: &[Ruta],
     konton: impl Iterator<Item = (u16, i64)>,
     kredit: bool,
+    varuinkop: &str,
     utan_ruta: &mut Vec<(u16, i64)>,
 ) -> Vec<Ink2Post> {
     let tecken = if kredit { -1 } else { 1 };
     let mut ore = vec![0; tabell.len()];
+    let mut per_ruta = vec![Vec::new(); tabell.len()];
     for (konto, belopp) in konton.filter(|&(_, b)| b != 0) {
-        match hitta(tabell, konto, belopp) {
-            Some(i) => ore[i] += belopp * tecken,
+        let i = if (4000..=4799).contains(&konto) {
+            tabell.iter().position(|r| r.ruta == varuinkop)
+        } else {
+            hitta(tabell, konto, belopp)
+        };
+        match i {
+            Some(i) => {
+                ore[i] += belopp * tecken;
+                per_ruta[i].push(konto);
+            }
             None => utan_ruta.push((konto, belopp)),
         }
     }
@@ -288,14 +323,15 @@ fn summera(
     tabell
         .iter()
         .zip(kr)
-        .filter(|(_, kr)| *kr != 0)
-        .map(|(r, kr)| {
+        .zip(per_ruta)
+        .filter(|((_, kr), _)| *kr != 0)
+        .map(|((r, kr), konton)| {
             let (kod, kronor) = match r.kod {
                 Kod::Plus(kod) => (kod, kr),
                 Kod::Minus(kod) => (kod, -kr),
                 Kod::Bada(plus, minus) => (if kr > 0 { plus } else { minus }, kr),
             };
-            Ink2Post { ruta: r.ruta.into(), namn: r.namn.into(), kronor, kod: Some(kod) }
+            Ink2Post { ruta: r.ruta.into(), namn: r.namn.into(), kronor, kod: Some(kod), konton }
         })
         .collect()
 }
@@ -305,17 +341,18 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<Ink2Underlag> {
     let ub = tjanst::utgaende(db, ar).await?;
     let ror = tjanst::rorelser(db, ar.id, None, None, true).await?;
 
+    let varuinkop = crate::ink2_blankett::varuinkop(db, ar).await?;
     let mut utan_ruta = Vec::new();
     let tillgangar =
-        summera(TILLGANGAR, ub.range(..2000).map(|(k, o)| (*k, o.raw())), false, &mut utan_ruta);
+        summera(TILLGANGAR, ub.range(..2000).map(|(k, o)| (*k, o.raw())), false, "", &mut utan_ruta);
     // Innan året är avslutat ligger resultatet kvar på resultatkontona. Det hör till fritt eget kapital.
     let ej_overfort: i64 =
         tjanst::rorelser(db, ar.id, None, None, false).await?.range(3000..).map(|(_, o)| o.raw()).sum();
     let mut skulder: BTreeMap<u16, i64> = ub.range(2000..3000).map(|(k, o)| (*k, o.raw())).collect();
     *skulder.entry(kontoplan::ARETS_RESULTAT_AB).or_insert(0) += ej_overfort;
     let eget_kapital_och_skulder =
-        summera(EGET_KAPITAL_OCH_SKULDER, skulder.into_iter(), true, &mut utan_ruta);
-    let resultat = summera(RESULTAT, ror.range(3000..8990).map(|(k, o)| (*k, o.raw())), true, &mut utan_ruta);
+        summera(EGET_KAPITAL_OCH_SKULDER, skulder.into_iter(), true, "", &mut utan_ruta);
+    let resultat = summera(RESULTAT, ror.range(3000..8990).map(|(k, o)| (*k, o.raw())), true, &varuinkop, &mut utan_ruta);
 
     let summa = |fran: u16, till: u16| -> i64 { ror.range(fran..till).map(|(_, o)| o.raw()).sum() };
     let bokford_skatt_kr = kronor(summa(8900, 8990));

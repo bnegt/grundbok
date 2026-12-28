@@ -190,7 +190,7 @@ pub struct Genomgang {
     pub av: String,
 }
 
-fn uppgift(ar: &Rakenskapsar, nyckel: &str) -> Option<Value> {
+pub(crate) fn uppgift(ar: &Rakenskapsar, nyckel: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&ar.uppgifter).ok()?.get(nyckel).cloned()
 }
 
@@ -302,7 +302,7 @@ pub async fn spara_justeringar(
 ) -> Result<crate::ink2::Ink2Underlag> {
     krav_ab(db, ctx.id()).await?;
     for (punkt, kr) in belopp {
-        let kand = crate::ink2::JUSTERINGAR.iter().any(|(p, _, _)| p == punkt);
+        let kand = crate::ink2::JUSTERINGAR.iter().any(|(p, ..)| p == punkt);
         if !kand || punkt == crate::ink2::SKATT {
             return Err(Fel::regel(format!("Punkten {punkt} finns inte eller räknas ur bokföringen")));
         }

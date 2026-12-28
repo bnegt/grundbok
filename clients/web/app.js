@@ -1,5 +1,6 @@
 import { hamta, skicka, taBort } from "./api.js";
 import { bank } from "./bank.js";
+import { bokslut } from "./bokslut.js";
 import { el, falt, formular, lista } from "./dom.js";
 import { fakturor } from "./fakturor.js";
 import { foretaget } from "./foretag.js";
@@ -25,6 +26,7 @@ const SIDOR = {
   kunder: ["Kunder", kunder],
   inventarier: ["Inventarier", inventarier],
   rapporter: ["Rapporter", rapporter],
+  bokslut: ["Bokslut", bokslut],
   foretag: ["Företaget", foretaget],
 };
 

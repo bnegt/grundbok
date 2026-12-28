@@ -264,7 +264,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 ### Spara och underteckna årsbokslut
 
-1. Avsluta året med `arsavslut`. Det går från dagen efter bokslutsdagen. Är företaget momsregistrerat ska årets sista momsperiod vara bokförd, även om ingen moms finns.
+1. Avsluta året med `arsavslut`. Det går från dagen efter bokslutsdagen. Är företaget momsregistrerat ska årets sista momsperiod vara bokförd, även om ingen moms finns. Kommandot kan provköras, och svaret är `null` om året inte har något resultat.
 2. `uppratta_arsbokslut` sparar bokslutet som PDF med SHA-256. För enskild firma kan `upplysningar` (`u1`–`u4`) anges. Kan göras om tills ett exemplar är undertecknat.
 3. Skriv under, ladda upp exemplaret med `POST /receipts` och koppla det med `underteckna_arsbokslut`. Därefter är årets bokslut låst, och filen räknas som bilaga.
 
@@ -288,6 +288,8 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 | `allocation-funds` | Periodiseringsfonder per avsättningsår och när de senast ska återföras |
 | `review` | Punkterna att gå igenom, och den sparade genomgången |
 | `meeting-minutes/pdf` | Underlag till stämmoprotokoll. Det som inte är registrerat blir linjer att fylla i |
+
+Alla kommandon som bokför något här kan provköras.
 
 En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fonder på 2110 visar inte vilket år de är från och måste bevakas för hand.
 

@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "grundbok-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "grundbok-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "grundbok-migrate"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "grundbok-mod-lager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "grundbok-core",
  "serde",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "grundbok-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",

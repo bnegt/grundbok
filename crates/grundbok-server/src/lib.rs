@@ -56,7 +56,7 @@ use grundbok_core::paket;
 use grundbok_core::pdf;
 use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
-use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, ResultatRapport};
+use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, Period, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
@@ -236,6 +236,9 @@ pub struct SieQuery {
 #[derive(Debug, Deserialize)]
 pub struct RapportQuery {
     pub ar_id: Option<i64>,
+    /// Bara en del av året. Utan datum gäller hela året.
+    pub fran: Option<NaiveDate>,
+    pub tom: Option<NaiveDate>,
     /// Ta med förra räkenskapsåret
     #[serde(default)]
     pub jamfor: bool,
@@ -990,6 +993,8 @@ struct HuvudbokQuery {
     ar_id: Option<i64>,
     #[serde(alias = "account")]
     konto: Option<u16>,
+    fran: Option<NaiveDate>,
+    tom: Option<NaiveDate>,
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/vouchers", responses((status = 200)))]
@@ -1440,11 +1445,8 @@ async fn resultat_ep(
 ) -> ApiResult<Json<ResultatRapport>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(if q.jamfor {
-        rapporter::resultatrapport_jamford(&state.db, &ar).await?
-    } else {
-        rapporter::resultatrapport(&state.db, &ar).await?
-    }))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::resultatrapport_period(&state.db, &ar, period, q.jamfor).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/balance-sheet", responses((status = 200)))]
@@ -1456,11 +1458,8 @@ async fn balans_ep(
 ) -> ApiResult<Json<BalansRapport>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(if q.jamfor {
-        rapporter::balansrapport_jamford(&state.db, &ar).await?
-    } else {
-        rapporter::balansrapport(&state.db, &ar).await?
-    }))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::balansrapport_period(&state.db, &ar, period, q.jamfor).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/general-ledger", responses((status = 200)))]
@@ -1472,7 +1471,8 @@ async fn huvudbok_ep(
 ) -> ApiResult<Json<Vec<HuvudbokKonto>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto).await?))
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto, period).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal", responses((status = 200)))]

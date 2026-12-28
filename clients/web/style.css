@@ -116,3 +116,6 @@ input[type=color] { padding: .2rem; }
   .jamfor th:not(.tal) { grid-column: 1 / -1; padding-bottom: 0; }
   .jamfor thead td { display: none; }
 }
+
+.period { align-items: center; }
+.period input[type=date] { flex: none; }

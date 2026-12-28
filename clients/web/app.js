@@ -1,6 +1,7 @@
 import { hamta, skicka, taBort } from "./api.js";
 import { el, falt, formular, lista } from "./dom.js";
 import { fakturor } from "./fakturor.js";
+import { foretaget } from "./foretag.js";
 import { kunder } from "./kunder.js";
 import { oversikt } from "./oversikt.js";
 import { rapporter } from "./rapporter.js";
@@ -18,6 +19,7 @@ const SIDOR = {
   fakturor: ["Fakturor", fakturor],
   kunder: ["Kunder", kunder],
   rapporter: ["Rapporter", rapporter],
+  foretag: ["Företaget", foretaget],
 };
 
 function visa(...innehall) {
@@ -132,6 +134,11 @@ async function visaSida() {
       fraga: new URLSearchParams(fraga),
       adress: `#/${foretag.id}/${vald}`,
       farSkriva: foretag.ratter.some((r) => r === "skriv" || r === "admin"),
+      farAdministrera: foretag.ratter.includes("admin"),
+      bytNamn(namn) {
+        foretag.namn = namn;
+        app.querySelector("header option:checked").textContent = namn;
+      },
       gaTill,
     });
   } catch (e) {

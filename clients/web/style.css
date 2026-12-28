@@ -96,3 +96,4 @@ caption.konto { color: var(--text); font-weight: 600; }
 details { margin-top: 1.5rem; }
 summary { cursor: pointer; color: var(--accent); min-height: 2.5rem; padding: .35rem 0; }
 .rulla button { white-space: nowrap; }
+.obs { border-left: 4px solid var(--accent); background: var(--yta); padding: .6rem 1rem; }

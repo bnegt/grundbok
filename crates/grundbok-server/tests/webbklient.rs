@@ -223,7 +223,7 @@ async fn pa_en_server_kravs_tjanstetoken_for_den_forsta_anvandaren() {
 #[tokio::test]
 async fn sidan_har_strikt_csp_och_uppladdad_html_visas_inte() {
     let s = Server::ny(true).await;
-    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/oversikt.js", "/webb/verifikationer.js", "/webb/underlag.js", "/webb/fakturor.js", "/webb/kunder.js", "/webb/rapporter.js", "/webb/granskning.js", "/webb/style.css"] {
+    for adress in ["/", "/webb/app.js", "/webb/api.js", "/webb/dom.js", "/webb/oversikt.js", "/webb/verifikationer.js", "/webb/underlag.js", "/webb/fakturor.js", "/webb/kunder.js", "/webb/foretag.js", "/webb/rapporter.js", "/webb/granskning.js", "/webb/style.css"] {
         let svar = s.hamta(adress, "").await;
         assert_eq!(svar.status, StatusCode::OK, "{adress}");
         let csp = svar.huvuden[header::CONTENT_SECURITY_POLICY].to_str().unwrap();

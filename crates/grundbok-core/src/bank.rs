@@ -167,11 +167,12 @@ pub async fn spara_valda_bankrader(
 
     let mut tx = db.begin_handelse(ctx, "importera_bank").await?;
     let imp_res = sqlx::query(
-        "INSERT INTO bankimport (foretag_id, fil, filnamn, konto_id, klar, inklistrad, skapad_av_id) \
-         VALUES (?, ?, ?, ?, 1, ?, ?)",
+        "INSERT INTO bankimport (foretag_id, fil, fil_sha256, filnamn, konto_id, klar, inklistrad, skapad_av_id) \
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(ctx.id())
     .bind(&sparad.rel_path)
+    .bind(&sparad.sha256)
     .bind(filnamn)
     .bind(i64::from(konto))
     .bind(i64::from(inklistrad))

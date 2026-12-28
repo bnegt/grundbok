@@ -11,8 +11,11 @@ use zip::ZipWriter;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
+use crate::faktura::{self, Faktura, FakturaRad, Kund};
 use crate::filstore::FileStore;
 use crate::foretag::{hamta_foretag, Rakenskapsar};
+use crate::mall;
+use crate::pdf;
 use crate::sie;
 use crate::types::{Fel, Result};
 
@@ -74,8 +77,8 @@ async fn bokforingsfiler(db: &Db, foretag_id: i64) -> Result<Vec<Bokforingsfil>>
          UNION ALL SELECT 'fil', id, fil, namn, sha256 FROM fil WHERE foretag_id = ?1 \
          UNION ALL SELECT 'faktura', id, pdf, 'Faktura ' || COALESCE(nummer, ''), pdf_sha256 FROM faktura \
              WHERE foretag_id = ?1 AND pdf <> '' \
-         UNION ALL SELECT 'bankimport', id, fil, filnamn, '' FROM bankimport WHERE foretag_id = ?1 AND fil <> '' \
-         UNION ALL SELECT 'dokument', id, pdf, slag || ' ' || COALESCE(nummer, ''), '' FROM dokument \
+         UNION ALL SELECT 'bankimport', id, fil, filnamn, fil_sha256 FROM bankimport WHERE foretag_id = ?1 AND fil <> '' \
+         UNION ALL SELECT 'dokument', id, pdf, slag || ' ' || COALESCE(nummer, ''), pdf_sha256 FROM dokument \
              WHERE foretag_id = ?1 AND pdf <> '' \
          UNION ALL SELECT 'arsbokslut', id, pdf, slag, pdf_sha256 FROM arsbokslut WHERE foretag_id = ?1 \
          ORDER BY slag, id",
@@ -157,6 +160,38 @@ pub async fn exportera_paket(db: &Db, store: &FileStore, ctx: &ForetagCtx, tilla
                 zip.write_all(&bytes)?;
             }
         }
+        // Utfärdade fakturor utan sparad original-PDF på disk genereras ur den låsta ögonblicksbilden
+        let fakturor: Vec<Faktura> = sqlx::query_as(
+            "SELECT * FROM faktura WHERE foretag_id = ? AND nummer IS NOT NULL AND pdf = '' ORDER BY nummer",
+        )
+        .bind(ctx.id())
+        .fetch_all(db.pool())
+        .await?;
+        for f in fakturor {
+            let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
+                .bind(f.kund_id)
+                .fetch_one(db.pool())
+                .await?;
+            let rader: Vec<FakturaRad> = sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
+                .bind(f.id)
+                .fetch_all(db.pool())
+                .await?;
+            let (f_vid, k_vid) = faktura::uppgifter_vid_utfardandet(foretag.clone(), kund, f.kopia.as_deref());
+            let utseende = mall::utseende(db, store, ctx.id(), "faktura", f.nummer, f.kopia.as_deref()).await?;
+            let bytes = pdf::faktura_pdf(&f_vid, &k_vid, &f, &rader, &utseende)?;
+            let nr = f.nummer.unwrap_or(f.id);
+            let namn = format!("fakturor/faktura_{nr}.pdf");
+            zip.start_file(&namn, opts)
+                .map_err(|e| Fel::regel(format!("ZIP-fel: {e}")))?;
+            zip.write_all(&bytes)?;
+            manifest_filer.push(serde_json::json!({
+                "fil": namn,
+                "sha256": FileStore::sha256_hex(&bytes),
+                "slag": "faktura",
+                "id": f.id,
+            }));
+        }
+
         if !trasiga.is_empty() && !tillat_trasiga {
             return Err(ofullstandigt(&trasiga));
         }

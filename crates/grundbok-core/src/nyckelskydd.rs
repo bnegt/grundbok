@@ -14,6 +14,7 @@
 //! Den som inte har sparat någon AI-nyckel påverkas alltså inte av att filen inte går att skapa.
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -266,22 +267,13 @@ fn spara_nyckelfil(sokvag: &Path, nyckel: &[u8; NYCKEL_LANGD]) -> Result<()> {
     #[cfg(not(windows))]
     let att_skriva = nyckel.to_vec();
 
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut fil = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(sokvag)?;
-        fil.write_all(&att_skriva)?;
-        fil.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(sokvag, &att_skriva)?;
-    }
+    // Skrivs färdig vid sidan av, så att en annan process aldrig läser en halv nyckel.
+    // Finns filen redan ligger den kvar orörd och felet blir AlreadyExists.
+    let katalog = sokvag.parent().filter(|k| !k.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut ny = tempfile::NamedTempFile::new_in(katalog)?;
+    ny.write_all(&att_skriva)?;
+    ny.as_file().sync_all()?;
+    ny.persist_noclobber(sokvag).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -449,5 +441,21 @@ mod tests {
         let fel = Nyckelskydd::fran_fil(&trasig).kryptera(1, "claude", "sk-prov").unwrap_err().to_string();
         assert!(fel.contains(&trasig.display().to_string()), "{fel}");
         assert_eq!(std::fs::read(&trasig).unwrap(), b"kort", "en trasig nyckelfil får inte skrivas över");
+    }
+
+    #[test]
+    fn samtidiga_starter_far_samma_nyckel() {
+        for _ in 0..20 {
+            let tmp = tempfile::tempdir().unwrap();
+            let fil = tmp.path().join("ai.key");
+            let tradar: Vec<_> = (0..8)
+                .map(|_| {
+                    let skydd = Nyckelskydd::fran_fil(&fil);
+                    std::thread::spawn(move || skydd.huvudnyckel(true).unwrap())
+                })
+                .collect();
+            let nycklar: Vec<Nyckel> = tradar.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(nycklar.windows(2).all(|n| n[0] == n[1]));
+        }
     }
 }

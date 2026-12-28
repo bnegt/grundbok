@@ -212,6 +212,13 @@ pub struct ArQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AvskrivningQuery {
+    pub ar_id: Option<i64>,
+    /// Månader som en enskild firma har drivits under sitt första år. Räkenskapsårets längd om inget anges.
+    pub manader: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MomsQuery {
     pub fran: String,
     pub tom: String,
@@ -1564,18 +1571,21 @@ async fn avskrivning_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<AvskrivningQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let f = foretag::hamta_foretag(&state.db, ctx.id()).await?;
-    if f.bolagsform().juridisk() {
-        let p = planenlig::berakna(&state.db, &ar).await?;
-        Ok(Json(serde_json::to_value(p).map_err(Fel::Json)?))
+    let mut svar = if f.bolagsform().juridisk() {
+        serde_json::to_value(planenlig::berakna(&state.db, &ar).await?)
     } else {
-        let ef = inventarier::berakna(&state.db, &ar, 12).await?;
-        Ok(Json(serde_json::to_value(ef).map_err(Fel::Json)?))
+        let manader = q.manader.map_or_else(|| planenlig::manader_i_ar(&ar), Ok)?;
+        serde_json::to_value(inventarier::berakna(&state.db, &ar, manader).await?)
     }
+    .map_err(Fel::Json)?;
+    let mut conn = state.db.pool().acquire().await.map_err(Fel::Databas)?;
+    svar["verifikation_id"] = serde_json::json!(inventarier::arets_avskrivning(&mut conn, ar.id).await?);
+    Ok(Json(svar))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/ledger/{kind}", responses((status = 200)))]

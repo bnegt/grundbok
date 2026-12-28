@@ -228,7 +228,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/reports/general-ledger?konto=...` | Huvudbok för alla konton eller ett |
 | `GET /api/v1/companies/{id}/reports/vat?fran=...&tom=...` | Momsrutor enligt Skatteverket |
 | `GET /api/v1/companies/{id}/reports/sie4` | Exportera SIE 4E |
-| `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig) |
+| `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig). `verifikation_id` är årets avskrivning om den är bokförd. `manader` anger hur länge en enskild firma har drivits under det första året, annars används räkenskapsårets längd |
 | `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
@@ -316,7 +316,9 @@ En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fon
 | `uppdatera_inventarie` | Ändrar `namn`, `anteckning` eller `anvandningstid` (år). Bokförda avskrivningar ändras inte |
 | `ta_bort_inventarie` | Tar bort ett inventarie som lagts in av misstag. Nekas om det ingår i en bokförd avskrivning |
 | `valj_utan_avskrivning` | Med `utan: true` avstår en enskild firma från årets avskrivning, och årsavslutet kräver den inte |
-| `angra_avskrivning` | Vänder årets avskrivning på årets sista dag, så att den kan bokföras om med en annan metod |
+| `bokfor_avskrivning_ef` | Årets avskrivning i en enskild firma. `metod` är `huvud`, `alternativ` eller `full`. `manader` gäller bara det första året. Kan provköras |
+| `bokfor_avskrivning_planenlig` | Årets avskrivning i HB, KB och AB, med eller utan `med_overavskrivning`. Kan provköras |
+| `angra_avskrivning` | Vänder årets avskrivning på årets sista dag, så att den kan bokföras om med en annan metod. Kan provköras |
 | `avyttra_inventarie` | `slag` är `sald` (med `ersattning_ore` utan moms och `moms_ore`) eller `utrangerad`. `betalkonto` är 1930 om inget anges. Kan provköras |
 | `angra_avyttring` | Vänder verifikationen, om det finns någon, och tar tillbaka inventariet |
 

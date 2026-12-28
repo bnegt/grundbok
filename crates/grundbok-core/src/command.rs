@@ -763,11 +763,11 @@ impl Command {
             CommandSpec { command: "uppdatera_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra namn, anteckning eller användningstid på ett inventarie" },
             CommandSpec { command: "ta_bort_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett inventarie som inte ingår i en bokförd avskrivning" },
             CommandSpec { command: "valj_utan_avskrivning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj om en enskild firma ska avstå från årets avskrivning" },
-            CommandSpec { command: "angra_avskrivning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Bokför avskrivningen igen."), beskrivning: "Vänd årets avskrivning, så att den kan bokföras om" },
+            CommandSpec { command: "angra_avskrivning", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför avskrivningen igen."), beskrivning: "Vänd årets avskrivning, så att den kan bokföras om" },
             CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
             CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avyttringen är redan vänd i bokföringen. Registrera den igen i stället."), beskrivning: "Ångra en registrerad försäljning eller utrangering" },
-            CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
-            CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
+            CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
+            CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
             CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett avslutat räkenskapsår kan inte öppnas igen."), beskrivning: "Avsluta och stäng räkenskapsår" },
             CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Årsbokslutet är räkenskapsinformation och måste bevaras."), beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
             CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett undertecknat årsbokslut är låst."), beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
@@ -1251,7 +1251,8 @@ async fn kor(
             serde_json::to_value(inventarier::valj_utan_avskrivning(db, ctx, ar_id, utan).await?)?
         }
         Command::AngraAvskrivning { ar_id } => {
-            serde_json::to_value(inventarier::angra_avskrivning(db, ctx, ar_id).await?)?
+            let ver = inventarier::angra_avskrivning(db, ctx, ar_id).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::AvyttraInventarie { inventarie_id, avyttring } => {
             if dry_run {
@@ -1266,11 +1267,13 @@ async fn kor(
         }
         Command::BokforAvskrivningEf { ar_id, metod, manader } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader).await?)?
+            let ver = inventarier::bokfor_avskrivning(db, ctx, &ar, &metod, manader).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::BokforAvskrivningPlanenlig { ar_id, med_overavskrivning } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(planenlig::bokfor_ar(db, ctx, &ar, med_overavskrivning).await?)?
+            let ver = planenlig::bokfor_ar(db, ctx, &ar, med_overavskrivning).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::Arsavslut { ar_id } => {
             serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
@@ -1495,6 +1498,13 @@ async fn verifikationssvar(
     }
     let konton = foretag::alla_konton(db, ctx.id()).await?;
     Ok(serde_json::to_value(ProvkorResultat::fran(datum, ver, &konton))?)
+}
+
+/// Som [`verifikationssvar`], när motorn själv har valt datumet.
+async fn versvar(db: &Db, ctx: &ForetagCtx, ver: VerifikationMedRader, dry_run: bool) -> Result<Value> {
+    let datum = NaiveDate::parse_from_str(&ver.verifikation.datum, "%Y-%m-%d")
+        .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+    verifikationssvar(db, ctx, ver, datum, dry_run).await
 }
 
 /// Meddelar modulerna och ger fakturan. Vid en provkörning ges i stället fakturan, summorna och hur den bokförs.

@@ -2538,3 +2538,53 @@ async fn en_sparad_pdf_visas_som_originalet() {
     store.write_atomic("bokforing/faktura/1.pdf", b"%PDF-1.4 manipulerad").unwrap();
     assert_eq!(hamta(fakturan).await.0, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn avskrivningen_kan_provkoras_bokforas_och_angras() {
+    let (app, fid, token, _dir) = test_app().await;
+    let anropa = |metod: &'static str, adress: String, kropp: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let anrop = Request::builder()
+                .method(metod)
+                .uri(format!("/api/v1/companies/{fid}/{adress}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Actor-Id", "1")
+                .body(if kropp.is_null() { Body::empty() } else { Body::from(kropp.to_string()) })
+                .unwrap();
+            let svar = app.oneshot(anrop).await.unwrap();
+            let status = svar.status();
+            let data = axum::body::to_bytes(svar.into_body(), 1024 * 1024).await.unwrap();
+            assert!(status.is_success(), "{adress}: {}", String::from_utf8_lossy(&data));
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap()
+        }
+    };
+    let kor = |adress: &'static str, kommando: &'static str, uppgifter: serde_json::Value| {
+        anropa("POST", adress.into(), serde_json::json!({ "command": kommando, "payload": uppgifter }))
+    };
+    kor("commands", "bokfor_verifikation", serde_json::json!({
+        "datum": "2025-01-02", "text": "Maskin", "motpart": "Maskinhandlaren", "kalla": "manuell",
+        "rader": [{ "konto": 1220, "ore": 10_000_000 }, { "konto": 1930, "ore": -10_000_000 }]
+    }))
+    .await;
+    kor("commands", "skapa_inventarie", serde_json::json!({
+        "namn": "Maskin", "konto": 1220, "anskaffad": "2025-01-02", "anskaffning_ore": 10_000_000
+    }))
+    .await;
+    let lage = || anropa("GET", "depreciation".into(), serde_json::Value::Null);
+    let ar_id = anropa("GET", "fiscal-years".into(), serde_json::Value::Null).await[0]["id"].clone();
+    let uppgifter = || serde_json::json!({ "ar_id": ar_id, "metod": "huvud" });
+
+    assert!(lage().await["verifikation_id"].is_null());
+    let prov = kor("commands?dry_run=true", "bokfor_avskrivning_ef", uppgifter()).await;
+    assert_eq!((&prov["result"]["datum"], &prov["result"]["omslutning"]), (&serde_json::json!("2025-12-31"), &serde_json::json!(3_000_000)));
+    assert!(lage().await["verifikation_id"].is_null(), "provkörningen sparade");
+
+    let ver = kor("commands", "bokfor_avskrivning_ef", uppgifter()).await;
+    assert_eq!(lage().await["verifikation_id"], ver["result"]["verifikation"]["id"]);
+    kor("commands?dry_run=true", "angra_avskrivning", serde_json::json!({ "ar_id": ar_id })).await;
+    assert!(!lage().await["verifikation_id"].is_null(), "provkörningen ångrade");
+    kor("commands", "angra_avskrivning", serde_json::json!({ "ar_id": ar_id })).await;
+    assert!(lage().await["verifikation_id"].is_null());
+}

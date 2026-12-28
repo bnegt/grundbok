@@ -2165,7 +2165,8 @@ pub struct BankImportReq {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct BankGranskaReq {
-    /// `"csv"` eller `"klistrad"`.
+    /// `"csv"` eller `"klistrad"` (standard `"klistrad"`).
+    #[serde(default = "default_klistrad")]
     pub format: String,
     #[serde(default = "default_bankkonto")]
     pub konto: u16,

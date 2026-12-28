@@ -71,7 +71,10 @@ fn tolka_datum(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, format).ok().filter(|d| (1990..2100).contains(&d.year()))
 }
 
-fn poster(innehall: &str, avgransare: u8) -> Vec<(usize, csv::Result<csv::StringRecord>)> {
+/// Posterna i en CSV-fil med radnumret där de börjar.
+type Poster = Vec<(usize, csv::Result<csv::StringRecord>)>;
+
+fn poster(innehall: &str, avgransare: u8) -> Poster {
     let mut lasare = csv::ReaderBuilder::new()
         .delimiter(avgransare)
         .flexible(true)
@@ -155,7 +158,7 @@ pub fn las_klistrad(text: &str) -> Tolkning {
     ut
 }
 
-const AVGRANSARE: [u8; 4] = [b';', b'\t', b',', b'|'];
+const AVGRANSARE: [u8; 4] = *b";\t,|";
 
 /// Ett belopp med ören eller tecken, till skillnad från ett kontonummer eller en referens.
 fn ar_belopp(s: &str) -> bool {
@@ -298,7 +301,7 @@ fn mallnyckel(rubriker: &[String]) -> Option<String> {
     (bokstaver && !nyckel.chars().any(|c| c.is_ascii_digit())).then_some(nyckel)
 }
 
-fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Vec<(usize, csv::Result<csv::StringRecord>)>)> {
+fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
     let avgransare = g.avgransare.unwrap_or_else(|| gissa_avgransare(g.innehall));
     let alla = poster(g.innehall, avgransare);
     let forsta = alla.iter().position(|(_, p)| p.as_ref().is_ok_and(ar_datarad));

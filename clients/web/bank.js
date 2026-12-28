@@ -168,7 +168,7 @@ async function importerna({ foretag, adress, farSkriva, gaTill }) {
         farSkriva && el("th", { scope: "col" }, "Ångra"))),
       el("tbody", {}, alla.map((i) => el("tr", {}, el("td", { class: "datum" }, i.skapad.slice(0, 10)),
         el("td", {}, i.inklistrad ? "Inklistrad text" : i.filnamn), el("td", {}, i.konto_id),
-        el("td", {}, i.fran ? `${i.fran} till ${i.tom}` : ""), el("td", { class: "tal" }, i.antal_nya),
+        el("td", { class: "datum" }, i.fran ? `${i.fran} till ${i.tom}` : ""), el("td", { class: "tal" }, i.antal_nya),
         el("td", { class: "tal" }, i.antal_bokforda),
         farSkriva && el("td", {}, i.kan_angras ? angra(i) : "Har bokförda rader")))))),
   ];

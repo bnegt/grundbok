@@ -95,7 +95,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
             "companies" => foretaget(1),
             "vouchers" => ver.clone(),
             "proposals" => json!({"motivering": "m", "verifikation": ver}),
-            "import" => json!({"format": "klistrad", "innehall": "x", "konto": 1930}),
+            "import" | "preview" => json!({"format": "klistrad", "innehall": "x", "konto": 1930}),
             "webhooks" => json!({"url": "https://example.se/krok"}),
             "modules" => json!({"namn": "m"}),
             _ => json!({}),

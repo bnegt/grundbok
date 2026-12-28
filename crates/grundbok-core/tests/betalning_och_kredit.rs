@@ -5,14 +5,17 @@ mod common;
 use common::andra;
 use chrono::NaiveDate;
 use grundbok_core::bank;
+use grundbok_core::command::{execute, Command};
 use grundbok_core::betalning::{betala_kundfaktura, betala_leverantorsfaktura};
 use grundbok_core::faktura::{self, Faktura, NyFakturaRad};
 use grundbok_core::foretag::{self, NyttForetag};
+use grundbok_core::modul::ModulRegistry;
 use grundbok_core::moms;
 use grundbok_core::reskontra;
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
 use grundbok_core::underlag;
 use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod, Ore};
+use serde_json::{json, Value};
 
 struct Miljo {
     db: Db,
@@ -615,5 +618,59 @@ async fn leverantorsreskontra_per_bokslutsdagen_ar_samma_fore_och_efter_boksluts
     for dag in [d(12, 31), januari(31)] {
         let avstamning = reskontra::avstamning(&m.db, m.ctx.id(), dag).await.unwrap();
         assert!(avstamning.iter().all(|a| a.skillnad.is_zero()), "{dag}");
+    }
+}
+
+/// Provkör, kör på riktigt och kräver samma kontorader. Ger svaren från båda.
+async fn prova_och_kor(m: &Miljo, kommando: &str, uppgifter: Value) -> (Value, Value) {
+    let kor = async |prov| {
+        let cmd: Command =
+            serde_json::from_value(json!({ "command": kommando, "payload": uppgifter.clone() })).unwrap();
+        execute(&m.db, &ModulRegistry::new(), &m.ctx, cmd, prov).await.unwrap_or_else(|e| panic!("{kommando}: {e}"))
+    };
+    let handelser = "SELECT (SELECT COUNT(*) FROM handelse) + (SELECT COUNT(*) FROM verifikation)";
+    let antal = async || -> i64 { sqlx::query_scalar(handelser).fetch_one(m.db.pool()).await.unwrap() };
+    let fore = antal().await;
+    let prov = kor(true).await;
+    assert_eq!(prov.handelse_id, None);
+    assert_eq!(antal().await, fore, "provkörningen av {kommando} sparade något");
+    let riktigt = kor(false).await.result;
+    let (rader,): (String,) = sqlx::query_as(
+        "SELECT GROUP_CONCAT(konto_id || ':' || ore) FROM (SELECT * FROM verifikationrad \
+         WHERE verifikation_id = (SELECT MAX(id) FROM verifikation) ORDER BY id)",
+    )
+    .fetch_one(m.db.pool())
+    .await
+    .unwrap();
+    let ver = if prov.result.get("faktura").is_some() { &prov.result["verifikation"] } else { &prov.result };
+    if !ver.is_null() {
+        let provade: Vec<String> =
+            ver["rader"].as_array().unwrap().iter().map(|r| format!("{}:{}", r["konto"], r["ore"])).collect();
+        assert_eq!(provade.join(","), rader, "{kommando}");
+        assert!(ver["rader"][0]["kontonamn"].as_str().is_some_and(|n| !n.is_empty()));
+    }
+    (prov.result, riktigt)
+}
+
+#[tokio::test]
+async fn provkorning_av_fakturor_visar_det_som_sedan_bokfors() {
+    for metod in [Metod::Faktura, Metod::Kontant] {
+        let m = miljo(metod).await;
+        let kund = faktura::skapa_kund(&m.db, &m.ctx, "Kund AB", "", "", "").await.unwrap();
+        let u = faktura::skapa_utkast(&m.db, &m.ctx, kund.id, 30, &[rad(100_000, 25), rad(10_000, 6)]).await.unwrap();
+
+        let (prov, f) = prova_och_kor(&m, "utfarda_faktura", json!({ "faktura_id": u.id, "datum": "2025-04-01" })).await;
+        assert_eq!(prov["faktura"]["nummer"], f["nummer"], "provkörningen får inte förbruka numret");
+        assert_eq!(prov["faktura"]["forfallodatum"], json!("2025-05-01"));
+        assert_eq!(prov["summor"]["total"], json!(135_600));
+        assert_eq!(prov["verifikation"].is_null(), metod == Metod::Kontant);
+
+        let betalning = json!({ "faktura_id": u.id, "datum": "2025-04-10", "belopp": 35_600, "bankkonto": 1930 });
+        prova_och_kor(&m, "betala_kundfaktura", betalning).await;
+        let kredit = [rad(20_000, 25)];
+        let kredit = json!({ "faktura_id": u.id, "datum": "2025-04-11", "rader": kredit });
+        let (prov, k) = prova_och_kor(&m, "kreditera_faktura", kredit).await;
+        assert_eq!(prov["faktura"]["nummer"], k["nummer"]);
+        assert_eq!(prov["summor"]["total"], json!(-25_000));
     }
 }

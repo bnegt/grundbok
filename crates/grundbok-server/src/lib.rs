@@ -1490,8 +1490,16 @@ async fn reskontra_avstamning_ep(
 #[derive(Serialize)]
 struct FakturaDetalj {
     faktura: Faktura,
-    rader: Vec<FakturaRad>,
+    rader: Vec<RadMedNetto>,
     summor: FakturaSummor,
+}
+
+#[derive(Serialize)]
+struct RadMedNetto {
+    #[serde(flatten)]
+    rad: FakturaRad,
+    /// Radens belopp utan moms
+    netto_ore: Ore,
 }
 
 #[derive(Serialize)]
@@ -1609,6 +1617,7 @@ async fn hamta_faktura_ep(
             .await
             .map_err(Fel::Databas)?;
     let summor = faktura::fakturasummor(&rader);
+    let rader = rader.into_iter().map(|rad| RadMedNetto { netto_ore: rad.netto(), rad }).collect();
     Ok(Json(FakturaDetalj { faktura, rader, summor }))
 }
 

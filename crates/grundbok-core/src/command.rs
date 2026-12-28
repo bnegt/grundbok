@@ -19,7 +19,7 @@ use crate::bokslut;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::dokument;
-use crate::faktura::{self, FakturaRad, NyFakturaRad};
+use crate::faktura::{self, NyFakturaRad};
 use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
 use crate::handelselogg::{self, Forsok};
@@ -29,7 +29,7 @@ use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
 use crate::moms;
 use crate::planenlig;
 use crate::sie;
-use crate::tjanst::{self, NyRad, NyVerifikation};
+use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader};
 use crate::types::{Fel, Ore, Result};
 use crate::underlag;
 use crate::webhooks;
@@ -139,6 +139,8 @@ pub enum Command {
         #[serde(default = "default_villkor")]
         betalningsvillkor: i64,
         rader: Vec<NyFakturaRad>,
+        #[serde(flatten)]
+        texter: faktura::Fakturatexter,
     },
     UppdateraFakturaUtkast {
         faktura_id: i64,
@@ -584,11 +586,11 @@ impl Command {
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
             CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
-            CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
-            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En kreditfaktura är bokförd. Utfärda en ny faktura i stället."), beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
-            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
-            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
-            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("En kreditfaktura är bokförd. Utfärda en ny faktura i stället."), beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
+            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
+            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa och numrera offert eller följesedel" },
             CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
             CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
@@ -689,7 +691,7 @@ pub async fn execute_med_filer(
         return Err(Fel::regel(format!("Provkörning stöds inte för {cmd_name}")));
     }
     // Allt kommandot sparar hör till samma rad i händelseloggen
-    let ctx = &ctx.for_kommando(cmd_name.as_str());
+    let ctx = &if dry_run { ctx.for_prov(cmd_name.as_str()) } else { ctx.for_kommando(cmd_name.as_str()) };
     match kor(db, store, moduler, ctx, cmd, dry_run).await {
         Ok(result) => Ok(CommandResponse { command: cmd_name, dry_run, handelse_id: ctx.handelse_id(), result }),
         Err(fel) => {
@@ -880,8 +882,9 @@ async fn kor(
         Command::UppdateraKund { kund_id, andring } => {
             serde_json::to_value(faktura::uppdatera_kund(db, ctx, kund_id, &andring).await?)?
         }
-        Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader } => {
-            serde_json::to_value(faktura::skapa_utkast(db, ctx, kund_id, betalningsvillkor, &rader).await?)?
+        Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader, texter } => {
+            let f = faktura::skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, &rader, &texter).await?;
+            serde_json::to_value(f)?
         }
         Command::UppdateraFakturaUtkast { faktura_id, andring } => {
             serde_json::to_value(faktura::uppdatera_utkast(db, ctx, faktura_id, &andring).await?)?
@@ -891,70 +894,16 @@ async fn kor(
             json!({ "borttagen": faktura_id })
         }
         Command::UtfardaFaktura { faktura_id, datum } => {
-            let f = faktura::utfarda(db, ctx, faktura_id, datum).await?;
-            let rader: Vec<FakturaRad> =
-                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
-                    .bind(f.id)
-                    .fetch_all(db.pool())
-                    .await?;
-            moduler
-                .publicera(
-                    db,
-                    ctx,
-                    &DomanHandelse::FakturaUtfardad {
-                        faktura_id: f.id,
-                        nummer: f.nummer.unwrap_or(0),
-                        kredit: f.krediterar_id.is_some(),
-                        rader: rader
-                            .into_iter()
-                            .map(|r| HandelseArtikelRad {
-                                extern_artikel_ref: r.extern_artikel_ref,
-                                stock_location: r.stock_location,
-                                antal_tusendelar: r.antal_tusendelar,
-                            })
-                            .collect(),
-                    },
-                )
-                .await;
-            serde_json::to_value(f)?
+            let u = faktura::utfarda_med_verifikation(db, ctx, faktura_id, datum).await?;
+            fakturasvar(db, ctx, moduler, u, datum, dry_run).await?
         }
         Command::KrediteraFaktura { faktura_id, datum, rader, meddelande } => {
-            let f = faktura::kreditera(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande).await?;
-            let frader: Vec<FakturaRad> =
-                sqlx::query_as("SELECT * FROM fakturarad WHERE faktura_id = ? ORDER BY id")
-                    .bind(f.id)
-                    .fetch_all(db.pool())
-                    .await?;
-            moduler
-                .publicera(
-                    db,
-                    ctx,
-                    &DomanHandelse::FakturaUtfardad {
-                        faktura_id: f.id,
-                        nummer: f.nummer.unwrap_or(0),
-                        kredit: true,
-                        rader: frader
-                            .into_iter()
-                            .map(|r| HandelseArtikelRad {
-                                extern_artikel_ref: r.extern_artikel_ref,
-                                stock_location: r.stock_location,
-                                antal_tusendelar: r.antal_tusendelar,
-                            })
-                            .collect(),
-                    },
-                )
-                .await;
-            serde_json::to_value(f)?
+            let u =
+                faktura::kreditera_med_verifikation(db, ctx, faktura_id, datum, rader.as_deref(), &meddelande).await?;
+            fakturasvar(db, ctx, moduler, u, datum, dry_run).await?
         }
-        Command::BetalaKundfaktura {
-            faktura_id,
-            datum,
-            belopp,
-            bankkonto,
-            bankrad_id,
-            slutbetalning,
-        } => serde_json::to_value(
-            betalning::betala_kundfaktura(
+        Command::BetalaKundfaktura { faktura_id, datum, belopp, bankkonto, bankrad_id, slutbetalning } => {
+            let ver = betalning::betala_kundfaktura(
                 db,
                 ctx,
                 faktura_id,
@@ -964,16 +913,13 @@ async fn kor(
                 bankrad_id,
                 slutbetalning,
             )
-            .await?,
-        )?,
-        Command::BokforKundforlust {
-            faktura_id,
-            datum,
-            belopp,
-            anledning,
-        } => serde_json::to_value(
-            betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning).await?,
-        )?,
+            .await?;
+            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+        }
+        Command::BokforKundforlust { faktura_id, datum, belopp, anledning } => {
+            let ver = betalning::bokfor_kundforlust(db, ctx, faktura_id, datum, belopp, &anledning).await?;
+            verifikationssvar(db, ctx, ver, datum, dry_run).await?
+        }
         Command::BetalaLeverantorsfaktura {
             underlag_id,
             datum,
@@ -1001,8 +947,7 @@ async fn kor(
                     return Err(Fel::regel(format!("Okänt betalsätt: {annat}. Välj foretag eller privat.")));
                 }
             };
-            serde_json::to_value(
-            betalning::betala_leverantorsfaktura_fran(
+            let ver = betalning::betala_leverantorsfaktura_fran(
                 db,
                 ctx,
                 underlag_id,
@@ -1012,8 +957,8 @@ async fn kor(
                 slutbetalning,
                 kostnadskonto,
             )
-            .await?,
-        )?
+            .await?;
+            verifikationssvar(db, ctx, ver, datum, dry_run).await?
         }
         Command::SkapaDokument { slag, kund_id, datum, giltig_dagar, rader } => {
             let dok = dokument::skapa_och_numrera(db, ctx, &slag, kund_id, datum, giltig_dagar, &rader).await?;
@@ -1257,4 +1202,54 @@ async fn kor(
     };
 
     Ok(result)
+}
+
+/// Den bokförda verifikationen, eller vid en provkörning hur den skulle bli.
+async fn verifikationssvar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ver: VerifikationMedRader,
+    datum: NaiveDate,
+    dry_run: bool,
+) -> Result<Value> {
+    if !dry_run {
+        return Ok(serde_json::to_value(ver)?);
+    }
+    let konton = foretag::alla_konton(db, ctx.id()).await?;
+    Ok(serde_json::to_value(ProvkorResultat::fran(datum, ver, &konton))?)
+}
+
+/// Meddelar modulerna och ger fakturan. Vid en provkörning ges i stället fakturan, summorna och hur den bokförs.
+async fn fakturasvar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    moduler: &ModulRegistry,
+    u: faktura::Utfardad,
+    datum: NaiveDate,
+    dry_run: bool,
+) -> Result<Value> {
+    if dry_run {
+        let summor = faktura::fakturasummor(&u.rader);
+        let verifikation = match u.verifikation {
+            Some(ver) => Some(verifikationssvar(db, ctx, ver, datum, true).await?),
+            None => None,
+        };
+        return Ok(json!({ "faktura": u.faktura, "rader": u.rader, "summor": summor, "verifikation": verifikation }));
+    }
+    let handelse = DomanHandelse::FakturaUtfardad {
+        faktura_id: u.faktura.id,
+        nummer: u.faktura.nummer.unwrap_or(0),
+        kredit: u.faktura.krediterar_id.is_some(),
+        rader: u
+            .rader
+            .into_iter()
+            .map(|r| HandelseArtikelRad {
+                extern_artikel_ref: r.extern_artikel_ref,
+                stock_location: r.stock_location,
+                antal_tusendelar: r.antal_tusendelar,
+            })
+            .collect(),
+    };
+    moduler.publicera(db, ctx, &handelse).await;
+    Ok(serde_json::to_value(u.faktura)?)
 }

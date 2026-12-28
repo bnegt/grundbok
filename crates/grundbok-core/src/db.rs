@@ -254,7 +254,11 @@ impl<'a> SkrivTx<'a> {
         self.handelse_id
     }
 
+    /// Sparar ändringarna. Vid en provkörning rullas de tillbaka.
     pub async fn commit(mut self) -> Result<()> {
+        if self.kommando.as_ref().is_some_and(|k| k.prov) {
+            return self.rollback().await;
+        }
         sqlx::query("DELETE FROM pagaende_handelse").execute(&mut *self.tx).await?;
         self.tx.commit().await?;
         if let Some(k) = self.kommando {

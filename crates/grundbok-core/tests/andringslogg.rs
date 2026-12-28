@@ -73,6 +73,7 @@ impl Miljo {
             serde_json::from_value(json!({ "command": kommando, "payload": uppgifter }))
                 .unwrap_or_else(|e| panic!("{kommando}: {e}"))
         };
+        let innan = self.innehall().await;
         let fore = self.loggrader().await;
         let handelser = self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await;
         if Command::katalog().iter().any(|k| k.command == kommando && k.stoder_dry_run) {
@@ -81,8 +82,8 @@ impl Miljo {
                 .unwrap_or_else(|e| panic!("provkörning av {kommando}: {e}"));
             assert_eq!(self.loggrader().await, fore, "provkörning av {kommando} loggade");
             assert_eq!(self.tal("SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await, handelser, "provkörning av {kommando} gav en händelse");
+            assert_eq!(innan, self.innehall().await, "provkörning av {kommando} ändrade något");
         }
-        let innan = self.innehall().await;
         let svar = execute_med_filer(&self.db, Some(&self.store), &self.moduler, ctx, cmd(), false)
             .await
             .unwrap_or_else(|e| panic!("{kommando}: {e}"));

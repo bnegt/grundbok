@@ -561,11 +561,13 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
-2. Ladda ner det verifierade arkivet via `GET /api/v1/companies/{id}/package` (innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler och undertecknade årsbokslut).
+2. Ladda ner allt under **Företaget → Exportera bokföringen**, eller med `GET /api/v1/companies/{id}/package`. Zip-filen innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler, undertecknade årsbokslut och fakturamallens bilder.
+
+Zip-filen är till för arkivet, revisorn eller ett annat program, och går inte att läsa in i Grundbok igen. För att kunna återställa Grundbok behövs `--data-dir`.
 
 Saknas en fil eller stämmer den inte med sin kontrollsumma nekas exporten med `409` och en lista på filerna. Leta då upp filen i en äldre säkerhetskopia. Behöver du paketet ändå lägger du till `?tillat_trasiga=true`. Filerna som fattas står då under `trasiga_filer` i manifestet, och antalet i svarshuvudet `X-Grundbok-Trasiga-Filer`.
 
-Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler och sparade dokument har ingen kontrollsumma, så för dem märks bara om filen saknas.
+Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler, sparade dokument och fakturamallens bilder har ingen kontrollsumma, så för dem märks bara om filen saknas.
 
 ### Nya versioner av Grundbok
 En ny version uppgraderar databasens schema själv när den startar. Går något fel ändras ingenting. Säkerhetskopiera ändå `--data-dir` först, eftersom en äldre version inte ska användas på en uppgraderad databas.

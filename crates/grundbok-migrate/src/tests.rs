@@ -228,7 +228,7 @@ async fn alla_tabeller_falt_och_filer_flyttas() {
         assert_eq!(fick.as_ref(), Some(vantat), "{tabell}.{kol}");
     }
     let tabeller_i_facit: std::collections::BTreeSet<_> = k.facit.keys().map(|(t, _)| t.as_str()).collect();
-    assert_eq!(tabeller_i_facit.len(), 40);
+    assert_eq!(tabeller_i_facit.len(), 41);
 
     let anvandare: (String, String, String, i64, String) =
         sqlx::query_as("SELECT anvandarnamn, namn, epost, aktiv, skapad FROM anvandare WHERE id = 1")

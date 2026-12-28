@@ -530,6 +530,12 @@ pub enum Command {
     ValjAiLeverantor {
         leverantor: String,
         modell: String,
+        #[serde(default)]
+        bas_url: Option<String>,
+        #[serde(default)]
+        api_nyckel: Option<String>,
+        #[serde(default)]
+        rensa_nyckel: bool,
     },
     /// Ångrar en händelse ur händelseloggen, om den inte är bokförd.
     AngraHandelse {
@@ -1480,9 +1486,18 @@ async fn kor(
                 Box::pin(modul::registrera_extern(db, ctx, &namn, &version, &beskrivning, &bas_url)).await?,
             )?
         }
-        Command::ValjAiLeverantor { leverantor, modell } => {
-            Box::pin(ai_providers::valj_leverantor(db, ctx, &leverantor, &modell)).await?;
-            json!({ "leverantor": leverantor, "modell": modell })
+        Command::ValjAiLeverantor { leverantor, modell, bas_url, api_nyckel, rensa_nyckel } => {
+            Box::pin(ai_providers::spara_installning(
+                db,
+                ctx,
+                &leverantor,
+                &modell,
+                bas_url.as_deref(),
+                api_nyckel.as_deref(),
+                rensa_nyckel,
+            ))
+            .await?;
+            json!({ "leverantor": ai_providers::normalisera_leverantor(&leverantor), "modell": modell.trim() })
         }
         Command::AngraHandelse { handelse_id } => Box::pin(angra::angra(db, ctx, handelse_id, dry_run)).await?,
         Command::UppdateraForetag { andring } => {

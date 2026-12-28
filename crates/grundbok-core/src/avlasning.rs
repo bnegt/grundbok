@@ -1,4 +1,5 @@
-//! AI-avläsning av kvitton och fakturor via Ollama, OpenAI-kompatibla lokala servrar eller Anthropic Claude API.
+//! AI-avläsning av kvitton och fakturor via lokala servrar (Ollama, OpenAI-kompatibla)
+//! samt molntjänster (Anthropic Claude, OpenAI / ChatGPT, Gemini / Antigravity).
 //!
 //! Modellen läser bara av text/siffror; konton, moms och kontroller hanteras av Grundbok. Svaret blir ett
 //! förslag på underlaget: inget bokförs och ingen skuld uppstår förrän en person bokför det.
@@ -64,6 +65,25 @@ pub fn schema(kategorier: &[String]) -> Value {
     })
 }
 
+/// Delat JSON-schema för Gemini/Antigravity (`responseSchema` använder OpenAPI 3.0-typer).
+fn gemini_schema(kategorier: &[String]) -> Value {
+    json!({
+        "type": "OBJECT",
+        "required": ["leverantor", "typ", "datum", "forfallodatum", "valuta", "total", "moms_total", "beskrivning", "kategori"],
+        "properties": {
+            "leverantor": { "type": "STRING" },
+            "typ": { "type": "STRING", "enum": ["kvitto", "faktura"] },
+            "datum": { "type": "STRING" },
+            "forfallodatum": { "type": "STRING" },
+            "valuta": { "type": "STRING" },
+            "total": { "type": "NUMBER", "nullable": true },
+            "moms_total": { "type": "NUMBER", "nullable": true },
+            "beskrivning": { "type": "STRING" },
+            "kategori": { "type": "STRING", "enum": kategorier }
+        }
+    })
+}
+
 pub fn bygg_prompt(kategorier: &[String]) -> String {
     let mut s = String::from(PROMPT_BAS);
     for k in kategorier {
@@ -108,9 +128,9 @@ struct Dokument {
 fn forbered(data: &[u8], protokoll: Protokoll) -> Result<Dokument> {
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
     if data.starts_with(b"%PDF") {
-        if protokoll != Protokoll::Claude {
+        if !matches!(protokoll, Protokoll::Claude | Protokoll::OpenAi | Protokoll::Gemini) {
             return Err(Fel::regel(
-                "Lokala modeller kan bara läsa bilder, inte PDF. Ladda upp en bild eller välj Claude",
+                "Lokala modeller kan bara läsa bilder, inte PDF. Ladda upp en bild eller välj Claude, ChatGPT eller Antigravity",
             ));
         }
         if data.len() > MAX_PDF {
@@ -145,7 +165,7 @@ struct Modellsvar {
     tokens_ut: Option<i64>,
 }
 
-fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'static str, Value) {
+fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (String, Value) {
     match a.protokoll {
         Protokoll::Ollama => {
             // Små modeller läser sämre när instruktionen ligger i ett eget systemmeddelande.
@@ -156,7 +176,7 @@ fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'stati
                 meddelanden.push(json!({ "role": "assistant", "content": "<think>\n\n</think>\n\n" }));
             }
             (
-                "/api/chat",
+                "/api/chat".to_string(),
                 json!({
                     "model": a.modell,
                     "stream": false,
@@ -167,25 +187,71 @@ fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'stati
                 }),
             )
         }
-        Protokoll::OpenAiKompatibel => (
-            "/v1/chat/completions",
-            json!({
+        Protokoll::OpenAiKompatibel => {
+            let sokvag = if a.url.trim_end_matches('/').ends_with("/v1") {
+                "/chat/completions"
+            } else {
+                "/v1/chat/completions"
+            };
+            (
+                sokvag.to_string(),
+                json!({
+                    "model": a.modell,
+                    "stream": false,
+                    "temperature": 0,
+                    "max_tokens": 4000,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": { "name": "kvitto", "strict": true, "schema": schema(kategorier) }
+                    },
+                    "messages": [{ "role": "user", "content": [
+                        { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", dok.mime, dok.base64) } },
+                        { "type": "text", "text": bygg_prompt(kategorier) }
+                    ]}]
+                }),
+            )
+        }
+        Protokoll::OpenAi => {
+            let sokvag = if a.url.trim_end_matches('/').ends_with("/v1") {
+                "/chat/completions"
+            } else {
+                "/v1/chat/completions"
+            };
+            let media = if dok.mime == "application/pdf" {
+                json!({
+                    "type": "file",
+                    "file": {
+                        "filename": "underlag.pdf",
+                        "file_data": format!("data:{};base64,{}", dok.mime, dok.base64)
+                    }
+                })
+            } else {
+                json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{};base64,{}", dok.mime, dok.base64) }
+                })
+            };
+            let mut kropp = json!({
                 "model": a.modell,
-                "stream": false,
-                "temperature": 0,
-                "max_tokens": 4000,
+                "max_completion_tokens": 4000,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": { "name": "kvitto", "strict": true, "schema": schema(kategorier) }
                 },
-                "messages": [{ "role": "user", "content": [
-                    { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", dok.mime, dok.base64) } },
-                    { "type": "text", "text": bygg_prompt(kategorier) }
-                ]}]
-            }),
-        ),
+                "messages": [
+                    { "role": "system", "content": bygg_prompt(kategorier) },
+                    { "role": "user", "content": [media, { "type": "text", "text": "Läs av dokumentet." }] }
+                ]
+            });
+            let m = a.modell.to_lowercase();
+            let resonerande = m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5");
+            if !resonerande {
+                kropp["temperature"] = json!(0);
+            }
+            (sokvag.to_string(), kropp)
+        }
         Protokoll::Claude => (
-            "/v1/messages",
+            "/v1/messages".to_string(),
             json!({
                 "model": a.modell,
                 "max_tokens": 16000,
@@ -200,6 +266,24 @@ fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'stati
                 ]}]
             }),
         ),
+        Protokoll::Gemini => (
+            format!("/v1beta/models/{}:generateContent", a.modell),
+            json!({
+                "systemInstruction": { "parts": [{ "text": bygg_prompt(kategorier) }] },
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        { "inlineData": { "mimeType": dok.mime, "data": dok.base64 } },
+                        { "text": "Läs av dokumentet." }
+                    ]
+                }],
+                "generationConfig": {
+                    "temperature": 0,
+                    "responseMimeType": "application/json",
+                    "responseSchema": gemini_schema(kategorier)
+                }
+            }),
+        ),
     }
 }
 
@@ -211,19 +295,35 @@ async fn fraga(
     ut: &mut Modellsvar,
 ) -> Result<TolkningSvar> {
     let (sokvag, body) = bygg_anrop(a, dok, kategorier);
-    let vanta = if a.protokoll == Protokoll::Claude { 300 } else { 600 };
+    let vanta = match a.protokoll {
+        Protokoll::Claude | Protokoll::OpenAi | Protokoll::Gemini => 300,
+        Protokoll::Ollama | Protokoll::OpenAiKompatibel => 600,
+    };
     let klient = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(vanta))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| Fel::regel(format!("Kunde inte förbereda anropet: {e}")))?;
-    let mut anrop = klient.post(format!("{}{sokvag}", a.url)).json(&body);
-    if a.protokoll == Protokoll::Claude {
-        anrop = anrop.header("anthropic-version", "2023-06-01");
-        if let Some(nyckel) = &a.nyckel {
-            anrop = anrop.header("x-api-key", nyckel.expose_secret());
+    let mut anrop = klient.post(format!("{}{sokvag}", a.url.trim_end_matches('/'))).json(&body);
+    match a.protokoll {
+        Protokoll::Claude => {
+            anrop = anrop.header("anthropic-version", "2023-06-01");
+            if let Some(nyckel) = &a.nyckel {
+                anrop = anrop.header("x-api-key", nyckel.expose_secret());
+            }
         }
+        Protokoll::OpenAi | Protokoll::OpenAiKompatibel => {
+            if let Some(nyckel) = &a.nyckel {
+                anrop = anrop.bearer_auth(nyckel.expose_secret());
+            }
+        }
+        Protokoll::Gemini => {
+            if let Some(nyckel) = &a.nyckel {
+                anrop = anrop.header("x-goog-api-key", nyckel.expose_secret());
+            }
+        }
+        Protokoll::Ollama => {}
     }
     let resp = anrop.send().await.map_err(|e| {
         Fel::regel(if e.is_timeout() {
@@ -241,8 +341,9 @@ async fn fraga(
     let raknare = |stig: &str| svar.pointer(stig).and_then(Value::as_i64);
     let (stig_in, stig_ut) = match a.protokoll {
         Protokoll::Ollama => ("/prompt_eval_count", "/eval_count"),
-        Protokoll::OpenAiKompatibel => ("/usage/prompt_tokens", "/usage/completion_tokens"),
+        Protokoll::OpenAiKompatibel | Protokoll::OpenAi => ("/usage/prompt_tokens", "/usage/completion_tokens"),
         Protokoll::Claude => ("/usage/input_tokens", "/usage/output_tokens"),
+        Protokoll::Gemini => ("/usageMetadata/promptTokenCount", "/usageMetadata/candidatesTokenCount"),
     };
     ut.tokens_in = raknare(stig_in);
     ut.tokens_ut = raknare(stig_ut);
@@ -257,6 +358,10 @@ async fn fraga(
         Err(Fel::regel(match (a.protokoll, status.as_u16()) {
             (Protokoll::Claude, 401) => "Claude godtar inte API-nyckeln".to_string(),
             (Protokoll::Claude, 429) => "Claude tar inte emot fler anrop just nu. Försök senare".to_string(),
+            (Protokoll::OpenAi, 401) => "ChatGPT / OpenAI godtar inte API-nyckeln".to_string(),
+            (Protokoll::OpenAi, 429) => "ChatGPT / OpenAI tar inte emot fler anrop just nu. Försök senare".to_string(),
+            (Protokoll::Gemini, 401 | 403) => "Antigravity / Gemini godtar inte API-nyckeln".to_string(),
+            (Protokoll::Gemini, 429) => "Antigravity / Gemini tar inte emot fler anrop just nu. Försök senare".to_string(),
             (_, kod) => format!("{} svarade med fel {kod}: {orsak}", a.motor),
         }))
     };
@@ -269,7 +374,10 @@ fn plocka_ut(a: &Anslutning, svar: &Value) -> Result<TolkningSvar> {
     let vid = |stig: &str| svar.pointer(stig).and_then(Value::as_str);
     let (slut, text) = match a.protokoll {
         Protokoll::Ollama => (vid("/done_reason"), vid("/message/content")),
-        Protokoll::OpenAiKompatibel => {
+        Protokoll::OpenAiKompatibel | Protokoll::OpenAi => {
+            if let Some(refusal) = vid("/choices/0/message/refusal").filter(|s| !s.trim().is_empty()) {
+                return Err(Fel::regel(format!("{} avböjde att läsa filen: {refusal}", a.motor)));
+            }
             (vid("/choices/0/finish_reason"), vid("/choices/0/message/content"))
         }
         // Nyare modeller lägger ett tankeblock före texten.
@@ -283,12 +391,26 @@ fn plocka_ut(a: &Anslutning, svar: &Value) -> Result<TolkningSvar> {
                     .and_then(|b| b["text"].as_str())
             }),
         ),
+        Protokoll::Gemini => (
+            vid("/candidates/0/finishReason"),
+            svar.pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .and_then(|parts| {
+                    parts
+                        .iter()
+                        .rev()
+                        .find(|p| p.get("text").and_then(Value::as_str).is_some() && !p.get("thought").and_then(Value::as_bool).unwrap_or(false))
+                        .and_then(|p| p.get("text").and_then(Value::as_str))
+                }),
+        ),
     };
     match slut {
-        Some("length" | "max_tokens") => {
+        Some("length" | "max_tokens" | "MAX_TOKENS") => {
             return Err(Fel::regel(format!("Svaret från {} blev för långt och kapades", a.motor)))
         }
-        Some("refusal") => return Err(Fel::regel("Claude avböjde att läsa filen")),
+        Some("refusal" | "content_filter" | "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT") => {
+            return Err(Fel::regel(format!("{} avböjde att läsa filen", a.motor)))
+        }
         Some("end_turn") => {}
         _ if a.protokoll == Protokoll::Claude => {
             return Err(Fel::regel("Claude gav inget användbart svar"))
@@ -399,8 +521,7 @@ pub async fn las_av(
     ctx: &ForetagCtx,
     underlag_id: i64,
 ) -> Result<Avlasningsresultat> {
-    let f = foretag::hamta_foretag(db, ctx.id()).await?;
-    let a = ai_providers::anslutning(&f.avlasare, &f.lokal_modell, &f.claude_modell)?;
+    let a = ai_providers::anslutning_for_foretag(db, ctx.id()).await?;
     las_av_med(db, store, ctx, underlag_id, &a).await
 }
 

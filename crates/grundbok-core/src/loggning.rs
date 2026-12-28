@@ -64,6 +64,11 @@ use Klass::{Bokfort, Fritt, Regler};
 /// Tabeller som loggas. En ny tabell måste stå här eller i [`OLOGGADE`].
 pub const TABELLER: &[LoggTabell] = &[
     LoggTabell::ny("agarskuld", "Agarskuld", Bokfort, "{r}.namn"),
+    LoggTabell {
+        dolda: &["api_nyckel"],
+        adresser: &["bas_url"],
+        ..LoggTabell::ny("ai_installning", "AiInstallning", Regler, "{r}.leverantor")
+    },
     LoggTabell { dolda: &["losenord_hash"], ..LoggTabell::ny("anvandare", "Anvandare", Fritt, "{r}.anvandarnamn") },
     LoggTabell { dolda: &["nyckel_hash"], fria: &["senast_anvand"], ..LoggTabell::ny("api_nyckel", "ApiNyckel", Regler, "{r}.namn") },
     LoggTabell {

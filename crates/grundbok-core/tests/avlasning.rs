@@ -137,13 +137,16 @@ fn anslutning(protokoll: Protokoll, url: String) -> Anslutning {
         Protokoll::Ollama => ("ollama", "qwen3-vl:8b"),
         Protokoll::OpenAiKompatibel => ("strata", "vision-7b"),
         Protokoll::Claude => ("claude", "claude-opus-5-6"),
+        Protokoll::OpenAi => ("codex", "gpt-4.1"),
+        Protokoll::Gemini => ("agy", "gemini-2.5-pro"),
     };
+    let har_nyckel = matches!(protokoll, Protokoll::Claude | Protokoll::OpenAi | Protokoll::Gemini);
     Anslutning {
         motor: motor.into(),
         modell: modell.into(),
         url,
         protokoll,
-        nyckel: (protokoll == Protokoll::Claude).then(|| "test-nyckel".to_string().into()),
+        nyckel: har_nyckel.then(|| "test-nyckel".to_string().into()),
     }
 }
 
@@ -368,4 +371,143 @@ async fn orimliga_uppgifter_fylls_inte_i() {
         let falt: Vec<&str> = varningar.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(falt, varnade, "{andring}");
     }
+}
+
+#[tokio::test]
+async fn chatgpt_openai_och_antigravity_gemini_laser_bild_och_pdf() {
+    let m = miljo(true).await;
+
+    // ChatGPT / OpenAI
+    let oai_svar = json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "content": kvitto(json!({ "leverantor": "OpenAI Test AB" })).to_string() }
+        }],
+        "usage": { "prompt_tokens": 321, "completion_tokens": 45 }
+    });
+    let (oai_url, oai_anrop) = server(200, oai_svar, DIREKT);
+    let oai = Anslutning {
+        motor: "codex".into(),
+        modell: "gpt-4.1".into(),
+        url: format!("{oai_url}/v1"),
+        protokoll: Protokoll::OpenAi,
+        nyckel: Some(secrecy::SecretString::from("sk-test-hemlig-123".to_string())),
+    };
+    let pdf_id = m.ladda_upp(b"%PDF-1.4\n%test").await;
+    let res = m.las(pdf_id, &oai).await.unwrap();
+    assert_eq!(res.underlag.leverantor, "OpenAI Test AB");
+    {
+        let logg = oai_anrop.lock().unwrap();
+        assert_eq!(logg.len(), 1);
+        assert!(logg[0].0.contains("post /v1/chat/completions"));
+        assert!(logg[0].0.contains("authorization: bearer sk-test-hemlig-123"));
+        assert_eq!(logg[0].1.pointer("/messages/1/content/0/type"), Some(&json!("file")));
+    }
+
+    // Antigravity / Gemini
+    let gem_svar = json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [{ "text": kvitto(json!({ "leverantor": "Gemini Test AB" })).to_string() }]
+            }
+        }],
+        "usageMetadata": { "promptTokenCount": 210, "candidatesTokenCount": 33 }
+    });
+    let (gem_url, gem_anrop) = server(200, gem_svar, DIREKT);
+    let gem = Anslutning {
+        motor: "agy".into(),
+        modell: "gemini-2.5-pro".into(),
+        url: gem_url,
+        protokoll: Protokoll::Gemini,
+        nyckel: Some(secrecy::SecretString::from("AIza-test-hemlig-456".to_string())),
+    };
+    let pdf2_id = m.ladda_upp(b"%PDF-1.4\n%test2").await;
+    let res2 = m.las(pdf2_id, &gem).await.unwrap();
+    assert_eq!(res2.underlag.leverantor, "Gemini Test AB");
+    {
+        let logg = gem_anrop.lock().unwrap();
+        assert_eq!(logg.len(), 1);
+        assert!(logg[0].0.contains("post /v1beta/models/gemini-2.5-pro:generatecontent"));
+        assert!(logg[0].0.contains("x-goog-api-key: aiza-test-hemlig-456"));
+        assert_eq!(
+            logg[0].1.pointer("/contents/0/parts/0/inlineData/mimeType"),
+            Some(&json!("application/pdf"))
+        );
+        assert_eq!(
+            logg[0].1.pointer("/generationConfig/responseSchema/properties/total/nullable"),
+            Some(&json!(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn ai_installning_sparar_nyckel_dolt_och_anvands_vid_avlasning() {
+    let m = miljo(true).await;
+    let hemlig = "sk-mycket-hemlig-nyckel-9999";
+
+    grundbok_core::ai_providers::spara_installning(
+        &m.db,
+        &m.ctx,
+        "chatgpt",
+        "gpt-4.1-mini",
+        Some("http://127.0.0.1:9999/v1"),
+        Some(hemlig),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Anslutningen får normaliserad leverantör, sparad URL och skyddad nyckel.
+    let a = grundbok_core::ai_providers::anslutning_for_foretag(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(a.motor, "codex");
+    assert_eq!(a.protokoll, Protokoll::OpenAi);
+    assert_eq!(a.modell, "gpt-4.1-mini");
+    assert_eq!(a.url, "http://127.0.0.1:9999/v1");
+    assert!(a.nyckel.is_some());
+
+    // Översikten visar att nyckel finns men exponerar den aldrig i JSON.
+    let ov = grundbok_core::ai_providers::oversikt_for_foretag(&m.db, "http://127.0.0.1:8100", m.ctx.id())
+        .await
+        .unwrap();
+    let ov_json = serde_json::to_string(&ov).unwrap();
+    assert!(!ov_json.contains(hemlig), "API-nyckeln får aldrig läcka i AI-översikten");
+    assert_eq!(ov.aktiv_leverantor, "codex");
+    assert_eq!(ov.aktiv_modell, "gpt-4.1-mini");
+    assert!(ov.installningar.iter().any(|i| i.leverantor == "codex" && i.har_nyckel));
+
+    // Ändringsloggen döljer api_nyckel och får aldrig innehålla klartext.
+    let andringar: Vec<(String,)> = sqlx::query_as("SELECT falt FROM andring")
+        .fetch_all(m.db.pool())
+        .await
+        .unwrap();
+    for (falt,) in &andringar {
+        assert!(!falt.contains(hemlig), "API-nyckeln får aldrig hamna i ändringsloggen: {falt}");
+    }
+}
+
+#[tokio::test]
+async fn proba_egen_lokal_server_hittar_modeller() {
+    let m = miljo(true).await;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = json!({"data": [{"id": "qwen3-vl:8b"}, {"id": "mistral-small"}]}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let res = grundbok_core::ai_providers::proba_leverantor(&m.db, m.ctx.id(), "custom", Some(&url), None)
+        .await
+        .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.protokoll, "openai_kompatibel");
+    assert_eq!(res.modeller, vec!["qwen3-vl:8b", "mistral-small"]);
 }

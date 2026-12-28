@@ -5,6 +5,7 @@
 //! Betalda anrop körs aldrig om automatiskt, och nycklar skyddas med `secrecy::SecretString`.
 
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -26,6 +27,10 @@ use crate::underlag::{self, Underlag};
 const MAX_SIDA: u32 = 2200;
 /// Större PDF-filer ryms inte i ett anrop till Claude när de har kodats om till text.
 const MAX_PDF: usize = 20 * 1024 * 1024;
+/// Minsta antal icke-blanka tecken i en PDF för att behandla den som text-PDF i stället för skannad.
+const MIN_PDF_TEXT: usize = 20;
+/// Största antal tecken som skickas från en text-PDF till en lokal modell.
+const MAX_PDF_TEXT: usize = 30_000;
 /// En påbörjad avläsning spärrar nya försök så här länge. Ska vara längre än den längsta väntetiden på svar.
 pub(crate) const SPARR_MINUTER: i64 = 15;
 
@@ -99,24 +104,87 @@ fn default_sek() -> String {
 }
 
 /// Filen i den form som skickas till modellen.
-struct Dokument {
-    mime: &'static str,
-    base64: String,
+enum Dokument {
+    Fil { mime: &'static str, base64: String },
+    Text(String),
+}
+
+/// Drar ut text ur en PDF. Returnerar `None` om PDF:en saknar tillräckligt med text (t.ex. skannad PDF).
+fn extrahera_pdf_text(data: &[u8]) -> Option<String> {
+    let ra = pdf_extract::extract_text_from_mem(data).ok()?;
+    let rader: Vec<&str> = ra
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .collect();
+    let text = rader.join("\n");
+    let synliga = text.chars().filter(|c| !c.is_whitespace()).count();
+    if synliga < MIN_PDF_TEXT {
+        return None;
+    }
+    Some(text.chars().take(MAX_PDF_TEXT).collect())
+}
+
+/// Renderar första sidan i en PDF till en JPEG-bild (pure Rust, fungerar på Windows och Linux utan externa verktyg).
+fn rendera_pdf_forsta_sida(data: &[u8]) -> Result<Vec<u8>> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::hayro_syntax::Pdf;
+    use hayro::vello_cpu::color::palette::css::WHITE;
+    use hayro::{PixmapSettings, RenderCache, RenderSettings};
+
+    let pdf = Pdf::new(Arc::new(data.to_vec()))
+        .map_err(|_| Fel::regel("PDF-filen går inte att läsa"))?;
+    let sida = pdf
+        .pages()
+        .first()
+        .ok_or_else(|| Fel::regel("PDF-filen innehåller inga sidor"))?;
+    let (w, h) = sida.render_dimensions();
+    let langsta = w.max(h).max(1.0);
+    // 2x skala (~144 DPI för A4) ger tydlig text utan att överstiga MAX_SIDA.
+    let skala = 2.0_f32.min(MAX_SIDA as f32 / langsta).max(0.1);
+    let cache = RenderCache::new();
+    let pixmap = hayro::render(
+        sida,
+        &cache,
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings { x_scale: skala, y_scale: skala, bg_color: WHITE },
+    );
+    let bredd = u32::from(pixmap.width());
+    let hojd = u32::from(pixmap.height());
+    if bredd == 0 || hojd == 0 {
+        return Err(Fel::regel("PDF-sidan har ingen storlek"));
+    }
+    let mut rgb = Vec::with_capacity((bredd * hojd * 3) as usize);
+    for px in pixmap.data() {
+        rgb.push(px.r);
+        rgb.push(px.g);
+        rgb.push(px.b);
+    }
+    let bild = image::RgbImage::from_raw(bredd, hojd, rgb)
+        .ok_or_else(|| Fel::regel("Kunde inte skapa bild av PDF-sidan"))?;
+    let mut jpeg = Vec::new();
+    bild.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
+        .map_err(|_| Fel::regel("Kunde inte koda PDF-sidan som bild"))?;
+    Ok(jpeg)
 }
 
 /// Gör filen klar att skicka. Innehållet avgör vad det är, inte den filtyp som angavs vid uppladdningen.
 fn forbered(data: &[u8], protokoll: Protokoll) -> Result<Dokument> {
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
     if data.starts_with(b"%PDF") {
-        if protokoll != Protokoll::Claude {
-            return Err(Fel::regel(
-                "Lokala modeller kan bara läsa bilder, inte PDF. Ladda upp en bild eller välj Claude",
-            ));
-        }
         if data.len() > MAX_PDF {
             return Err(Fel::regel("PDF:en är för stor för avläsning (högst 20 MB)"));
         }
-        return Ok(Dokument { mime: "application/pdf", base64: b64(data) });
+        if protokoll == Protokoll::Claude {
+            return Ok(Dokument::Fil { mime: "application/pdf", base64: b64(data) });
+        }
+        // Lokala modeller: läs ut texten om det är en text-PDF, annars rendera första sidan till JPEG.
+        if let Some(text) = extrahera_pdf_text(data) {
+            return Ok(Dokument::Text(text));
+        }
+        let jpeg = rendera_pdf_forsta_sida(data)?;
+        return Ok(Dokument::Fil { mime: "image/jpeg", base64: b64(&jpeg) });
     }
     validera_bild(data).map_err(|_| Fel::regel("Bara PDF och bilder (PNG, JPEG, WebP) går att läsa av"))?;
     let olaslig = |_| Fel::regel("Bilden går inte att läsa");
@@ -134,7 +202,7 @@ fn forbered(data: &[u8], protokoll: Protokoll) -> Result<Dokument> {
     bild.to_rgb8()
         .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
         .map_err(olaslig)?;
-    Ok(Dokument { mime: "image/jpeg", base64: b64(&jpeg) })
+    Ok(Dokument::Fil { mime: "image/jpeg", base64: b64(&jpeg) })
 }
 
 /// Modellens svar. `svar` sparas även när tolkningen inte går att använda, eftersom anropet kan ha kostat pengar.
@@ -149,8 +217,15 @@ fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'stati
     match a.protokoll {
         Protokoll::Ollama => {
             // Små modeller läser sämre när instruktionen ligger i ett eget systemmeddelande.
-            let mut meddelanden =
-                vec![json!({ "role": "user", "content": bygg_prompt(kategorier), "images": [dok.base64] })];
+            let anvandare = match dok {
+                Dokument::Fil { base64, .. } => {
+                    json!({ "role": "user", "content": bygg_prompt(kategorier), "images": [base64] })
+                }
+                Dokument::Text(text) => {
+                    json!({ "role": "user", "content": format!("{}\n\nDokumenttext:\n{text}", bygg_prompt(kategorier)) })
+                }
+            };
+            let mut meddelanden = vec![anvandare];
             if a.modell.starts_with("qwen3-vl") {
                 // qwen3-vl bryr sig inte om think=false. Ett tomt tankeblock som början hindrar att svaret kapas.
                 meddelanden.push(json!({ "role": "assistant", "content": "<think>\n\n</think>\n\n" }));
@@ -167,39 +242,53 @@ fn bygg_anrop(a: &Anslutning, dok: &Dokument, kategorier: &[String]) -> (&'stati
                 }),
             )
         }
-        Protokoll::OpenAiKompatibel => (
-            "/v1/chat/completions",
-            json!({
-                "model": a.modell,
-                "stream": false,
-                "temperature": 0,
-                "max_tokens": 4000,
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": { "name": "kvitto", "strict": true, "schema": schema(kategorier) }
-                },
-                "messages": [{ "role": "user", "content": [
-                    { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", dok.mime, dok.base64) } },
+        Protokoll::OpenAiKompatibel => {
+            let innehall = match dok {
+                Dokument::Fil { mime, base64 } => json!([
+                    { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{base64}") } },
                     { "type": "text", "text": bygg_prompt(kategorier) }
-                ]}]
-            }),
-        ),
-        Protokoll::Claude => (
-            "/v1/messages",
-            json!({
-                "model": a.modell,
-                "max_tokens": 16000,
-                "system": bygg_prompt(kategorier),
-                "output_config": { "format": { "type": "json_schema", "schema": schema(kategorier) } },
-                "messages": [{ "role": "user", "content": [
+                ]),
+                Dokument::Text(text) => {
+                    json!(format!("{}\n\nDokumenttext:\n{text}", bygg_prompt(kategorier)))
+                }
+            };
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": a.modell,
+                    "stream": false,
+                    "temperature": 0,
+                    "max_tokens": 4000,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": { "name": "kvitto", "strict": true, "schema": schema(kategorier) }
+                    },
+                    "messages": [{ "role": "user", "content": innehall }]
+                }),
+            )
+        }
+        Protokoll::Claude => {
+            let innehall = match dok {
+                Dokument::Fil { mime, base64 } => json!([
                     {
-                        "type": if dok.mime == "application/pdf" { "document" } else { "image" },
-                        "source": { "type": "base64", "media_type": dok.mime, "data": dok.base64 }
+                        "type": if *mime == "application/pdf" { "document" } else { "image" },
+                        "source": { "type": "base64", "media_type": mime, "data": base64 }
                     },
                     { "type": "text", "text": "Läs av dokumentet." }
-                ]}]
-            }),
-        ),
+                ]),
+                Dokument::Text(text) => json!(format!("Läs av dokumentet.\n\n{text}")),
+            };
+            (
+                "/v1/messages",
+                json!({
+                    "model": a.modell,
+                    "max_tokens": 16000,
+                    "system": bygg_prompt(kategorier),
+                    "output_config": { "format": { "type": "json_schema", "schema": schema(kategorier) } },
+                    "messages": [{ "role": "user", "content": innehall }]
+                }),
+            )
+        }
     }
 }
 

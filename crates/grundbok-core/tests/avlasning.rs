@@ -265,7 +265,7 @@ async fn otillatna_underlag_skickas_aldrig() {
     let a = anslutning(Protokoll::Ollama, url);
 
     let pdf = m.ladda_upp(b"%PDF-1.4 kvitto").await;
-    assert!(matches!(m.las(pdf, &a).await, Err(Fel::Regel(_))), "lokala modeller läser inte PDF");
+    assert!(matches!(m.las(pdf, &a).await, Err(Fel::Regel(_))), "trasig PDF skickas inte");
     let text = m.ladda_upp(b"bara text").await;
     assert!(m.las(text, &a).await.is_err());
 
@@ -368,4 +368,101 @@ async fn orimliga_uppgifter_fylls_inte_i() {
         let falt: Vec<&str> = varningar.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(falt, varnade, "{andring}");
     }
+}
+
+/// Bygger en minimal, giltig PDF 1.4 med korrekt xref-tabell för tester.
+fn bygg_test_pdf(strom: &str) -> Vec<u8> {
+    let mut ut = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = vec![0usize];
+    let objekt = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{strom}\nendstream\nendobj\n",
+            strom.len()
+        ),
+    ];
+    for obj in &objekt {
+        offsets.push(ut.len());
+        ut.extend_from_slice(obj.as_bytes());
+    }
+    let xref_pos = ut.len();
+    ut.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    ut.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets[1..] {
+        ut.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    ut.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    ut
+}
+
+#[tokio::test]
+async fn lokal_modell_laser_text_pdf_utifran_texten() {
+    let m = miljo(true).await;
+    let pdf = bygg_test_pdf(
+        "BT /F1 12 Tf 20 350 Td (Faktura 9901 Jarnia AB 2026-03-10 Totalt 125.00 SEK Moms 25.00 SEK) Tj ET",
+    );
+
+    // Ollama får texten i content utan images-fält
+    let (ol_url, ol_anrop) = server(200, ollama(&kvitto(json!({ "leverantor": "Järnia AB" }))), DIREKT);
+    let id1 = m.ladda_upp(&pdf).await;
+    let res1 = m.las(id1, &anslutning(Protokoll::Ollama, ol_url)).await.unwrap();
+    assert_eq!(res1.underlag.leverantor, "Järnia AB");
+    {
+        let logg = ol_anrop.lock().unwrap();
+        assert_eq!(logg.len(), 1);
+        let msg = &logg[0].1["messages"][0];
+        assert!(msg.get("images").is_none(), "text-PDF skickas som text utan bild");
+        let text = msg["content"].as_str().unwrap();
+        assert!(text.contains("Faktura 9901"), "extraherad PDF-text ska finnas i prompten: {text}");
+    }
+
+    // OpenAI-kompatibel lokal server får också texten direkt
+    let pdf2 = bygg_test_pdf(
+        "BT /F1 12 Tf 20 350 Td (Faktura 9902 Strata PDF AB 2026-03-11 Totalt 125.00 SEK Moms 25.00 SEK) Tj ET",
+    );
+    let oai_svar = json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "content": kvitto(json!({ "leverantor": "Strata PDF AB" })).to_string() }
+        }],
+        "usage": { "prompt_tokens": 111, "completion_tokens": 22 }
+    });
+    let (oai_url, oai_anrop) = server(200, oai_svar, DIREKT);
+    let id2 = m.ladda_upp(&pdf2).await;
+    let res2 = m.las(id2, &anslutning(Protokoll::OpenAiKompatibel, oai_url)).await.unwrap();
+    assert_eq!(res2.underlag.leverantor, "Strata PDF AB");
+    {
+        let logg = oai_anrop.lock().unwrap();
+        let text = logg[0].1["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("Faktura 9902"), "extraherad PDF-text ska finnas i prompten: {text}");
+    }
+}
+
+#[tokio::test]
+async fn lokal_modell_renderar_skannad_pdf_till_bild() {
+    let m = miljo(true).await;
+    // PDF utan text (bara grafik — motsvarar en skannad faktura)
+    let skannad_pdf = bygg_test_pdf("0.1 0.2 0.7 rg 20 20 260 360 re f");
+
+    let (ol_url, ol_anrop) = server(200, ollama(&kvitto(json!({ "leverantor": "Skannad AB" }))), DIREKT);
+    let id = m.ladda_upp(&skannad_pdf).await;
+    let res = m.las(id, &anslutning(Protokoll::Ollama, ol_url)).await.unwrap();
+    assert_eq!(res.underlag.leverantor, "Skannad AB");
+
+    let logg = ol_anrop.lock().unwrap();
+    assert_eq!(logg.len(), 1);
+    let b64 = logg[0].1["messages"][0]["images"][0].as_str().expect("skannad PDF ska skickas som bild");
+    let jpeg = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let img = image::load_from_memory(&jpeg).expect("renderad sida ska vara en giltig JPEG-bild");
+    assert_eq!(img.width(), 600);
+    assert_eq!(img.height(), 800);
 }

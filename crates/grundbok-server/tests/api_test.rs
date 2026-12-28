@@ -306,7 +306,7 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
     let mut body = Vec::new();
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kvitto1.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"kvitto på färg.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -398,6 +398,10 @@ async fn filuppladdning_lankas_till_verifikation_och_laddas_ner_verifierat() {
         .await
         .unwrap();
     assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers()[header::CONTENT_DISPOSITION],
+        "inline; filename=\"kvitto_p__f_rg.pdf\"; filename*=UTF-8''kvitto_p%C3%A5_f%C3%A4rg.pdf"
+    );
     let dl_bytes = axum::body::to_bytes(dl.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(dl_bytes.as_ref(), payload);
 }

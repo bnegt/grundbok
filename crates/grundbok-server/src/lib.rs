@@ -1055,6 +1055,24 @@ async fn lista_underlag_ep(
     Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
 }
 
+/// `Content-Disposition` med filens namn. HTTP-huvuden tål bara ASCII, så å, ä och ö skickas i `filename*` (RFC 6266).
+fn content_disposition(satt: &str, filnamn: &str) -> String {
+    let namn = FileStore::sanitize_filename(filnamn);
+    let enkelt: String = namn.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    if enkelt == namn {
+        return format!("{satt}; filename=\"{namn}\"");
+    }
+    let kodat: String = namn
+        .bytes()
+        .map(|b| match b {
+            b'.' | b'-' | b'_' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{satt}; filename=\"{enkelt}\"; filename*=UTF-8''{kodat}")
+}
+
 async fn ladda_ner_underlag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1069,7 +1087,7 @@ async fn ladda_ner_underlag_ep(
         "application/pdf" | "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/heic"
     );
     let satt = if visas { "inline" } else { "attachment" };
-    let disp = format!("{satt}; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
+    let disp = content_disposition(satt, &u.filnamn);
     Ok((
         [
             (header::CONTENT_TYPE, u.mime),

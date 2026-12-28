@@ -3072,6 +3072,37 @@ async fn lista_momsperioder_ep(
     Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
 }
 
+async fn momsperiod_eskd_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, period_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let period: grundbok_core::moms::Momsperiod = sqlx::query_as(
+        "SELECT * FROM momsperiod WHERE id = ? AND foretag_id = ? AND aterkallad = 0",
+    )
+    .bind(period_id)
+    .bind(ctx.id())
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(Fel::Databas)?
+    .ok_or_else(|| Fel::saknas("Redovisad momsperiod finns inte"))?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let xml = grundbok_core::moms::skapa_eskd_xml(&foretag.orgnr, &period)?;
+    let filnamn = format!("momsdeklaration-{}-{}.xml", period.start, period.slut);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=ISO-8859-1".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filnamn}\""),
+            ),
+        ],
+        xml,
+    )
+        .into_response())
+}
+
 async fn giltiga_momsperioder_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3471,6 +3502,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods/{period_id}/eskd", get(momsperiod_eskd_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/bank/rules", get(lista_bankregler_ep))

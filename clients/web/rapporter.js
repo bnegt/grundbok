@@ -169,6 +169,19 @@ async function moms({ foretag, ar, fraga, till, gaTill, farSkriva }) {
     rutor(varden),
     redovisad && el("p", {}, "Perioden är redovisad och låst. ", redovisad.verifikation_id
       && el("a", { href: `#/${foretag.id}/verifikationer/${redovisad.verifikation_id}` }, "Visa verifikationen")),
+    redovisad && (foretaget.orgnr?.trim()
+      ? el("p", {},
+        el("a", {
+          class: "knapp",
+          href: `/api/v1/companies/${foretag.id}/vat-periods/${redovisad.id}/eskd`,
+          download: `momsdeklaration-${vald.start}-${vald.slut}.xml`,
+        }, "Ladda ner fil till Skatteverket"),
+        " ",
+        "Filen är inte en inlämnad deklaration. Ladda upp den i Skatteverkets e-tjänst för momsdeklaration, kontrollera rutorna och skriv under där.")
+      : el("p", { class: "fel" },
+        "Organisationsnummer saknas. Fyll i det under ",
+        el("a", { href: `#/${foretag.id}/foretag` }, "Företaget"),
+        " innan du laddar ner momsfilen.")),
     ...aterkallaDel,
     !redovisad && !vald.passerad && el("p", {}, "Perioden är inte slut än, så siffrorna kan ändras."),
     ...(!redovisad && vald.passerad && farSkriva ? [

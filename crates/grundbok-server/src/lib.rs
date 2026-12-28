@@ -2371,6 +2371,7 @@ async fn ai_discover_ep(
 
 #[derive(Debug, Deserialize)]
 struct AiProbeReq {
+    #[serde(default)]
     leverantor: String,
     #[serde(default)]
     bas_url: Option<String>,

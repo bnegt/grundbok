@@ -1,5 +1,5 @@
 import { hamta } from "./api.js";
-import { el, kr } from "./dom.js";
+import { el, kr, tidpunkt } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 import { reskontra } from "./reskontra.js";
@@ -7,6 +7,7 @@ import { reskontra } from "./reskontra.js";
 const RAPPORTER = {
   resultat: ["Resultaträkning", resultat],
   balans: ["Balansräkning", balans],
+  grundbok: ["Grundbok", grundbok],
   huvudbok: ["Huvudbok", huvudbok],
   reskontra: ["Reskontra", reskontra],
   moms: ["Moms", moms],
@@ -79,6 +80,57 @@ async function balans({ foretag, ar, till }) {
     grupp("Tillgångar", b.tillgangar, "Summa tillgångar", b.summa_tillgangar, till),
     grupp("Eget kapital och skulder", b.eget_kapital_och_skulder, "Summa eget kapital och skulder", b.summa_ek_skulder, till),
     b.beraknat_resultat !== 0 && slutrad("Årets resultat, inte bokfört på eget kapital än", b.beraknat_resultat)))];
+}
+
+async function grundbok({ foretag, ar }) {
+  const g = await hamta(`/companies/${foretag.id}/reports/journal?ar_id=${ar.id}`);
+  const pdfLank = el("p", {},
+    el("a", {
+      class: "knapp",
+      href: `/api/v1/companies/${foretag.id}/reports/journal/pdf?ar_id=${ar.id}`,
+      download: `grundbok-${ar.start}-${ar.slut}.pdf`,
+    }, "Ladda ner grundbok (PDF)"),
+    " ",
+    `${g.antal} verifikationer · Omslutning ${kr(g.summa_debet)} kr`);
+
+  if (g.poster.length === 0) {
+    return [pdfLank, el("p", {}, "Inget är bokfört det här året.")];
+  }
+
+  const PER_SIDA = 100;
+  let visade = 0;
+  const behallare = el("div", {});
+
+  const byggPost = (p) => el("div", { class: "rulla" }, el("table", {},
+    el("caption", { class: "konto" },
+      el("a", { href: `#/${foretag.id}/verifikationer/${p.verifikation_id}` }, p.nr),
+      ` · ${p.datum} · ${p.text}`,
+      p.motpart ? ` (${p.motpart})` : "",
+      " ",
+      el("small", {}, `Registrerad ${tidpunkt(p.skapad)}`)),
+    el("thead", {}, el("tr", {},
+      el("th", { scope: "col" }, "Konto"),
+      el("th", { scope: "col", class: "tal" }, "Debet"),
+      el("th", { scope: "col", class: "tal" }, "Kredit"))),
+    el("tbody", {}, p.rader.map((r) => el("tr", {},
+      el("th", { scope: "row" }, `${r.konto} ${r.namn}`),
+      el("td", { class: "tal" }, r.ore > 0 ? kr(r.ore) : ""),
+      el("td", { class: "tal" }, r.ore < 0 ? kr(-r.ore) : ""))))));
+
+  const visaFler = () => {
+    const nasta = g.poster.slice(visade, visade + PER_SIDA);
+    behallare.append(...nasta.map(byggPost));
+    visade += nasta.length;
+    flerKnapp.hidden = visade >= g.poster.length;
+    if (!flerKnapp.hidden) {
+      flerKnapp.textContent = `Visa fler (${visade} av ${g.poster.length} visade)`;
+    }
+  };
+
+  const flerKnapp = el("button", { type: "button", onclick: visaFler }, "Visa fler");
+  visaFler();
+
+  return [pdfLank, behallare, el("p", {}, flerKnapp)];
 }
 
 async function huvudbok({ foretag, ar, fraga, till, gaTill }) {

@@ -380,6 +380,9 @@ const FILER: &[(&str, &str, &str)] = &[
     ("kunder.js", JS, include_str!("../../../clients/web/kunder.js")),
     ("foretag.js", JS, include_str!("../../../clients/web/foretag.js")),
     ("bank.js", JS, include_str!("../../../clients/web/bank.js")),
+    ("bankregler.js", JS, include_str!("../../../clients/web/bankregler.js")),
+    ("avstamning.js", JS, include_str!("../../../clients/web/avstamning.js")),
+    ("kopkvitton.js", JS, include_str!("../../../clients/web/kopkvitton.js")),
     ("rapporter.js", JS, include_str!("../../../clients/web/rapporter.js")),
     ("granskning.js", JS, include_str!("../../../clients/web/granskning.js")),
     ("dom.js", JS, include_str!("../../../clients/web/dom.js")),
@@ -417,6 +420,15 @@ pub(crate) async fn webbfil(Path(namn): Path<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alla_filer_i_webbklienten_finns_med() {
+        let mapp = concat!(env!("CARGO_MANIFEST_DIR"), "/../../clients/web");
+        for fil in std::fs::read_dir(mapp).unwrap() {
+            let namn = fil.unwrap().file_name().into_string().unwrap();
+            assert!(namn == "index.html" || FILER.iter().any(|(n, ..)| *n == namn), "{namn} saknas i FILER");
+        }
+    }
 
     #[test]
     fn sessionen_upphor_efter_en_tid_utan_anrop() {

@@ -95,3 +95,23 @@ async fn annat_foretags_ar_och_datum_utanfor_aret_nekas() {
     let fel = bank::skapa_avstamning(&db, &ctx, ar, 1930, dag(2025, 12, 31), Ore(0), None, "").await;
     assert!(matches!(fel, Err(Fel::Regel(_))));
 }
+
+#[tokio::test]
+async fn avstamning_kan_provkoras_utan_att_sparas() {
+    use grundbok_core::command::{execute, Command};
+    let (db, ctx) = setup().await;
+    let v = bokfor(&db, &ctx, dag(2026, 3, 1), &[(1930, 50_000), (3001, -50_000)]).await;
+    let cmd = || -> Command {
+        serde_json::from_value(serde_json::json!({ "command": "skapa_avstamning", "payload": {
+            "ar_id": v.verifikation.ar_id, "konto": 1930, "datum": "2026-03-31", "bank_ore": 50_000 } }))
+        .unwrap()
+    };
+    let moduler = grundbok_core::modul::ModulRegistry::new();
+    let antal = async || -> (i64,) { sqlx::query_as("SELECT COUNT(*) FROM avstamning").fetch_one(db.pool()).await.unwrap() };
+
+    let prov = execute(&db, &moduler, &ctx, cmd(), true).await.unwrap();
+    assert_eq!(prov.result["bokfort_ore"], 50_000);
+    assert_eq!(antal().await.0, 0);
+    execute(&db, &moduler, &ctx, cmd(), false).await.unwrap();
+    assert_eq!(antal().await.0, 1);
+}

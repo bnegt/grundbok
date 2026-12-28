@@ -758,7 +758,7 @@ impl Command {
             CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
             CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en befintlig standardregel för bankrader" },
             CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en standardregel för bankrader" },
-            CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En avstämning är låst. Gör en ny i stället."), beskrivning: "Registrera låst bankavstämning" },
+            CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("En avstämning är låst. Gör en ny i stället."), beskrivning: "Registrera låst bankavstämning" },
             CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till post i inventarieförteckningen" },
             CommandSpec { command: "uppdatera_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra namn, anteckning eller användningstid på ett inventarie" },
             CommandSpec { command: "ta_bort_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett inventarie som inte ingår i en bokförd avskrivning" },

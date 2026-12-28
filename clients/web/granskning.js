@@ -18,9 +18,11 @@ export function kontotabell(rubrik, rader) {
  * Formulär i två steg: servern provkör, användaren ser resultatet och bokför sedan exakt samma uppgifter.
  * Utan `kommando` ger `uppgifter` både kommandot och uppgifterna: [kommando, payload].
  * Ger `uppgifter` inget tillbaka finns det inget att bokföra.
+ * `lasFast` lägger till det som visades i uppgifterna, så att servern nekar om det har ändrats sedan dess.
  */
 export function medGranskning({
   foretag, kommando, faltlista, uppgifter, visa, klar, rubrik = "Så här bokförs det", knapp = "Bokför",
+  lasFast = (payload) => payload,
 }) {
   const granskning = el("section", { hidden: true, "aria-label": "Granska" });
   const form = formular("Granska", faltlista, async (data) => {
@@ -28,8 +30,9 @@ export function medGranskning({
     if (!svar) return;
     const [namn, payload] = kommando ? [kommando, svar] : svar;
     const resultat = await provkor(foretag.id, namn, payload);
+    const slutliga = lasFast(payload, resultat);
     const nyckel = crypto.randomUUID();
-    const bokfor = formular(knapp, [], async () => klar(await utfor(foretag.id, namn, payload, nyckel)));
+    const bokfor = formular(knapp, [], async () => klar(await utfor(foretag.id, namn, slutliga, nyckel)));
     granskning.replaceChildren(el("h2", {}, rubrik), ...visa(resultat), bokfor,
       el("button", { type: "button", class: "lank", onclick: () => {
         granskning.hidden = true;

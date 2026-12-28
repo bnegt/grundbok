@@ -41,6 +41,8 @@ pub(crate) struct Kommando {
     pub orsakad_av: Option<i64>,
     /// Händelsen som kommandot ångrar.
     pub angrar: Option<i64>,
+    /// En provkörning. Inget som kommandot skriver sparas.
+    pub prov: bool,
     /// Sätts när kommandots första transaktion har sparats.
     pub handelse_id: OnceLock<i64>,
 }
@@ -69,8 +71,22 @@ impl ForetagCtx {
         self.med_kommando("angra_handelse".into(), None, Some(handelse_id))
     }
 
+    /// Samma företag och aktör, för att provköra ett kommando. Transaktionerna rullas tillbaka i stället för att sparas.
+    pub(crate) fn for_prov(&self, namn: impl Into<String>) -> Self {
+        let kommando = Kommando {
+            namn: namn.into(),
+            orsakad_av: None,
+            angrar: None,
+            prov: true,
+            handelse_id: OnceLock::new(),
+        };
+        Self { kommando: Some(Arc::new(kommando)), ..self.clone() }
+    }
+
     fn med_kommando(&self, namn: String, orsakad_av: Option<i64>, angrar: Option<i64>) -> Self {
-        let kommando = Kommando { namn, orsakad_av, angrar, handelse_id: OnceLock::new() };
+        // Det ett prov leder till är också ett prov
+        let prov = self.kommando.as_ref().is_some_and(|k| k.prov);
+        let kommando = Kommando { namn, orsakad_av, angrar, prov, handelse_id: OnceLock::new() };
         Self { kommando: Some(Arc::new(kommando)), ..self.clone() }
     }
 

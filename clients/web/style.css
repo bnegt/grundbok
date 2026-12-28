@@ -89,3 +89,10 @@ a.kort:hover { border-color: var(--accent); }
 .summa th, .summa td { font-weight: 600; }
 tbody th a { color: inherit; }
 caption.konto { color: var(--text); font-weight: 600; }
+
+.knappar { display: flex; flex-wrap: wrap; gap: .5rem; }
+.rulla select { min-width: 5.5rem; }
+.rulla input.bred { min-width: 14rem; }
+details { margin-top: 1.5rem; }
+summary { cursor: pointer; color: var(--accent); min-height: 2.5rem; padding: .35rem 0; }
+.rulla button { white-space: nowrap; }

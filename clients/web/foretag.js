@@ -1,4 +1,5 @@
 import { hamta, utfor } from "./api.js";
+import { aiInstallningar } from "./ai.js";
 import { bankkonton } from "./bankkonton.js";
 import { delagare } from "./delagare.js";
 import { exportera } from "./export.js";
@@ -58,6 +59,7 @@ function grunderna(f, forsta, ladda) {
 }
 
 export function foretaget(sida) {
+  if (sida.del === "ai") return aiInstallningar(sida);
   if (sida.del === "delagare") return delagare(sida);
   if (sida.del === "bankkonton") return bankkonton(sida);
   if (sida.del === "export") return exportera(sida);
@@ -73,6 +75,7 @@ async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }
     && el("p", {}, el("a", { href: `${adress}/delagare` }, "Delägare och fördelning av resultatet")),
     el("p", {}, el("a", { href: `${adress}/export` }, "Exportera bokföringen med kvitton och filer")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/bankkonton` }, "Bankkonton")),
+    farAdministrera && el("p", {}, el("a", { href: `${adress}/ai` }, "AI och kvittoavläsning")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/anvandare` }, "Användare och vad de får göra")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/nycklar` }, "API-nycklar för andra program"))];
   if (!farAdministrera) {

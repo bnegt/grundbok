@@ -2365,8 +2365,35 @@ async fn ai_discover_ep(
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let base_url = server_public_url(&headers);
-    let ov = ai_providers::oversikt(&base_url, ctx.id()).await;
+    let ov = ai_providers::oversikt_for_foretag(&state.db, &base_url, ctx.id()).await?;
     Ok(Json(serde_json::to_value(ov).map_err(Fel::Json)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiProbeReq {
+    leverantor: String,
+    #[serde(default)]
+    bas_url: Option<String>,
+    #[serde(default)]
+    api_nyckel: Option<String>,
+}
+
+async fn ai_probe_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<AiProbeReq>,
+) -> ApiResult<Json<ai_providers::ProbeSvar>> {
+    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
+    let res = ai_providers::proba_leverantor(
+        &state.db,
+        ctx.id(),
+        &req.leverantor,
+        req.bas_url.as_deref(),
+        req.api_nyckel.as_deref(),
+    )
+    .await?;
+    Ok(Json(res))
 }
 
 async fn lista_bankregler_ep(
@@ -2898,6 +2925,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(lista_moduler_ep).post(registrera_modul_ep),
         )
         .route("/api/v1/companies/{company_id}/ai/discover", get(ai_discover_ep))
+        .route("/api/v1/companies/{company_id}/ai/probe", post(ai_probe_ep))
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn(webb::sessionsskydd))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))

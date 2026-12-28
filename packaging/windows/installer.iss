@@ -3,12 +3,12 @@
 
 [Setup]
 AppName=Grundbok
-AppVersion=0.1.1
+AppVersion=0.1.2
 AppPublisher=Grundbok
 DefaultDirName={autopf}\Grundbok
 DefaultGroupName=Grundbok
 OutputDir=..\..\dist
-OutputBaseFilename=Grundbok-Setup-0.1.1
+OutputBaseFilename=Grundbok-Setup-0.1.2
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest

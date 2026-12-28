@@ -31,8 +31,8 @@ Grundbok består av fem delar i samma Rust-arbetsyta:
 
 | System | Gör så här |
 |---|---|
-| Windows | Kör `Grundbok-Setup-0.1.1.exe`. Starta sedan **Grundbok** från startmenyn |
-| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.1_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
+| Windows | Kör `Grundbok-Setup-0.1.2.exe`. Starta sedan **Grundbok** från startmenyn |
+| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.2_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
 | Annan Linux | Se [Installera från källkoden](#installera-från-källkoden) |
 
 Filerna finns på [sidan för den senaste versionen](https://github.com/bnegt/grundbok/releases/latest). Uppgradera genom att avsluta Grundbok och installera den nya versionen ovanpå. Säkerhetskopiera gärna datakatalogen först.

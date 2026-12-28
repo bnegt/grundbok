@@ -13,6 +13,10 @@ struct Miljo {
 }
 
 async fn miljo() -> Miljo {
+    miljo_med_ar_fran(1).await
+}
+
+async fn miljo_med_ar_fran(manad: u32) -> Miljo {
     let db = Db::connect_memory().await.unwrap();
     let uid = foretag::skapa_anvandare(&db, "eva", "Eva Test", "eva@example.se", "hemligt123").await.unwrap();
     let nytt = NyttForetag {
@@ -22,7 +26,7 @@ async fn miljo() -> Miljo {
         metod: Metod::Faktura,
         momsregistrerad: false,
         momsperiod: None,
-        ar_borjar: Some(1),
+        ar_borjar: Some(manad as _),
     };
     let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
     let ctx = ForetagCtx::new(f.id, Actor::new(uid, "eva", "test"));
@@ -343,4 +347,106 @@ async fn hela_kontoplanen_for_aktiebolag_har_rutor_i_ink2r() {
         })
         .collect();
     assert_eq!(saknas, Vec::<i64>::new());
+}
+
+mod blankett {
+    use super::*;
+    use grundbok_core::ink2_blankett::{self, Blankett, BlankettRad};
+    use serde_json::{json, Value};
+
+    async fn hamta(m: &Miljo, ar: &Rakenskapsar) -> Blankett {
+        ink2_blankett::berakna(&m.db, &m.ar(ar.id).await).await.unwrap()
+    }
+
+    async fn spara(m: &Miljo, ar: &Rakenskapsar, uppgifter: Value) -> grundbok_core::Result<Blankett> {
+        let uppgifter: BTreeMap<String, Option<Value>> = serde_json::from_value(uppgifter).unwrap();
+        ink2_blankett::spara(&m.db, &m.ctx, ar.id, &uppgifter).await
+    }
+
+    fn kr(rader: &[BlankettRad], ruta: &str) -> Vec<Option<i64>> {
+        rader.iter().filter(|r| r.ruta == ruta).map(|r| r.kronor).collect()
+    }
+
+    fn med_kod(rader: &[BlankettRad], kod: u16) -> &BlankettRad {
+        rader.iter().find(|r| r.kod == kod).unwrap()
+    }
+
+    #[tokio::test]
+    async fn vinst_forlust_och_underskott_flyttas_mellan_sidorna() {
+        let m = miljo().await;
+        // Förlust 2024 på 30 000 kr, vinst 2025 på 100 000 kr
+        let ar24 = m.bokfor(2024, &[(5010, 30_000), (1930, -30_000)]).await;
+        let ar25 = m.bokfor(2025, &[(1930, 100_000), (3004, -100_000)]).await;
+
+        let b = hamta(&m, &ar24).await;
+        assert_eq!([kr(&b.resultat, "3.26"), kr(&b.resultat, "3.27")], [[None], [Some(30_000)]]);
+        assert_eq!([kr(&b.justeringar, "4.1"), kr(&b.justeringar, "4.2")], [[None], [Some(30_000)]]);
+        assert_eq!([kr(&b.justeringar, "4.15"), kr(&b.justeringar, "4.16")], [[None], [Some(30_000)]]);
+        assert_eq!([kr(&b.huvudblankett, "1.1"), kr(&b.huvudblankett, "1.2")], [[None], [Some(30_000)]]);
+
+        let b = hamta(&m, &ar25).await;
+        assert_eq!([kr(&b.resultat, "3.26"), kr(&b.justeringar, "4.1")], [[Some(100_000)], [Some(100_000)]]);
+        assert_eq!(kr(&b.justeringar, "4.14a"), [Some(30_000)]);
+        assert_eq!([kr(&b.justeringar, "4.15"), kr(&b.huvudblankett, "1.1")], [[Some(70_000)], [Some(70_000)]]);
+        assert_eq!(kr(&b.huvudblankett, "1.2"), [None]);
+        assert_eq!(med_kod(&b.resultat, 7410).konton, [3004]);
+    }
+
+    #[tokio::test]
+    async fn alla_rutor_finns_en_gang_med_egen_faltkod() {
+        let m = miljo().await;
+        let ar = m.bokfor(2025, &[(1930, 1_000), (3004, -1_000)]).await;
+        let b = hamta(&m, &ar).await;
+        let delar = [&b.huvudblankett, &b.tillgangar, &b.eget_kapital_och_skulder, &b.resultat, &b.justeringar, &b.ovriga_uppgifter];
+        let koder: Vec<u16> = delar.iter().flat_map(|d| d.iter().map(|r| r.kod)).collect();
+        let unika: std::collections::BTreeSet<u16> = koder.iter().copied().collect();
+        assert_eq!(koder.len(), unika.len());
+        // 18 på sidan 1, 50 i balansräkningen, 34 i resultaträkningen, 38 justeringar och 6 övriga uppgifter
+        assert_eq!(delar.map(|d| d.len()), [18, 26, 24, 34, 38, 6]);
+    }
+
+    #[tokio::test]
+    async fn uppgifter_for_hand_sparas_aven_nar_aret_ar_avslutat() {
+        let m = miljo().await;
+        let ar = m.bokfor(2025, &[(1930, 1_000), (3004, -1_000)]).await;
+        for fel in [json!({ "1.1": 5 }), json!({ "9.9": null }), json!({ "1.8": -1 }), json!({ "1.8": 1.5 }), json!({ "revision": "kanske" }), json!({ "varuinkop": "3.7" })] {
+            assert!(spara(&m, &ar, fel.clone()).await.is_err(), "{fel}");
+        }
+        let mut tx = m.db.begin_handelse(&m.ctx, "prov").await.unwrap();
+        sqlx::query("UPDATE rakenskapsar SET stangt = 1 WHERE id = ?").bind(ar.id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let b = spara(&m, &ar, json!({ "1.8": 1_500_000, "4.21": 20, "revision": "nej", "ovriga_upplysningar": true })).await.unwrap();
+        assert_eq!([kr(&b.huvudblankett, "1.8"), kr(&b.ovriga_uppgifter, "4.21")], [[Some(1_500_000)], [Some(20)]]);
+        assert_eq!(b.fragor.iter().map(|f| f.svar.as_deref()).collect::<Vec<_>>(), [None, Some("nej")]);
+        assert!(b.ovriga_upplysningar);
+
+        // null tar bort bara den uppgiften
+        let b = spara(&m, &ar, json!({ "1.8": null })).await.unwrap();
+        assert_eq!([kr(&b.huvudblankett, "1.8"), kr(&b.ovriga_uppgifter, "4.21")], [[None], [Some(20)]]);
+    }
+
+    #[tokio::test]
+    async fn varuinkop_foljer_valet_aven_nasta_ar() {
+        let m = miljo().await;
+        m.konto(4010).await;
+        let ar25 = m.bokfor(2025, &[(4010, 1_000), (1930, -1_000)]).await;
+        let ar26 = m.bokfor(2026, &[(4010, 2_000), (1930, -2_000)]).await;
+        let b = hamta(&m, &ar25).await;
+        assert_eq!([kr(&b.resultat, "3.5"), kr(&b.resultat, "3.6")], [[None], [Some(1_000)]]);
+        spara(&m, &ar25, json!({ "varuinkop": "3.5" })).await.unwrap();
+        for (ar, belopp) in [(&ar25, 1_000), (&ar26, 2_000)] {
+            let b = hamta(&m, ar).await;
+            assert_eq!([kr(&b.resultat, "3.5"), kr(&b.resultat, "3.6")], [[Some(belopp)], [None]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn brutet_ar_och_rutor_med_tva_tecken() {
+        let m = miljo_med_ar_fran(7).await;
+        m.konto(8210).await;
+        let ar = m.bokfor(2025, &[(1930, -500), (8210, 500)]).await;
+        let b = hamta(&m, &ar).await;
+        assert_eq!((med_kod(&b.resultat, 7416).kronor, med_kod(&b.resultat, 7520).kronor), (None, Some(500)));
+        assert_eq!((b.start.as_str(), b.slut.as_str()), ("2024-07-01", "2025-06-30"));
+    }
 }

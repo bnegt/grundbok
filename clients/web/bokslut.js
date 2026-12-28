@@ -7,7 +7,7 @@ const UPPLYSNINGAR = [["u1", "Upplysning U1"], ["u2", "Upplysning U2"], ["u3", "
 // Skatten räknas ur bokföringen och kan inte ändras här
 const BOKFORD_SKATT = "4.3a";
 
-const DELAR = { skatt: ["Skatt och periodiseringsfonder", skatt], genomgang: ["Genomgång före årsavslutet", genomgang] };
+const DELAR = { skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], genomgang: ["Genomgång före årsavslutet", genomgang] };
 
 export async function bokslut(sida) {
   const { foretag, fraga, adress, gaTill } = sida;
@@ -51,7 +51,8 @@ async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen
           ? "Bolagsskatten stämmer med beräkningen"
           : `Beräknad skatt ${kronor(ink.beraknad_bolagsskatt_kr)}, bokförd ${kronor(ink.bokford_skatt_kr)}`),
         uppgift(el("a", { href: till("genomgang") }, "Genomgång"), gjord.genomgang
-          ? `Gjord av ${gjord.genomgang.av} ${lokalDag(gjord.genomgang.tid)}` : "Inte gjord än")),
+          ? `Gjord av ${gjord.genomgang.av} ${lokalDag(gjord.genomgang.tid)}` : "Inte gjord än"),
+        uppgift(el("a", { href: till("ink2") }, "Inkomstdeklaration 2"), "Siffrorna så här långt, ruta för ruta")),
     ] : []),
     ...(farSkriva && foretaget.metod === "kontant" ? [el("details", {}, el("summary", {}, "Ta upp obetalda fakturor vid årets slut"),
       el("p", {}, "Med kontantmetoden bokförs fakturor som inte var betalda när året tog slut, både dina egna och leverantörernas."),
@@ -124,6 +125,10 @@ async function avslutat(s) {
         })),
     ] : []),
     ...(bolag ? await stamma(s) : []),
+    ...(bolag ? [
+      el("h2", {}, "Inkomstdeklaration 2"),
+      el("p", {}, el("a", { href: s.till("ink2") }, "Visa blanketten ruta för ruta")),
+    ] : []),
   ];
 }
 
@@ -220,6 +225,68 @@ function justeringar({ foretag, ar, ink, farAndra, igen }) {
     await utfor(foretag.id, "ab_spara_skattejusteringar", { ar_id: ar.id, justeringar: belopp });
     igen();
   });
+}
+
+/* Inkomstdeklaration 2 ruta för ruta */
+
+async function ink2({ foretag, ar, las, farSkriva, till, igen }) {
+  const b = await las("ink2/form");
+  const konto = (k) => el("a", { href: `#/${foretag.id}/rapporter/huvudbok?ar=${ar.id}&konto=${k}` }, k);
+  // Ett tryckt tecken på blanketten visas framför beloppet, så att det går att jämföra rakt av
+  const belopp = (r) => r.kronor === null ? "" : `${r.tecken && `${r.tecken} `}${r.kronor.toLocaleString("sv-SE")}`;
+  const cell = (r) => {
+    if (r.kalla !== "hand") return belopp(r);
+    if (!farSkriva) return r.kronor === null ? "Kontrollera själv" : belopp(r);
+    return el("input", { name: r.ruta, inputmode: "numeric", "aria-label": `${r.ruta} ${r.namn}`, value: r.kronor ?? "", placeholder: "Kontrollera själv" });
+  };
+  const tabell = (rubrik, rader) => el("div", { class: "rulla" }, el("table", {},
+    el("caption", {}, rubrik),
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Ruta"), el("th", { scope: "col" }, ""), el("th", { scope: "col", class: "tal" }, "Kronor"))),
+    el("tbody", {}, rader.map((r) => el("tr", {},
+      el("th", { scope: "row" }, r.ruta),
+      el("td", {}, r.namn, r.konton.length > 0 && el("small", {}, el("br"), "Konto ", r.konton.flatMap((k, i) => [i > 0 && ", ", konto(k)]))),
+      el("td", { class: "tal" }, cell(r)))))));
+  const val = (text, namn, alternativ, valt) => {
+    const falt = lista(text, namn, alternativ);
+    falt.querySelector("select").value = valt;
+    return falt;
+  };
+  const svar = (f) => f.svar ? (f.svar === "ja" ? "Ja" : "Nej") : "Inte besvarad";
+  const blankett = [
+    el("h2", {}, "Sida 1: Inkomstdeklaration 2"),
+    tabell("Underlag för skatt och avgift", b.huvudblankett),
+    farSkriva
+      ? el("div", { class: "val" }, el("label", {}, el("input", { type: "checkbox", name: "ovriga_upplysningar", checked: b.ovriga_upplysningar }), "Övriga upplysningar lämnas i en särskild skrivelse"))
+      : b.ovriga_upplysningar && el("p", {}, "Övriga upplysningar lämnas i en särskild skrivelse."),
+    el("h2", {}, "Sida 2–3: Räkenskapsschema, INK2R"),
+    tabell("Tillgångar", b.tillgangar),
+    tabell("Eget kapital och skulder", b.eget_kapital_och_skulder),
+    farSkriva && val("Varuinköp på konto 4000–4799 hör till", "varuinkop", [["3.6", "3.6 Handelsvaror"], ["3.5", "3.5 Råvaror och förnödenheter"]], b.varuinkop),
+    tabell("Resultaträkning", b.resultat),
+    el("h2", {}, "Sida 4: Skattemässiga justeringar, INK2S"),
+    !ar.stangt && el("p", {}, "Justeringarna ändras under ", el("a", { href: till("skatt") }, "Skatt och fonder"), "."),
+    tabell("Skattemässiga justeringar", b.justeringar),
+    tabell("Övriga uppgifter", b.ovriga_uppgifter),
+    farSkriva
+      ? b.fragor.map((f) => val(f.text, f.id, [["", "Inte besvarad"], ["ja", "Ja"], ["nej", "Nej"]], f.svar ?? ""))
+      : el("dl", {}, b.fragor.map((f) => uppgift(f.text, svar(f)))),
+  ];
+  return [
+    el("p", {}, "Det här är ett underlag. Grundbok lämnar inte in något, så för över siffrorna till din deklaration hos Skatteverket."),
+    !ar.stangt && el("p", { class: "obs" }, "Året är inte avslutat än, så siffrorna kan ändras."),
+    b.varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" }, el("h2", {}, "Kontrollera själv"), el("ul", {}, b.varningar.map((v) => el("li", {}, v)))),
+    ...(farSkriva ? [formular("Spara uppgifterna", blankett, async (data) => {
+      const uppgifter = { ovriga_upplysningar: data.has("ovriga_upplysningar") || null, varuinkop: data.get("varuinkop") };
+      for (const f of b.fragor) uppgifter[f.id] = data.get(f.id) || null;
+      for (const r of [...b.huvudblankett, ...b.ovriga_uppgifter].filter((r) => r.kalla === "hand")) {
+        const rent = data.get(r.ruta).replace(/\s/g, "");
+        if (rent && !/^\d{1,12}$/.test(rent)) throw new Error(`”${data.get(r.ruta)}” på ruta ${r.ruta} är inte ett helt antal kronor utan minus`);
+        uppgifter[r.ruta] = rent ? Number(rent) : null;
+      }
+      await utfor(foretag.id, "ab_spara_ink2_uppgifter", { ar_id: ar.id, uppgifter });
+      igen();
+    })] : blankett),
+  ];
 }
 
 async function genomgang({ foretag, ar, las, farAndra, till, gaTill }) {

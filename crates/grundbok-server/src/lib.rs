@@ -332,6 +332,7 @@ fn default_version() -> String {
         hamta_arsbokslut_ep,
         sparat_arsbokslut_pdf_ep,
         ink2_ep,
+        ink2_blankett_ep,
         ink4_ep,
         ab_agarskuld_ep,
         avskrivning_ep,
@@ -1779,6 +1780,19 @@ async fn ink2_ep(
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let ink = ink2::berakna(&state.db, &ar).await?;
     Ok(Json(serde_json::to_value(ink).map_err(Fel::Json)?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/ink2/form", responses((status = 200)))]
+async fn ink2_blankett_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let blankett = grundbok_core::ink2_blankett::berakna(&state.db, &ar).await?;
+    Ok(Json(serde_json::to_value(blankett).map_err(Fel::Json)?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/ab/owner-debt", responses((status = 200)))]
@@ -3496,6 +3510,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(sparat_arsbokslut_pdf_ep),
         )
         .route("/api/v1/companies/{company_id}/closing/ink2", get(ink2_ep))
+        .route("/api/v1/companies/{company_id}/closing/ink2/form", get(ink2_blankett_ep))
         .route("/api/v1/companies/{company_id}/closing/ink4", get(ink4_ep))
         .route("/api/v1/companies/{company_id}/ab/owner-debt", get(ab_agarskuld_ep))
         .route("/api/v1/companies/{company_id}/depreciation", get(avskrivning_ep))

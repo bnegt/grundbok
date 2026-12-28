@@ -360,6 +360,7 @@ impl Miljo {
         self.kor(&c, "ab_spara_skattejusteringar", json!({ "ar_id": ar, "justeringar": { "4.5b": 1_000, "4.14a": 500 } })).await;
         let klara: Vec<&str> = grundbok_core::ab_bokslut::GENOMGANG.iter().map(|(id, _)| *id).collect();
         self.kor(&c, "ab_spara_genomgang", json!({ "ar_id": ar, "klara": klara })).await;
+        self.kor(&c, "ab_spara_ink2_uppgifter", json!({ "ar_id": ar, "uppgifter": { "1.8": 100, "revision": "nej" } })).await;
         self.kor(&c, "ab_bokfor_bolagsskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_avrakna_fskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_bokfor_agarskuld", json!({ "datum": "2024-05-01", "namn": "Ägaren", "slag": "lan", "motkonto": 1910, "belopp": 1_000, "text": "Lån" })).await;

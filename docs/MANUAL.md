@@ -601,7 +601,7 @@ cargo run -p grundbok-migrate -- verify \
 Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och med det sjunde året efter utgången av det kalenderår då räkenskapsåret avslutades.
 
 Säkerhetskopiera regelbundet:
-1. Hela `--data-dir` (både `grundbok.sqlite3` och mappen `filer/`), **eller**
+1. Hela `--data-dir` (databasen `grundbok.sqlite3`, mappen `filer/` och eventuell plugin-data under `plugins/<namn>/data/`), **eller**
 2. Ladda ner allt under **Företaget → Exportera bokföringen**, eller med `GET /api/v1/companies/{id}/package`. Zip-filen innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler, undertecknade årsbokslut och fakturamallens bilder.
 
 Zip-filen är till för arkivet, revisorn eller ett annat program, och går inte att läsa in i Grundbok igen. För att kunna återställa Grundbok behövs `--data-dir`.
@@ -615,12 +615,162 @@ En ny version uppgraderar databasens schema själv när den startar. Går något
 
 ---
 
-## 9. Modulsystem (t.ex. lagermodul)
+## 9. Moduler och plugin
 
-Grundbok stöder både **inbyggda Rust-moduler** och **externa moduler**:
+Grundbok kan byggas ut på tre olika sätt. Välj det som passar behovet bäst:
 
-- **Inbyggd modul i samma binär (`--features lager`):** `crates/grundbok-mod-lager` implementerar traitet `grundbok_core::modul::Modul`, skapar sina egna `mod_lager_*`-tabeller, rör aldrig bokföringstabellerna direkt (skyddade av BFL-triggers) och reagerar automatiskt på `faktura.utfardad` för att dra eller återföra lagersaldo. Starta servern med:
+| Sätt | När passar det? | Eget UI i Grundbok? | Körs av Grundbok? |
+|---|---|---|---|
+| **Plugin (protokoll 1)** | Fristående tillägg i valfritt språk med egna sidor i webbklienten (t.ex. `bnegt/grundbok_lon` för löner till flera anställda) | Ja, i isolerad ram (`iframe`) | Ja, laddas ner från GitHub-release och startas av Grundbok |
+| **Extern modul + webhooks** | En redan befintlig tjänst (t.ex. en webbshop eller ett tidsystem) som reagerar på händelser och anropar API:et med API-nyckel | Nej (egen webbadress) | Nej, du driver tjänsten själv |
+| **Inbyggd Rust-modul** | Tät integration som kompileras in i `grundbok-server` (t.ex. `grundbok-mod-lager` med `--features lager`) | Nej (egna API-vägar) | Ja, i samma binär |
+
+### Inbyggd modul (`--features lager`)
+`crates/grundbok-mod-lager` implementerar traitet `grundbok_core::modul::Modul`, skapar sina egna `mod_lager_*`-tabeller, rör aldrig bokföringstabellerna direkt (skyddade av BFL-triggers) och reagerar automatiskt på `faktura.utfardad` för att dra eller återföra lagersaldo. Starta servern med:
+```bash
+cargo run -p grundbok-server --features lager -- --local --data-dir ./data
+```
+
+### Extern modul med webhooks
+Registrera modulen via `POST /api/v1/companies/{id}/modules` och prenumerera på HMAC-signerade webhooks via `POST /api/v1/companies/{id}/webhooks`. UI:t kan anropa `GET /api/v1/companies/{id}/modules` för att upptäcka vilka moduler som är aktiva.
+
+---
+
+### Plugin (protokoll 1)
+
+> **Status för protokoll 1:** Protokoll 1 låses först när det första officiella pluginet (`bnegt/grundbok_lon`) fungerar från början till slut på både Linux och Windows och `/checks` är grönt.
+
+Ett plugin är ett eget program i valfritt språk (Rust, Go, Python, Node m.m.). Grundbok hämtar det från en publik GitHub-release, startar det som en lokal barnprocess, visar dess sidor i en isolerad ram i webbklienten och låter det bokföra genom det vanliga HTTP-API:et. Pluginet rör aldrig Grundboks databas.
+
+#### Installera, aktivera, uppdatera och ta bort
+
+- **I skrivbordsprogrammet (`grundbok`):** Öppna **Företaget → Plugin**. Administratören (som måste vara admin i alla företag i databasen) kan granska en GitHub-release (t.ex. `bnegt/grundbok_lon`), läsa varningen och installera, uppdatera eller ta bort pluginet. Officiella plugin (`bnegt/*`) märks som officiella; tredjepartsplugin kräver extra bekräftelse.
+- **På en server (`grundbok-server`):** Av säkerhetsskäl installeras, uppdateras och tas plugin bara bort i terminalen av serverns administratör:
   ```bash
-  cargo run -p grundbok-server --features lager -- --local --data-dir ./data
+  grundbok-server --data-dir /var/lib/grundbok plugin list
+  grundbok-server --data-dir /var/lib/grundbok plugin install bnegt/grundbok_lon
+  grundbok-server --data-dir /var/lib/grundbok plugin update lon
+  grundbok-server --data-dir /var/lib/grundbok plugin remove lon
+  # Lägg till --ta-bort-data om även pluginets sparade filer i data/ ska raderas
   ```
-- **Extern modul (valfritt språk):** Registrera modulen via `POST /api/v1/companies/{id}/modules` och prenumerera på signerade webhooks via `POST /api/v1/companies/{id}/webhooks`. UI:t kan alltid anropa `GET /api/v1/companies/{id}/modules` för att upptäcka vilka moduler som är aktiva.
+  Tredjepartsplugin kräver `--bekrafta-tredjepart`.
+- **Aktivera per företag:** En företagsadministratör aktiverar eller stänger av ett installerat plugin under **Företaget → Plugin** (eller via kommandona `aktivera_plugin` och `stang_av_plugin`). Aktiveringen loggas i ändringsloggen.
+- **Uppdateringar sker bara på begäran:** Grundbok uppdaterar aldrig plugin automatiskt. Om en uppdatering begär fler rättigheter än företaget tidigare godkänt blockeras pluginet för det företaget tills en administratör godkänner de nya rättigheterna.
+- **Återgång vid trasig uppdatering:** Före varje uppdatering kopieras `<data-dir>/plugins/<namn>/data/` till `data-backup-<version>/`. Om den nya versionen kraschar eller inte svarar med en port inom uppstartstiden återgår Grundbok automatiskt till föregående version och dess kopierade data. Ett trasigt plugin hindrar aldrig Grundbok från att starta.
+
+#### Säkerhet och vad isoleringen skyddar
+
+- **Vad isoleringen skyddar:** Pluginets webbsidor visas i en `iframe` med `Content-Security-Policy: sandbox allow-scripts allow-forms allow-downloads; frame-ancestors 'self'` **utan** `allow-same-origin`. `Cookie` och `Authorization` tas bort innan anrop skickas till pluginet, och pluginet kan inte självt lätta på CSP eller sätta cookies. Ett plugin kan därför aldrig komma åt användarens inloggning i Grundbok, och det kan **aldrig** få rättigheten `admin`.
+- **Vad isoleringen *inte* skyddar mot:** Ett plugin är fortfarande ett vanligt program som körs som din användare på din dator (eller under systemd-tjänstens användare på en server) och kan läsa filer som användaren har tillgång till. Installera bara plugin du litar på.
+
+#### Var pluginets data ligger och säkerhetskopiering
+
+Varje plugin installeras under `<data-dir>/plugins/<namn>/`:
+- `<version>/` – uppackat program och resurser för respektive version.
+- `data/` – pluginets egna filer (t.ex. egen SQLite-databas eller mallar). Sökvägen skickas i miljövariabeln `GRUNDBOK_PLUGIN_DATA` och i fältet `data_dir` vid uppstart.
+- `installerat.json` – metadata om installerad version, GitHub-projektets numeriska id (skydd mot övertaget projektnamn) och godkända metadata.
+
+Eftersom `data/` ligger inuti `--data-dir` följer all plugindata automatiskt med när du säkerhetskopierar `--data-dir`. När ett plugin tas bort behålls `data/` om man inte uttryckligen anger `--ta-bort-data` (eller `?ta_bort_data=true`).
+
+#### Protokoll 1: skriva ett eget plugin
+
+##### 1. Manifest (`grundbok-plugin.json`)
+Varje GitHub-release måste innehålla filen `grundbok-plugin.json` samt en `.zip`-fil per operativsystem/arkitektur (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-aarch64`, `macos-x86_64`). Exempel baserat på `bnegt/grundbok_lon`:
+
+```json
+{
+  "namn": "lon",
+  "titel": "Lön",
+  "version": "0.1.0",
+  "protokoll": 1,
+  "minst_grundbok": "0.1.2",
+  "ratter": ["las", "skriv"],
+  "former": ["ab", "enskild", "hb", "kb"],
+  "system": {
+    "linux-x86_64": {
+      "fil": "grundbok-lon-linux-x86_64.zip",
+      "startprogram": "grundbok-lon",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "windows-x86_64": {
+      "fil": "grundbok-lon-windows-x86_64.zip",
+      "startprogram": "grundbok-lon.exe",
+      "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  }
+}
+```
+
+- `namn`: små bokstäver `a–z`, siffror, `-` eller `_` (börjar med `a–z`, max 40 tecken).
+- `ratter`: delmängd av `["las", "forslag", "skriv"]`. `"admin"` nekas alltid.
+- `former`: valfri lista med bolagsformer som stöds (`"enskild"`, `"ab"`, `"hb"`, `"kb"`). Tom lista betyder alla.
+- Zip-filen kontrolleras mot `sha256` och får inte innehålla symboliska länkar eller sökvägar utanför katalogen.
+
+##### 2. Uppstart och nedstängning
+Grundbok startar `<startprogram>` med arbetskatalog `<data-dir>/plugins/<namn>/<version>/` och miljövariablerna:
+- `GRUNDBOK_URL` – lokal adress till Grundboks HTTP-API (t.ex. `http://127.0.0.1:8100`).
+- `GRUNDBOK_PLUGIN_DATA` – absolut sökväg till `<data-dir>/plugins/<namn>/data`.
+- `GRUNDBOK_PLUGIN_NAMN` – pluginets namn (t.ex. `lon`).
+- `GRUNDBOK_PROTOKOLL` – `"1"`.
+
+Direkt efter start skriver Grundbok **en JSON-rad** på pluginets `stdin` och håller `stdin` öppet:
+```json
+{"protokoll":1,"token":"gb_plg_...","hemlighet":"...","grundbok_url":"http://127.0.0.1:8100","data_dir":"/var/lib/grundbok/plugins/lon/data"}
+```
+
+1. Pluginet läser raden från `stdin`, öppnar en HTTP-server på en ledig lokal port på `127.0.0.1` (`127.0.0.1:0`) och skriver portnumret som **första raden på `stdout`** (t.ex. `49123` eller `{"port":49123}`), och spolar (`flush`) `stdout`.
+2. Pluginet ska fortsätta övervaka `stdin` i bakgrunden: **när `stdin` stängs (EOF) ska pluginet avsluta sig självt snyggt.** (Grundbok kopplar även barnprocessen med `PR_SET_PDEATHSIG` på Linux och ett Job Object med `KILL_ON_JOB_CLOSE` på Windows så att inget blir kvar om Grundbok dödas.)
+3. Om pluginet kraschar startar Grundbok om det högst tre gånger; därefter markeras det med fel och resten av Grundbok fortsätter fungera som vanligt.
+
+##### 3. HTTP-headers från Grundbok-proxyn
+Webbläsaren öppnar pluginet på `/plugin/<namn>/<biljett>/…`. Grundbok tar bort `Cookie` och `Authorization` och lägger till dessa headers på varje anrop till pluginets lokala HTTP-server:
+
+| Header | Betydelse |
+|---|---|
+| `X-Grundbok-Secret` | Den delade `hemlighet` som skickades på `stdin`. Kontrollera alltid att den stämmer! |
+| `X-Grundbok-Company-Id` | Företagets numeriska id |
+| `X-Grundbok-User-Id` | Inloggad användares numeriska id |
+| `X-Grundbok-User-Name` | Användarens användarnamn |
+| `X-Grundbok-User-Rights` | Kommaseparerade effektiva rättigheter (snittet av pluginets och användarens rättigheter, t.ex. `las,skriv`) |
+| `X-Grundbok-Ticket` | Användarens tillfälliga biljett (används i `X-Plugin-Ticket` vid anrop till Grundboks API) |
+| `X-Grundbok-Base-Path` | `/plugin/<namn>/<biljett>` – prefixa länkar, formulär och statiska filer med denna sökväg |
+
+Relativa `Location`-omdirigeringar från pluginet (`/sida`) skrivs automatiskt om till `/plugin/<namn>/<biljett>/sida`. Biljetten maskas automatiskt i Grundboks loggar (`/plugin/<namn>/***/…`).
+
+##### 4. Bokföra genom Grundboks API (`dry_run` och `Idempotency-Key`)
+Pluginet anropar `GRUNDBOK_URL` med sin egen `token` från `stdin` i `Authorization: Bearer <token>`. Token gäller bara företag där pluginet är aktiverat.
+
+- **Läsning** (`GET /api/v1/companies/{id}/…`) kräver att pluginet har `"las"`.
+- **Skrivning** (`POST /api/v1/companies/{id}/commands`) kräver dessutom användarens biljett i headern `X-Plugin-Ticket`. Rättigheten som gäller är snittet av vad både pluginet och användaren har. Biljetten slutar gälla så fort användaren loggar ut, byter lösenord eller tas bort som medlem.
+- I ändringsloggen syns den faktiska användaren med kanalen `plugin:<namn>` (t.ex. `plugin:lon`).
+
+Provkör alltid en bokföring med `?dry_run=true` och skicka en stabil `Idempotency-Key` (t.ex. lönekörningens id) vid den riktiga bokföringen så att en omstart eller ett dubbelklick aldrig skapar dubbletter:
+
+```bash
+# 1. Provkör (sparar inget, visar konton och belopp)
+curl -s -X POST "$GRUNDBOK_URL/api/v1/companies/$COMPANY_ID/commands?dry_run=true" \
+  -H "Authorization: Bearer $PLUGIN_TOKEN" \
+  -H "X-Plugin-Ticket: $TICKET" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "command": "bokfor_verifikation",
+    "payload": {
+      "datum": "2026-01-25",
+      "text": "Lön januari 2026",
+      "motpart": "Anställda",
+      "rader": [
+        { "konto": 7210, "ore": 6500000 },
+        { "konto": 2710, "ore": -1950000 },
+        { "konto": 1930, "ore": -4550000 }
+      ]
+    }
+  }'
+
+# 2. Bokför på riktigt med Idempotency-Key
+curl -s -X POST "$GRUNDBOK_URL/api/v1/companies/$COMPANY_ID/commands" \
+  -H "Authorization: Bearer $PLUGIN_TOKEN" \
+  -H "X-Plugin-Ticket: $TICKET" \
+  -H "Idempotency-Key: lon-2026-01-korning-1" \
+  -H "Content-Type: application/json" \
+  -d '{ ... }'
+```

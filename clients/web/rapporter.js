@@ -4,6 +4,9 @@ import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 import { reskontra } from "./reskontra.js";
 
+// Rapporterna som går att visa för en del av året
+const MED_PERIOD = ["resultat", "balans", "huvudbok"];
+
 const RAPPORTER = {
   resultat: ["Resultaträkning", resultat],
   balans: ["Balansräkning", balans],
@@ -42,15 +45,70 @@ export async function rapporter(sida) {
   const [rubrik, bygg] = RAPPORTER[vald];
   const { ar, valt } = await hamtaAr(foretag, fraga);
   if (!valt) return [el("h1", {}, "Rapporter"), el("p", {}, "Inget är bokfört än.")];
-  const till = (rapport, val = {}) => `${adress}/${rapport}?${new URLSearchParams({ ar: valt.id, ...val })}`;
+  const period = MED_PERIOD.includes(vald) ? valdPeriod(fraga, valt) : {};
+  // Perioden följer med mellan rapporterna, men inte till ett annat år
+  const till = (rapport, val = {}) => `${adress}/${rapport}?${new URLSearchParams({ ar: valt.id,
+    ...(MED_PERIOD.includes(rapport) && (!val.ar || val.ar === valt.id) && period), ...val })}`;
   return [
     el("div", { class: "rubrikrad" }, el("h1", {}, rubrik), arsval(ar, valt, (id) => gaTill(`${adress}/${vald}?ar=${id}`))),
     el("nav", { class: "flikar", "aria-label": "Rapporter" },
       Object.entries(RAPPORTER).map(([namn, [text]]) => el("a", { href: till(namn), "aria-current": namn === vald && "page" }, text)),
       el("a", { href: `/api/v1/companies/${foretag.id}/reports/sie4?ar_id=${valt.id}`, download: `grundbok-${valt.start}-${valt.slut}.se` },
         "Ladda ner SIE")),
-    ...await bygg({ ...sida, ar: valt, till }),
+    MED_PERIOD.includes(vald) && periodval(valt, period, vald, (p) => {
+      const konto = vald === "huvudbok" && fraga.get("konto");
+      gaTill(`${adress}/${vald}?${new URLSearchParams({ ar: valt.id, ...(konto && { konto }), ...p })}`);
+    }),
+    ...await bygg({ ...sida, ar: valt, till, period: new URLSearchParams(period) }),
   ];
+}
+
+/* Datumen i adressen. Tomt när rapporten gäller hela året. */
+function valdPeriod(fraga, ar) {
+  const { fran, tom } = { fran: fraga.get("fran") || ar.start, tom: fraga.get("tom") || ar.slut };
+  return fran === ar.start && tom === ar.slut ? {} : { fran, tom };
+}
+
+const manad = new Intl.DateTimeFormat("sv-SE", { month: "long", year: "numeric", timeZone: "UTC" });
+const kortManad = new Intl.DateTimeFormat("sv-SE", { month: "short", timeZone: "UTC" });
+
+/* Årets månader, och kvartalen räknade från årets slut så att de stämmer även när det första året är kort. */
+function perioder(ar) {
+  const manader = [];
+  for (let fran = ar.start; fran <= ar.slut;) {
+    const [y, m] = fran.split("-").map(Number);
+    const sista = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+    manader.push({ fran, tom: sista < ar.slut ? sista : ar.slut });
+    fran = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+  }
+  const kvartal = [];
+  for (let i = manader.length; i > 0; i -= 3) kvartal.unshift({ fran: manader[Math.max(i - 3, 0)].fran, tom: manader[i - 1].tom });
+  const text = ({ fran, tom }) => `${kortManad.format(new Date(fran))} – ${manad.format(new Date(tom))}`;
+  return { kvartal: kvartal.map((p) => ({ ...p, text: text(p) })), manader: manader.map((p) => ({ ...p, text: manad.format(new Date(p.fran)) })) };
+}
+
+function periodval(ar, period, rapport, nar) {
+  const { kvartal, manader } = perioder(ar);
+  const nyckel = (p) => `${p.fran}/${p.tom}`;
+  const vald = period.fran ? nyckel(period) : "";
+  const snabbval = [...kvartal, ...manader].some((p) => nyckel(p) === vald) || !vald;
+  const val = (p) => el("option", { value: nyckel(p), selected: nyckel(p) === vald }, p.text);
+  const datum = (namn, text, varde) => el("label", {}, text, " ", el("input", { type: "date", name: namn, value: varde, min: ar.start, max: ar.slut, required: true }));
+  return el("form", { class: "filter period", onsubmit: (e) => {
+    e.preventDefault();
+    nar(Object.fromEntries(new FormData(e.target)));
+  } },
+    el("select", { "aria-label": "Period", onchange: (e) => {
+      const [fran, tom] = e.target.value.split("/");
+      nar(tom ? { fran, tom } : {});
+    } },
+      el("option", { value: "" }, "Hela året"),
+      !snabbval && el("option", { value: vald, selected: true }, "Egna datum"),
+      el("optgroup", { label: "Kvartal" }, kvartal.map(val)), el("optgroup", { label: "Månad" }, manader.map(val))),
+    // Balansräkningen gäller en dag, så där spelar bara den sista dagen roll
+    rapport === "balans" ? el("input", { type: "hidden", name: "fran", value: ar.start }) : datum("fran", "Från", period.fran ?? ar.start),
+    datum("tom", rapport === "balans" ? "Per" : "Till", period.tom ?? ar.slut),
+    el("button", { type: "submit" }, "Visa"));
 }
 
 const belopp = (ore) => el("td", { class: "tal" }, kr(ore));
@@ -80,8 +138,8 @@ const jamforelse = (rapport, ...delar) => {
   ];
 };
 
-async function resultat({ foretag, ar, till }) {
-  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}&jamfor=true`);
+async function resultat({ foretag, ar, till, period }) {
+  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}&jamfor=true&${period}`);
   const f = r.foregaende;
   return jamforelse(r,
     grupp("Intäkter", r.intakter, "Summa intäkter", r.summa_intakter, f, f?.summa_intakter, till),
@@ -89,8 +147,8 @@ async function resultat({ foretag, ar, till }) {
     slutrad("Resultat", r.resultat, f?.resultat));
 }
 
-async function balans({ foretag, ar, till }) {
-  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}&jamfor=true`);
+async function balans({ foretag, ar, till, period }) {
+  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}&jamfor=true&${period}`);
   const f = b.foregaende;
   // Efter årsavslutet ligger resultatet redan på eget kapital
   const inteBokfort = (x) => x && x.summa_tillgangar - x.summa_ek_skulder;
@@ -100,9 +158,9 @@ async function balans({ foretag, ar, till }) {
     Boolean(inteBokfort(b) || inteBokfort(f)) && slutrad("Årets resultat, inte bokfört på eget kapital än", inteBokfort(b), inteBokfort(f)));
 }
 
-async function huvudbok({ foretag, ar, fraga, till, gaTill }) {
+async function huvudbok({ foretag, ar, fraga, till, gaTill, period }) {
   const konto = /^\d{4}$/.test(fraga.get("konto") ?? "") ? fraga.get("konto") : "";
-  const konton = await hamta(`/companies/${foretag.id}/reports/general-ledger?ar_id=${ar.id}${konto && `&konto=${konto}`}`);
+  const konton = await hamta(`/companies/${foretag.id}/reports/general-ledger?ar_id=${ar.id}&${period}${konto && `&konto=${konto}`}`);
   const sokfalt = el("input", { type: "search", inputmode: "numeric", maxlength: 4, value: konto, "aria-label": "Konto",
     placeholder: "Kontonummer, tomt för alla" });
   return [
@@ -111,7 +169,7 @@ async function huvudbok({ foretag, ar, fraga, till, gaTill }) {
       const k = sokfalt.value.trim();
       gaTill(till("huvudbok", k && { konto: k }));
     } }, sokfalt, el("button", { type: "submit" }, "Visa")),
-    konton.length === 0 && el("p", {}, konto ? `Inget är bokfört på konto ${konto} det här året.` : "Inget är bokfört det här året."),
+    konton.length === 0 && el("p", {}, konto ? `Inget är bokfört på konto ${konto} i perioden.` : "Inget är bokfört i perioden."),
     ...konton.map((k) => el("div", { class: "rulla" }, el("table", {},
       el("caption", { class: "konto" }, `${k.konto} ${k.namn}`),
       el("thead", {}, el("tr", {}, ["Datum", "Nr", "Text", "Belopp", "Saldo"].map((t) =>

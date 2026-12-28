@@ -46,6 +46,33 @@ impl Miljo {
         self.ar(v.verifikation.ar_id).await
     }
 
+    /// Lägger upp kontot om det inte finns.
+    async fn konto(&self, nummer: u16) {
+        sqlx::query("INSERT OR IGNORE INTO konto (nummer, namn, egen) VALUES (?, 'Prov', 0)")
+            .bind(nummer)
+            .execute(self.db.pool())
+            .await
+            .unwrap();
+    }
+
+    /// Bokför i ören den 1 maj, med resten på banken.
+    async fn bokfor_med_bank(&self, ar: i32, mut rader: Vec<NyRad>) -> Rakenskapsar {
+        let rest: i64 = rader.iter().map(|r| r.ore.raw()).sum();
+        rader.push(NyRad { konto: 1930, ore: Ore(-rest) });
+        let ny = NyVerifikation {
+            datum: NaiveDate::from_ymd_opt(ar, 5, 1).unwrap(),
+            text: "Prov".into(),
+            motpart: "Prov".into(),
+            hanvisning: String::new(),
+            kalla: "manuell".into(),
+            rader,
+            rattar_id: None,
+            i_last_period: false,
+        };
+        let v = tjanst::bokfor(&self.db, &self.ctx, &ny).await.unwrap();
+        self.ar(v.verifikation.ar_id).await
+    }
+
     async fn ar(&self, id: i64) -> Rakenskapsar {
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(self.db.pool()).await.unwrap()
     }
@@ -225,4 +252,95 @@ async fn k2_not3_medelantal_anstallda() {
         .unwrap();
     let pdf = String::from_utf8_lossy(&store.read_verified(&sparat.pdf, Some(&sparat.pdf_sha256)).unwrap()).into_owned();
     assert!(pdf.contains("uppg\\345tt till 2") || pdf.contains("uppgått till 2") || pdf.contains("till 2"), "{pdf}");
+}
+
+fn ruta<'a>(poster: &'a [ink2::Ink2Post], nr: &str) -> Option<&'a ink2::Ink2Post> {
+    poster.iter().find(|p| p.ruta == nr)
+}
+
+#[tokio::test]
+async fn ink2r_har_blankettens_rutor_och_gar_ihop_efter_avrundning() {
+    let m = miljo().await;
+    let konton = [1088, 1220, 1310, 1460, 1510, 1630, 1790, 2081, 2350, 2440, 2893, 2990, 3001, 3900, 4010, 4910, 5010, 7010];
+    for konto in konton.into_iter().chain([7830, 7960, 8010, 8113, 8310, 8410, 8850, 8910]) {
+        m.konto(konto).await;
+    }
+    // Varje belopp har ören som avrundas, så att summan av rutorna annars hamnar fel
+    let rader: Vec<NyRad> = [
+        (1088, 100_050), (1220, 200_050), (1310, 300_050), (1460, 50_050), (1510, 120_049), (1630, 7_050), (1790, 3_050),
+        (2081, -2_500_000), (2350, -150_050), (2440, -40_050), (2893, -10_049), (2990, -5_050),
+        (3001, -900_050), (3900, -1_050), (4010, 200_050), (4910, 10_050), (5010, 90_050), (7010, 250_050), (7830, 40_049),
+        (7960, 2_050), (8010, -30_050), (8113, 4_050), (8310, -1_049), (8410, 3_050), (8850, 20_050), (8910, 25_050),
+    ]
+    .into_iter()
+    .map(|(konto, ore)| NyRad { konto, ore: Ore(ore) })
+    .collect();
+    let ar = m.bokfor_med_bank(2025, rader).await;
+
+    let u = m.ink2(&ar).await;
+    assert_eq!(u.varningar, Vec::<String>::new());
+    let nr = |p: &[ink2::Ink2Post]| p.iter().map(|p| p.ruta.clone()).collect::<Vec<_>>();
+    assert_eq!(nr(&u.tillgangar), ["2.2", "2.4", "2.7", "2.15", "2.19", "2.21", "2.23", "2.26"]);
+    assert_eq!(nr(&u.eget_kapital_och_skulder), ["2.27", "2.28", "2.37", "2.45", "2.48", "2.50"]);
+    assert_eq!(
+        nr(&u.resultat),
+        ["3.1", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.11", "3.12", "3.14", "3.16", "3.18", "3.23", "3.25"]
+    );
+    let kod = |r: &str| ruta(&u.resultat, r).unwrap().kod.unwrap();
+    assert_eq!([kod("3.1"), kod("3.12"), kod("3.14"), kod("3.23")], [7410, 7414, 7530, 7526]);
+    assert!(ruta(&u.resultat, "3.14").unwrap().kronor < 0);
+
+    let summa = |p: &[ink2::Ink2Post]| p.iter().map(|p| p.kronor).sum::<i64>();
+    assert_eq!(summa(&u.tillgangar), summa(&u.eget_kapital_och_skulder));
+    let kostnad = [7511, 7512, 7513, 7514, 7515, 7517, 7522, 7528];
+    let resultat: i64 =
+        u.resultat.iter().map(|p| if kostnad.contains(&p.kod.unwrap()) { -p.kronor } else { p.kronor }).sum();
+    assert_eq!(resultat, u.bokfort_resultat_fore_skatt_kr - u.bokford_skatt_kr);
+
+    // Rutorna är desamma när resultatet är överfört till 2099
+    let kvar: i64 = tjanst::rorelser(&m.db, ar.id, None, None, false).await.unwrap().range(3000..).map(|(_, o)| o.raw()).sum();
+    let avslut = NyVerifikation {
+        datum: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        text: "Årets resultat".into(),
+        motpart: "Årsavslut".into(),
+        hanvisning: String::new(),
+        kalla: "arsavslut".into(),
+        rader: vec![NyRad { konto: 8999, ore: Ore(-kvar) }, NyRad { konto: 2099, ore: Ore(kvar) }],
+        rattar_id: None,
+        i_last_period: false,
+    };
+    tjanst::bokfor(&m.db, &m.ctx, &avslut).await.unwrap();
+    let efter = m.ink2(&ar).await;
+    assert_eq!(serde_json::to_value(&efter).unwrap(), serde_json::to_value(&u).unwrap());
+}
+
+#[tokio::test]
+async fn konton_utan_ruta_i_ink2r_ger_en_varning() {
+    let m = miljo().await;
+    m.konto(4800).await;
+    m.konto(2860).await;
+    let ar = m.bokfor(2025, &[(1930, 7_000), (4800, 1_000), (2860, -2_000), (3001, -6_000)]).await;
+    let u = m.ink2(&ar).await;
+    assert_eq!(u.varningar.len(), 2, "{:?}", u.varningar);
+    assert!(u.varningar[0].contains("2860") && u.varningar[1].contains("4800"), "{:?}", u.varningar);
+    assert_eq!(u.skattemassigt_resultat_kr, 5_000);
+}
+
+#[tokio::test]
+async fn hela_kontoplanen_for_aktiebolag_har_rutor_i_ink2r() {
+    use grundbok_core::ink2_rutor::{hitta, EGET_KAPITAL_OCH_SKULDER, RESULTAT, TILLGANGAR};
+    let m = miljo().await;
+    let konton: Vec<(i64,)> = sqlx::query_as("SELECT nummer FROM konto WHERE nummer < 8990").fetch_all(m.db.pool()).await.unwrap();
+    assert!(konton.len() > 50);
+    let saknas: Vec<i64> = konton
+        .into_iter()
+        .map(|(k,)| k)
+        // Enskild firma och handelsbolag
+        .filter(|k| !(2010..2050).contains(k))
+        .filter(|&k| {
+            let tabell = if k < 2000 { TILLGANGAR } else if k < 3000 { EGET_KAPITAL_OCH_SKULDER } else { RESULTAT };
+            hitta(tabell, k as u16, 100).is_none()
+        })
+        .collect();
+    assert_eq!(saknas, Vec::<i64>::new());
 }

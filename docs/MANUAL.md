@@ -78,16 +78,19 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
 - Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
+- Under **Verifikationer → Mallar** sparar du konteringsmallar för sådant som återkommer, till exempel hyra. En mall har fasta belopp, andelar av totalen eller moms. Den fyller i raderna på en ny verifikation, men bokför aldrig själv. En bokförd verifikation går också att spara som mall.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
 - Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
-- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
+- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Den senaste perioden går att återkalla så länge året är öppet. Deklarationen lämnar du själv hos Skatteverket, och kan ladda ner den som en fil att ladda upp där.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
 - Under **Offerter** skriver du offerter och följesedlar, utfärdar dem, laddar ner PDF, registrerar kundens svar, kopierar och gör en följesedel eller faktura av en offert.
 - Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Inventarier** lägger du in inventarier, ändrar eller tar bort dem, registrerar försäljning eller skrotning och bokför årets avskrivning (för enskild firma med huvudregel, alternativregel, full avskrivning eller utan avskrivning; för HB, KB och AB planenlig med eller utan överavskrivning). En bokförd avskrivning kan ångras och bokföras om.
 - Under **Bokslut** ser du vad som återstår innan året kan avslutas, tar upp obetalda fakturor vid årsskiftet om du har kontantmetoden och avslutar året. För aktiebolag sköter du också periodiseringsfonder, skattemässiga justeringar (INK2S), bolagsskatt, F-skattavräkning, genomgång före årsavslutet samt årsstämma med vinstdisposition och stämmoprotokoll som PDF. När året är avslutat sparar du årsbokslut (K1) eller årsredovisning (K2) som PDF och laddar upp det undertecknade exemplaret.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas. Innan något är bokfört kan du även byta företagsform och första räkenskapsår, och innan den första fakturan är utfärdad sätta startnummer. Där finns också **Fakturamall** (logotyp, brevpapper, färg och förhandsvisning som PDF) samt **Delägare** för handels- och kommanditbolag (delägare, kapital och bekräftelse av resultatfördelning).
+- Under **Företaget → Ingående balans** för du in tillgångar, skulder och eget kapital från ett tidigare program, för det första räkenskapsåret. Det går att ändra tills året är avslutat.
+- Under **Företaget → Importera SIE 4-fil** läser du in verifikationer från ett annat program. Först visas företag, år, konton som saknas och varningar. Importen går inte att ångra.
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Där finns även **Avstämning** mot kontoutdraget, **Köp utan kvitto** (för att komplettera bokförda bankköp med kvitto och moms), **Regler** (egna bankregler och förslag på återkommande rader) samt **Importer** (där du kan ångra en import där inget är bokfört).
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
@@ -270,6 +273,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig). `verifikation_id` är årets avskrivning om den är bokförd. `manader` anger hur länge en enskild firma har drivits under det första året, annars används räkenskapsårets längd |
 | `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
+| `GET /api/v1/companies/{id}/vat-periods/{pid}/eskd` | En redovisad momsperiod som fil till Skatteverkets e-tjänst |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
 | `GET /api/v1/companies/{id}/closing/k1/pdf` | Utkast till förenklat årsbokslut som PDF |
 | `GET /api/v1/companies/{id}/closing/statements` | Sparade årsbokslut. Lägg till `/{sid}` eller `/{sid}/pdf` för ett av dem |
@@ -329,7 +333,7 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 | Adress (`/api/v1/companies/{id}/closing/...?ar_id=`) | Visar |
 |---|---|
-| `ink2` | Räkenskapsschema, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut |
+| `ink2` | Räkenskapsschema (INK2R) med blankettens rutor och Skatteverkets fältkoder, `justeringar` med beräknade och sparade belopp, skatt, underskott som är kvar och `varningar` för det som inte säkert kan räknas ut och för konton som saknar ruta |
 | `allocation-funds` | Periodiseringsfonder per avsättningsår och när de senast ska återföras |
 | `review` | Punkterna att gå igenom, och den sparade genomgången |
 | `meeting-minutes/pdf` | Underlag till stämmoprotokoll. Det som inte är registrerat blir linjer att fylla i |
@@ -350,6 +354,12 @@ En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fon
 `arsavslut` nekas tills bolaget har minst två delägare, andelarna blir en hel och fördelningen är bekräftad. Ändras resultatet efter bekräftelsen ska det bekräftas igen.
 
 `GET /api/v1/companies/{id}/partners/capital?ar_id=...` visar varje delägares kapital: vid årets början, uttag, insättningar, resultat och vid årets slut. `bekraftad: false` betyder att resultatet är fördelat preliminärt.
+
+### Konteringsmallar
+
+`skapa_konteringsmall`, `uppdatera_konteringsmall`, `ta_bort_konteringsmall` och `spara_verifikation_som_mall` sköter mallarna. `GET /api/v1/companies/{id}/voucher-templates` listar egna och färdiga, och `POST .../voucher-templates/preview` räknar ut raderna för ett belopp utan att bokföra.
+
+En rad är `fast` (`ore`), `andel` (`procent` av totalen) eller `moms` (`sats` 25, 12 eller 6, med `netto: true` för beloppet utan moms). Avrundningen hamnar på raden med `avrundningsrad`. Går raderna inte ihop nekas mallen.
 
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 

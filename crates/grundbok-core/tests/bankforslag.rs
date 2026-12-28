@@ -319,3 +319,44 @@ fn siffra_sist_i_texten_hor_inte_till_beloppet() {
         [("Faktura 2", 12_500, None), ("Faktura 3", 125_000, Some(1_237_550)), ("Hyra 4", -100_000, None)]
     );
 }
+
+#[tokio::test]
+async fn insattningar_utan_underlag_visar_intakter_och_skatt_men_inte_ranta_eller_flytt() {
+    let m = miljo().await;
+    let r = m
+        .bank(
+            1930,
+            &[
+                ("2025-03-01", "Försäljning", "1250,00"),
+                ("2025-03-02", "Momsåterbäring", "1000,00"),
+                ("2025-03-03", "Skattekonto", "500,00"),
+                ("2025-03-04", "Ränta", "15,00"),
+                ("2025-03-05", "Överföring", "2000,00"),
+                ("2025-03-06", "Egen insättning", "3000,00"),
+                ("2025-03-07", "Rättad försäljning", "400,00"),
+            ],
+        )
+        .await;
+    let bokfor = |rad: i64, konto: u16| bank::bokfor_bankrad(&m.db, &m.ctx, rad, konto, None, "Motpart");
+    let v_fors = bokfor(r[0], 3001).await.unwrap().verifikation.id;
+    bokfor(r[1], 1650).await.unwrap();
+    bokfor(r[2], 1630).await.unwrap();
+    bokfor(r[3], 8310).await.unwrap();
+    bokfor(r[4], 1940).await.unwrap();
+    bokfor(r[5], 2018).await.unwrap();
+    let v_rattad = bokfor(r[6], 3001).await.unwrap().verifikation.id;
+    tjanst::ratta(&m.db, &m.ctx, v_rattad, None, None, None).await.unwrap();
+
+    // Köp utan kvitto ska fortfarande inte ta med insättningar
+    assert!(bankforslag::saknar_kvitto(&m.db, m.ctx.id()).await.unwrap().is_empty());
+
+    let ins = bankforslag::insattningar_utan_underlag(&m.db, m.ctx.id()).await.unwrap();
+    let texter: Vec<_> = ins.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texter, ["Skattekonto", "Momsåterbäring", "Försäljning"]);
+
+    // Kopplas ett underlag försvinner raden ur listan
+    let u = m.kvitto("Underlag", d(3, 1), 125_000, false).await;
+    underlag::koppla_till_verifikation(&m.db, &m.ctx, v_fors, u).await.unwrap();
+    let ins2 = bankforslag::insattningar_utan_underlag(&m.db, m.ctx.id()).await.unwrap();
+    assert_eq!(ins2.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Skattekonto", "Momsåterbäring"]);
+}

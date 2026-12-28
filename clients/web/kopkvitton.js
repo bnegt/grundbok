@@ -2,10 +2,13 @@ import { hamta, laddaUpp, utfor } from "./api.js";
 import { beloppsfalt, el, falt, kr, lista, tillOre } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 
-/** Köp som är bokförda från banken men saknar kvitto. */
+/** Köp och insättningar som är bokförda från banken men saknar kvitto eller underlag. */
 export async function kopkvitton(sida) {
   const { foretag, fraga, adress, farSkriva } = sida;
-  const kop = await hamta(`/companies/${foretag.id}/bank/missing-receipts`);
+  const [kop, insattningar] = await Promise.all([
+    hamta(`/companies/${foretag.id}/bank/missing-receipts`),
+    hamta(`/companies/${foretag.id}/bank/missing-deposit-docs`),
+  ]);
   const har = `${adress}/kvitton`;
   if (fraga.has("kop")) return laggTillKvitto(sida, har, kop.find((k) => k.verifikation_id === Number(fraga.get("kop"))));
   return [
@@ -19,6 +22,14 @@ export async function kopkvitton(sida) {
         el("td", { class: "tal" }, kr(-k.ore)),
         el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${k.verifikation_id}` }, k.verifikation_nr)),
         farSkriva && el("td", {}, el("a", { href: `${har}?kop=${k.verifikation_id}` }, "Lägg till kvitto"))))))),
+    el("h2", {}, "Insättningar utan underlag"),
+    el("p", {}, "Insättningar bokförda från banken utan kopplat underlag eller faktura (inklusive skattekonto och momsåterbäring)."),
+    insattningar.length === 0 ? el("p", {}, "Alla insättningar har underlag.") : el("div", { class: "rulla" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["Datum", "Text", "Belopp", "Verifikation"].map((t) =>
+        el("th", { scope: "col", class: t === "Belopp" && "tal" }, t)))),
+      el("tbody", {}, insattningar.map((k) => el("tr", {}, el("td", { class: "datum" }, k.datum), el("td", { class: "bryt" }, k.text),
+        el("td", { class: "tal" }, kr(k.ore)),
+        el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${k.verifikation_id}` }, k.verifikation_nr))))))),
   ];
 }
 

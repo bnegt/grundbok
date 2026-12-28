@@ -323,6 +323,27 @@ pub async fn saknar_kvitto(db: &Db, foretag_id: i64) -> Result<Vec<KopUtanKvitto
     .await?)
 }
 
+/// Insättningar som är bokförda från banken utan underlag eller faktura.
+/// Tar med intäkter (>= 3000) samt skattekonto och momsfordran (1630, 1650), men utelämnar ränta,
+/// överföringar mellan egna bankkonton, egna insättningar och rättade verifikationer.
+pub async fn insattningar_utan_underlag(db: &Db, foretag_id: i64) -> Result<Vec<KopUtanKvitto>> {
+    Ok(sqlx::query_as(
+        "SELECT t.id AS bankrad_id, t.datum, t.text, t.ore, v.id AS verifikation_id, v.serie || v.nummer AS verifikation_nr \
+         FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id JOIN verifikation v ON v.id = t.verifikation_id \
+         WHERE i.foretag_id = ? AND t.status = 'bokford' AND t.ore > 0 AND v.kalla = 'bank' \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
+           AND NOT EXISTS (SELECT 1 FROM koppling k WHERE k.verifikation_id = v.id AND k.makulerad = 0) \
+           AND EXISTS (SELECT 1 FROM verifikationrad r WHERE r.verifikation_id = v.id \
+                       AND (r.konto_id >= 3000 OR r.konto_id IN (1630, 1650)) \
+                       AND r.konto_id NOT BETWEEN 8300 AND 8399 \
+                       AND r.konto_id NOT IN (8410, 8423)) \
+         ORDER BY t.datum DESC, t.id DESC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?)
+}
+
 /// Bokförda bankköp som troligen är samma köp som kvittot, närmast i tid först. Slutför med `komplettera_kvitto`
 /// i stället för att bokföra kvittot en gång till.
 pub async fn kop_for_kvitto(db: &Db, foretag_id: i64, underlag_id: i64) -> Result<Vec<KopUtanKvitto>> {

@@ -134,9 +134,19 @@ async fn main() -> Result<()> {
     };
 
     let token = cli.token.unwrap_or_else(start::slumpad_token);
-    let state = start::tillstand(db, store, if cli.demo { &cli.demo_dir } else { &cli.data_dir }, &token, cli.server_name.clone(), Default::default()).await?;
+    let data_rot = if cli.demo { &cli.demo_dir } else { &cli.data_dir };
+    let state = start::tillstand(db, store, data_rot, &token, cli.server_name.clone(), Default::default()).await?;
+    state.plugins.satt_grundbok_url(format!("http://{}", listener.local_addr()?));
+    if !cli.demo {
+        let plg = state.plugins.clone();
+        let db_plg = state.db.clone();
+        let dir_plg = data_rot.to_path_buf();
+        tokio::spawn(async move {
+            plg.starta_aktiva(&db_plg, &dir_plg).await;
+        });
+    }
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     tracing::info!("Grundbok-server lyssnar på http://{}", cli.bind);
     println!("Öppna http://{} i webbläsaren", cli.bind);
     for namn in &cli.server_name {

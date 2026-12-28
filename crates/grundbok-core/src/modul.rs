@@ -75,7 +75,7 @@ pub struct ModulInfo {
     pub bas_url: String,
 }
 
-/// Registrerad extern modul i databasen.
+/// Registrerad extern modul eller aktiverat plugin i databasen.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ExternModul {
     pub id: i64,
@@ -86,6 +86,26 @@ pub struct ExternModul {
     pub bas_url: String,
     pub aktiv: bool,
     pub skapad: String,
+    pub ratter: String,
+    pub aktiverad_av_id: Option<i64>,
+}
+
+impl ExternModul {
+    /// De godkända rättigheterna för företaget (`"las"`, `"forslag"`, `"skriv"`). Aldrig `"admin"`.
+    pub fn godkanda_ratter(&self) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(&self.ratter)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| matches!(r.as_str(), "las" | "forslag" | "skriv"))
+            .collect()
+    }
+}
+
+/// Returnerar `true` om pluginets manifest begär fler rättigheter än företaget har godkänt.
+pub fn kraver_nytt_godkannande(godkanda: &[String], manifest_ratter: &[String]) -> bool {
+    manifest_ratter
+        .iter()
+        .any(|r| !godkanda.iter().any(|g| g == r))
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -235,4 +255,128 @@ pub async fn registrera_extern(
             .await?;
     tx.commit().await?;
     Ok(m)
+}
+
+fn validera_pluginnamn(namn: &str) -> Result<String> {
+    let n = namn.trim().to_lowercase();
+    let ok = !n.is_empty()
+        && n.len() <= 40
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    if !ok {
+        return Err(Fel::regel(
+            "Ogiltigt pluginnamn (måste börja med a–z och bara innehålla små bokstäver, siffror, - och _)",
+        ));
+    }
+    Ok(n)
+}
+
+/// Aktiverar ett plugin för ett företag och sparar de godkända rättigheterna i `extern_modul`.
+pub async fn aktivera_plugin(
+    db: &Db,
+    ctx: &ForetagCtx,
+    namn: &str,
+    version: &str,
+    titel: &str,
+    ratter: &[String],
+) -> Result<ExternModul> {
+    let n = validera_pluginnamn(namn)?;
+    let v = version.trim();
+    if v.is_empty() {
+        return Err(Fel::regel("Version krävs för att aktivera ett plugin"));
+    }
+    let mut ren_ratter: Vec<String> = Vec::new();
+    for r in ratter {
+        if r == "admin" {
+            return Err(Fel::regel("Ett plugin får aldrig ges rättigheten admin"));
+        }
+        if !matches!(r.as_str(), "las" | "forslag" | "skriv") {
+            return Err(Fel::regel(format!("Okänd pluginrättighet: {r}")));
+        }
+        if !ren_ratter.iter().any(|x| x == r) {
+            ren_ratter.push(r.clone());
+        }
+    }
+    let ratter_json = serde_json::to_string(&ren_ratter)?;
+    let aktiverad_av = (ctx.actor.user_id > 0).then_some(ctx.actor.user_id);
+    let bas_url = format!("/plugin/{n}");
+    let beskrivning = if titel.trim().is_empty() { n.as_str() } else { titel.trim() };
+
+    let mut tx = db.begin_handelse(ctx, "aktivera_plugin").await?;
+    sqlx::query(
+        "INSERT INTO extern_modul (foretag_id, namn, version, beskrivning, bas_url, aktiv, ratter, aktiverad_av_id) \
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?) \
+         ON CONFLICT(foretag_id, namn) DO UPDATE SET \
+           version = excluded.version, \
+           beskrivning = excluded.beskrivning, \
+           bas_url = excluded.bas_url, \
+           aktiv = 1, \
+           ratter = excluded.ratter, \
+           aktiverad_av_id = excluded.aktiverad_av_id",
+    )
+    .bind(ctx.id())
+    .bind(&n)
+    .bind(v)
+    .bind(beskrivning)
+    .bind(&bas_url)
+    .bind(&ratter_json)
+    .bind(aktiverad_av)
+    .execute(&mut *tx)
+    .await?;
+
+    let m: ExternModul =
+        sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
+            .bind(ctx.id())
+            .bind(&n)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(m)
+}
+
+/// Stänger av ett aktiverat plugin för ett företag.
+pub async fn stang_av_plugin(db: &Db, ctx: &ForetagCtx, namn: &str) -> Result<ExternModul> {
+    let n = validera_pluginnamn(namn)?;
+    let mut tx = db.begin_handelse(ctx, "stang_av_plugin").await?;
+    let res = sqlx::query(
+        "UPDATE extern_modul SET aktiv = 0 WHERE foretag_id = ? AND namn = ?",
+    )
+    .bind(ctx.id())
+    .bind(&n)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(Fel::saknas(format!("Pluginet '{n}' är inte aktiverat för företaget")));
+    }
+    let m: ExternModul =
+        sqlx::query_as("SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ?")
+            .bind(ctx.id())
+            .bind(&n)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(m)
+}
+
+/// Hämtar aktivt plugin för ett företag om det finns.
+pub async fn hamta_aktivt_plugin(db: &Db, foretag_id: i64, namn: &str) -> Result<Option<ExternModul>> {
+    let m: Option<ExternModul> = sqlx::query_as(
+        "SELECT * FROM extern_modul WHERE foretag_id = ? AND namn = ? AND aktiv = 1",
+    )
+    .bind(foretag_id)
+    .bind(namn)
+    .fetch_optional(db.pool())
+    .await?;
+    Ok(m)
+}
+
+/// Returnerar alla unika pluginnamn som är aktiverade i minst ett företag.
+pub async fn aktiva_pluginnamn(db: &Db) -> Result<Vec<String>> {
+    let rader: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT namn FROM extern_modul WHERE aktiv = 1 AND bas_url LIKE '/plugin/%' ORDER BY namn",
+    )
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rader.into_iter().map(|(n,)| n).collect())
 }

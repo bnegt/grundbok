@@ -1,4 +1,5 @@
-//! Pluginstöd för Grundbok (#312, #313): manifestvalidering samt installation, uppdatering och borttagning från GitHub.
+//! Pluginstöd för Grundbok (#312, #313, #314): manifestvalidering, installation och processhantering.
 
 pub mod installera;
+pub mod korning;
 pub mod manifest;

@@ -62,6 +62,7 @@ async fn server() -> (Router, Db, tempfile::TempDir) {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     }));
     (app, db, dir)
 }

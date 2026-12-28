@@ -620,6 +620,17 @@ pub enum Command {
         #[serde(flatten)]
         andring: foretag::UppdateraMall,
     },
+    AktiveraPlugin {
+        namn: String,
+        version: String,
+        #[serde(default)]
+        titel: String,
+        #[serde(default)]
+        ratter: Vec<String>,
+    },
+    StangAvPlugin {
+        namn: String,
+    },
 }
 
 fn default_manuell() -> String {
@@ -734,6 +745,8 @@ impl Command {
             Self::BekraftaResultatfordelning { .. } => "bekrafta_resultatfordelning",
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
+            Self::AktiveraPlugin { .. } => "aktivera_plugin",
+            Self::StangAvPlugin { .. } => "stang_av_plugin",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
             Self::AngraHandelse { .. } => "angra_handelse",
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
@@ -759,6 +772,8 @@ impl Command {
             Self::ForeslaVerifikation { .. } | Self::ForeslaBokforing { .. } | Self::TaTillbakaForslag { .. } => "forslag",
             Self::RegistreraWebhook { .. }
             | Self::RegistreraExternModul { .. }
+            | Self::AktiveraPlugin { .. }
+            | Self::StangAvPlugin { .. }
             | Self::ValjAiLeverantor { .. }
             | Self::UppdateraForetag { .. }
             | Self::BytBokforingsmetod { .. }
@@ -860,6 +875,8 @@ impl Command {
             CommandSpec { command: "bekrafta_resultatfordelning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Bekräfta hur årets resultat fördelas mellan delägarna" },
             CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera HMAC-signerad webhook" },
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera extern modul för UI-upptäckt" },
+            CommandSpec { command: "aktivera_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Aktivera ett installerat plugin för företaget med godkända rättigheter" },
+            CommandSpec { command: "stang_av_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Stäng av ett aktiverat plugin för företaget" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
             CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
             CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
@@ -1635,6 +1652,14 @@ async fn kor(
                 crate::mall::kontrollera_filer(store, &andring)?;
             }
             serde_json::to_value(Box::pin(foretag::uppdatera_mall(db, ctx, &andring)).await?)?
+        }
+        Command::AktiveraPlugin { namn, version, titel, ratter } => {
+            serde_json::to_value(
+                Box::pin(modul::aktivera_plugin(db, ctx, &namn, &version, &titel, &ratter)).await?,
+            )?
+        }
+        Command::StangAvPlugin { namn } => {
+            serde_json::to_value(Box::pin(modul::stang_av_plugin(db, ctx, &namn)).await?)?
         }
     };
 

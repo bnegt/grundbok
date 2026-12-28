@@ -59,6 +59,7 @@ impl Server {
             sessioner: Default::default(),
             avslut: Default::default(),
             aterstallning: Aterstallning::i_katalog(dir.path()),
+            plugins: Default::default(),
         }));
         Self { app, db, store, _dir: dir }
     }

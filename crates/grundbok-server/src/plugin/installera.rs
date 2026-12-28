@@ -527,12 +527,14 @@ pub async fn uppdatera(
     }
 
     let plugin_dir = plugin_rot(data_dir).join(&gammalt.namn);
-    // Säkerhetskopiera data innan ny version installeras
+    // Säkerhetskopiera data och installerat.json innan ny version installeras
     let backup_dir = plugin_dir.join(format!("data-backup-{}", gammalt.version));
     if backup_dir.exists() {
         std::fs::remove_dir_all(&backup_dir)?;
     }
     kopiera_katalog(&plugin_dir.join("data"), &backup_dir)?;
+    let meta_backup = plugin_dir.join(format!("installerat-backup-{}.json", gammalt.version));
+    std::fs::write(&meta_backup, serde_json::to_string_pretty(&gammalt)?)?;
 
     ladda_ner_och_packa_upp(&klient, kalla, &release, &paket, &plugin_dir, &manifest.version).await?;
 
@@ -552,6 +554,55 @@ pub async fn uppdatera(
     };
     std::fs::write(plugin_dir.join("installerat.json"), serde_json::to_string_pretty(&uppdaterat)?)?;
     Ok(uppdaterat)
+}
+
+/// Återställer ett plugin till sin föregående version och dess kopierade `data/`-katalog
+/// när en ny version inte går att starta.
+pub fn rulla_tillbaka(data_dir: &Path, namn: &str) -> Result<InstalleratPlugin, Fel> {
+    let nuvarande = hamta_installerat(data_dir, namn)?;
+    let gammal_ver = nuvarande
+        .tidigare_version
+        .clone()
+        .ok_or_else(|| Fel::regel("Det finns ingen tidigare version att återgå till"))?;
+    let plugin_dir = plugin_rot(data_dir).join(namn);
+    let gammal_dir = plugin_dir.join(&gammal_ver);
+    if !gammal_dir.is_dir() {
+        return Err(Fel::saknas(format!(
+            "Den tidigare versionen '{gammal_ver}' finns inte längre på disk"
+        )));
+    }
+
+    let backup_dir = plugin_dir.join(format!("data-backup-{gammal_ver}"));
+    if backup_dir.is_dir() {
+        let data = plugin_dir.join("data");
+        if data.exists() {
+            std::fs::remove_dir_all(&data)?;
+        }
+        kopiera_katalog(&backup_dir, &data)?;
+    }
+
+    let meta_backup = plugin_dir.join(format!("installerat-backup-{gammal_ver}.json"));
+    let mut aterstalld = if meta_backup.is_file() {
+        let text = std::fs::read_to_string(&meta_backup)?;
+        serde_json::from_str::<InstalleratPlugin>(&text).unwrap_or_else(|_| InstalleratPlugin {
+            version: gammal_ver.clone(),
+            tidigare_version: None,
+            ..nuvarande.clone()
+        })
+    } else {
+        InstalleratPlugin {
+            version: gammal_ver.clone(),
+            tidigare_version: None,
+            ..nuvarande.clone()
+        }
+    };
+    aterstalld.version = gammal_ver;
+    aterstalld.tidigare_version = None;
+    std::fs::write(
+        plugin_dir.join("installerat.json"),
+        serde_json::to_string_pretty(&aterstalld)?,
+    )?;
+    Ok(aterstalld)
 }
 
 /// Tar bort ett installerat plugin. Data i `<data_dir>/plugins/<namn>/data/` behålls om inte `ta_bort_data` är `true`.

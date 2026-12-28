@@ -2635,10 +2635,12 @@ async fn arsavslut_hinder_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let hinder = grundbok_core::bokslut::arsavslut_hinder(&state.db, ctx.id(), ar.id).await?;
+    let varningar = grundbok_core::bokslut::arsavslut_varningar(&state.db, ctx.id(), ar.id).await?;
     Ok(Json(serde_json::json!({
         "ar_id": ar.id,
         "kan_stangas": hinder.is_empty(),
         "hinder": hinder,
+        "varningar": varningar,
     })))
 }
 

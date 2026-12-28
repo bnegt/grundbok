@@ -141,6 +141,9 @@ pub(crate) fn nekat_ursprung() -> Response {
 /// Middleware: webbläsaren skickar cookien även när en annan sida på samma dator gör anropet.
 /// `SameSite` skiljer inte på portar, så ursprunget kontrolleras också här.
 pub(crate) async fn sessionsskydd(req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/plugin/") {
+        return next.run(req).await;
+    }
     let headers = req.headers();
     if sessionsnyckel(headers).is_some() && !headers.contains_key(header::AUTHORIZATION) {
         let laser = matches!(*req.method(), Method::GET | Method::HEAD);
@@ -423,6 +426,7 @@ const FILER: &[(&str, &str, &str)] = &[
     ("offerter.js", JS, include_str!("../../../clients/web/offerter.js")),
     ("inventarier.js", JS, include_str!("../../../clients/web/inventarier.js")),
     ("lon.js", JS, include_str!("../../../clients/web/lon.js")),
+    ("plugin.js", JS, include_str!("../../../clients/web/plugin.js")),
     ("kundimport.js", JS, include_str!("../../../clients/web/kundimport.js")),
     ("kunder.js", JS, include_str!("../../../clients/web/kunder.js")),
     ("foretag.js", JS, include_str!("../../../clients/web/foretag.js")),

@@ -105,3 +105,6 @@ textarea { font: inherit; color: inherit; width: 100%; padding: .35rem .6rem; ba
 .datum { white-space: nowrap; }
 input[type=color] { padding: .2rem; }
 .fast { position: sticky; top: 1rem; }
+.plugin-ram { width: 100%; min-height: 75vh; border: 1px solid var(--kant, #d0d7de); border-radius: 6px; background: #fff; }
+.plugin-kort { border: 1px solid var(--kant, #d0d7de); border-radius: 6px; padding: 1rem; margin-bottom: 1rem; }
+.plugin-kort .knapprad { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }

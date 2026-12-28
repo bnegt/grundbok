@@ -10,6 +10,7 @@ import { kunder } from "./kunder.js";
 import { lon } from "./lon.js";
 import { offerter } from "./offerter.js";
 import { oversikt } from "./oversikt.js";
+import { visaPluginSida } from "./plugin.js";
 import { rapporter } from "./rapporter.js";
 import { underlag } from "./underlag.js";
 import { verifikationer } from "./verifikationer.js";
@@ -182,14 +183,21 @@ function visaAvslutat() {
   ruta("Grundbok är avslutat", el("p", {}, "Du kan stänga fliken. Starta Grundbok från programmenyn när du vill fortsätta."));
 }
 
-function sidhuvud(foretag, vald) {
+function sidhuvud(foretag, vald, aktivaPlugin = [], valtPlugin = null) {
   const val = session.foretag.map((f) => el("option", { value: f.id, selected: f.id === foretag.id }, f.namn));
   if (session.far_skapa_foretag) val.push(el("option", { value: "nytt" }, "Nytt företag …"));
+  const navLankar = Object.entries(SIDOR).map(([sida, [namn]]) =>
+    el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": !valtPlugin && sida === vald && "page" }, namn));
+  for (const p of aktivaPlugin) {
+    navLankar.push(el("a", {
+      href: `#/${foretag.id}/plugin/${p.installerat.namn}`,
+      "aria-current": valtPlugin === p.installerat.namn && "page",
+    }, p.installerat.titel));
+  }
   return el("header", {},
     el("a", { class: "marke", href: `#/${foretag.id}` }, el("img", { src: "/webb/ikon.svg", alt: "", width: 24, height: 24 }), "Grundbok"),
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
-    el("nav", { "aria-label": "Sidor" }, Object.entries(SIDOR).map(([sida, [namn]]) =>
-      el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": sida === vald && "page" }, namn))),
+    el("nav", { "aria-label": "Sidor" }, navLankar),
     el("div", { class: "vem" },
       el("a", { href: "#/konto", title: "Byt lösenord" }, session.anvandare.namn || session.anvandare.anvandarnamn), loggaUtKnapp(), avslutaKnapp()));
 }
@@ -208,37 +216,50 @@ async function visaSida() {
   if (foretagId === "konto") return visaKonto();
   if (foretagId === "nytt" || session.foretag.length === 0) return visaNyttForetag();
   const foretag = session.foretag.find((f) => f.id === Number(foretagId)) ?? session.foretag[0];
-  const vald = Object.hasOwn(SIDOR, sida ?? "") ? sida : "oversikt";
-  const [namn, bygg] = SIDOR[vald];
+  const arPlugin = sida === "plugin" && del;
+  const vald = !arPlugin && Object.hasOwn(SIDOR, sida ?? "") ? sida : "oversikt";
 
   const denna = ++visning;
+  const aktivaPlugin = (await hamta(`/companies/${foretag.id}/plugins`).catch(() => []))
+    .filter((p) => p.aktiv);
+
+  let namn;
   let innehall;
   try {
-    innehall = await bygg({
-      foretag,
-      del,
-      fraga: new URLSearchParams(fraga),
-      adress: `#/${foretag.id}/${vald}`,
-      farSkriva: foretag.ratter.some((r) => r === "skriv" || r === "admin"),
-      farAdministrera: foretag.ratter.includes("admin"),
-      bytNamn(namn) {
-        foretag.namn = namn;
-        app.querySelector("header option:checked").textContent = namn;
-      },
-      gaTill,
-    });
+    if (arPlugin) {
+      const hittat = aktivaPlugin.find((p) => p.installerat.namn === del);
+      namn = hittat ? hittat.installerat.titel : del;
+      innehall = await visaPluginSida({ foretag, pluginNamn: del });
+    } else {
+      const [sidNamn, bygg] = SIDOR[vald];
+      namn = sidNamn;
+      innehall = await bygg({
+        foretag,
+        del,
+        fraga: new URLSearchParams(fraga),
+        adress: `#/${foretag.id}/${vald}`,
+        farSkriva: foretag.ratter.some((r) => r === "skriv" || r === "admin"),
+        farAdministrera: foretag.ratter.includes("admin"),
+        bytNamn(nyttNamn) {
+          foretag.namn = nyttNamn;
+          app.querySelector("header option:checked").textContent = nyttNamn;
+        },
+        gaTill,
+      });
+    }
   } catch (e) {
     // Sessionen kan ha upphört. Fråga servern, så att den som saknar en rättighet inte loggas ut.
     if (e.status === 401) {
       session = await hamta("/auth/session");
       if (!session.inloggad) return visaSida();
     }
+    namn = namn || "Fel";
     innehall = [el("p", { class: "fel", role: "alert" }, e.message)];
   }
   // Har användaren hunnit byta sida gäller det nyare valet
   if (denna !== visning || !session.inloggad) return;
   document.title = `${namn} – ${foretag.namn} – Grundbok`;
-  visa(sidhuvud(foretag, vald), el("main", {}, innehall));
+  visa(sidhuvud(foretag, vald, aktivaPlugin, arPlugin ? del : null), el("main", {}, innehall));
   scrollTo(0, 0);
 }
 

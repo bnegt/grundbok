@@ -2014,13 +2014,46 @@ async fn dokument_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[derive(Debug, Serialize)]
+struct ForslagSvar {
+    #[serde(flatten)]
+    forslag: Forslag,
+    skapad_av: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nyckel_namn: Option<String>,
+}
+
+async fn berika_forslag(pool: &sqlx::SqlitePool, rader: Vec<Forslag>) -> ApiResult<Vec<ForslagSvar>> {
+    let mut ut = Vec::with_capacity(rader.len());
+    for forslag in rader {
+        let skapad_av: String = sqlx::query_scalar(
+            "SELECT COALESCE(NULLIF(namn, ''), anvandarnamn) FROM anvandare WHERE id = ?",
+        )
+        .bind(forslag.skapad_av_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(Fel::Databas)?
+        .unwrap_or_else(|| format!("Användare #{}", forslag.skapad_av_id));
+        let nyckel_namn: Option<String> = match forslag.nyckel {
+            Some(nid) => sqlx::query_scalar("SELECT namn FROM api_nyckel WHERE id = ?")
+                .bind(nid)
+                .fetch_optional(pool)
+                .await
+                .map_err(Fel::Databas)?,
+            None => None,
+        };
+        ut.push(ForslagSvar { forslag, skapad_av, nyckel_namn });
+    }
+    Ok(ut)
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/proposals", responses((status = 200)))]
 async fn lista_forslag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
     Query(q): Query<StatusFilterQuery>,
-) -> ApiResult<Json<Vec<Forslag>>> {
+) -> ApiResult<Json<Vec<ForslagSvar>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let rows: Vec<Forslag> = if let Some(status) = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sqlx::query_as(
@@ -2038,7 +2071,7 @@ async fn lista_forslag_ep(
             .await
             .map_err(Fel::Databas)?
     };
-    Ok(Json(rows))
+    Ok(Json(berika_forslag(state.db.pool(), rows).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/proposals/{proposal_id}", responses((status = 200), (status = 404)))]
@@ -2046,7 +2079,7 @@ async fn hamta_forslag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((company_id, proposal_id)): Path<(i64, i64)>,
-) -> ApiResult<Json<Forslag>> {
+) -> ApiResult<Json<ForslagSvar>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let row: Forslag = sqlx::query_as("SELECT * FROM forslag WHERE id = ? AND foretag_id = ?")
         .bind(proposal_id)
@@ -2055,7 +2088,8 @@ async fn hamta_forslag_ep(
         .await
         .map_err(Fel::Databas)?
         .ok_or_else(|| Fel::saknas("Förslaget finns inte"))?;
-    Ok(Json(row))
+    let mut alla = berika_forslag(state.db.pool(), vec![row]).await?;
+    Ok(Json(alla.remove(0)))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/assets", responses((status = 200)))]

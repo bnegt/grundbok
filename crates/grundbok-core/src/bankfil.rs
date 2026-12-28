@@ -151,7 +151,126 @@ pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) ->
     ut
 }
 
-/// Tolkar inklistrad text med datum, text, belopp och eventuellt saldo på varje rad.
+/// Känner igen kolumnrubriker som följer med när man kopierar en tabell från internetbanken
+/// (Swedbank dubblerar ofta rubriktexten, t.ex. `"TransaktionerTransaktioner"` eller `"SaldoSaldo"`).
+fn ar_klistrad_rubrik(rad: &str) -> bool {
+    let s = rad.trim().to_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    let halva = if s.len().is_multiple_of(2) {
+        let mitt = s.len() / 2;
+        if s.is_char_boundary(mitt) && s[..mitt] == s[mitt..] {
+            &s[..mitt]
+        } else {
+            s.as_str()
+        }
+    } else {
+        s.as_str()
+    };
+    matches!(
+        halva,
+        "transaktioner"
+            | "transaktion"
+            | "transaktionsdatum"
+            | "transaktionsdag"
+            | "bokföringsdatum"
+            | "bokföringsdag"
+            | "datum"
+            | "belopp"
+            | "saldo"
+            | "bokfört saldo"
+            | "beskrivning"
+            | "referens"
+            | "text"
+            | "meddelande"
+    )
+}
+
+/// Tolkar flerradiga bankhändelser kopierade från t.ex. Swedbanks internetbank, där varje fält
+/// (text, transaktionsdatum, bokföringsdatum, belopp, valfritt saldo) står på en egen rad.
+/// Vid två datum används det andra (bokföringsdatum), precis som i CSV-importen.
+fn las_klistrad_flerradig(text: &str) -> Tolkning {
+    let belopp_re = Regex::new(r"^[-−+]?\d[\d\p{Zs}]*[,.]\d{2}$").expect("giltigt regex");
+    let ar_rad_belopp = |s: &str| belopp_re.is_match(s.trim());
+
+    let rader: Vec<(usize, &str)> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+
+    let mut ut = Tolkning::default();
+    let mut i = 0usize;
+    let mut sett_handelse = false;
+
+    while i < rader.len() {
+        let (rad_nr, rad_text) = rader[i];
+
+        // Hoppa över kolumnrubriker (särskilt överst från internetbanken)
+        if !sett_handelse && ar_klistrad_rubrik(rad_text) {
+            i += 1;
+            continue;
+        }
+
+        // En händelse börjar med en textrad (varken datum eller belopp) följt av 1–2 datum och 1–2 belopp
+        if tolka_datum(rad_text).is_none() && !ar_rad_belopp(rad_text) {
+            let mut j = i + 1;
+            let mut datum_lista = Vec::new();
+            while j < rader.len() && datum_lista.len() < 2 {
+                if let Some(d) = tolka_datum(rader[j].1) {
+                    datum_lista.push(d);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !datum_lista.is_empty() && j < rader.len() && ar_rad_belopp(rader[j].1) {
+                if let Ok(ore) = Ore::parse_kr(rader[j].1) {
+                    j += 1;
+                    let saldo_ore = if j < rader.len() && ar_rad_belopp(rader[j].1) {
+                        match Ore::parse_kr(rader[j].1) {
+                            Ok(s) => {
+                                j += 1;
+                                Some(s)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    // Vid två datum är det andra bokföringsdatum (samma val som för CSV-filen).
+                    let datum = *datum_lista.last().expect("minst ett datum");
+                    ut.rader.push(LastRad {
+                        rad: rad_nr,
+                        data: ImporteradRad {
+                            datum,
+                            text: rad_text.to_string(),
+                            ore,
+                            saldo_ore,
+                        },
+                    });
+                    sett_handelse = true;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        ut.olasta.push(OlastRad {
+            rad: rad_nr,
+            text: rad_text.to_string(),
+            orsak: "Raden har inte datum, text och belopp".to_string(),
+        });
+        i += 1;
+    }
+
+    ut
+}
+
+/// Tolkar inklistrad text: antingen en rad per händelse (`ÅÅÅÅ-MM-DD Text Belopp [Saldo]`)
+/// eller flerradiga block kopierade från internetbanken (t.ex. Swedbank).
 pub fn las_klistrad(text: &str) -> Tolkning {
     // Mellanslag skiljer tusental men aldrig tabb, annars blir "Faktura 2 <tabb> 125,00" till 2 125,00
     let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2}))?$")
@@ -174,6 +293,12 @@ pub fn las_klistrad(text: &str) -> Tolkning {
         match tolkad() {
             Ok(data) => ut.rader.push(LastRad { rad, data }),
             Err(e) => ut.olasta.push(OlastRad { rad, text: hel.to_string(), orsak: e.to_string() }),
+        }
+    }
+    if ut.rader.is_empty() {
+        let fler = las_klistrad_flerradig(text);
+        if !fler.rader.is_empty() {
+            return fler;
         }
     }
     ut

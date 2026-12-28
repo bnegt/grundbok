@@ -38,9 +38,9 @@ export async function oversikt({ foretag, fraga, adress, gaTill }) {
       k.moms_att_betala_ore !== null && (k.moms_att_betala_ore < 0
         ? kort("Årets moms att få tillbaka", `${kr(-k.moms_att_betala_ore)} kr`, moms)
         : kort("Årets moms att betala", `${kr(k.moms_att_betala_ore)} kr`, moms)),
-      kort("Bankrader att bokföra", k.obokforda_bankrader),
+      kort("Bankrader att bokföra", k.obokforda_bankrader, `#/${foretag.id}/bank`),
       kort("Kvitton att godkänna", k.kvitton_att_godkanna, `#/${foretag.id}/underlag`),
-      kort("Förslag att ta ställning till", k.vantande_forslag)),
+      kort("Förslag att ta ställning till", k.vantande_forslag, `#/${foretag.id}/forslag`)),
     el("table", {},
       el("caption", {}, "Bokförda inkomster och utgifter, inklusive moms (kr)"),
       el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Månad"), el("th", { scope: "col", class: "tal" }, "In"),

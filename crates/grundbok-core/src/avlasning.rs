@@ -129,9 +129,32 @@ enum Dokument {
     Text(String),
 }
 
-/// Drar ut text ur en PDF. Returnerar `None` om PDF:en saknar tillräckligt med text (t.ex. skannad PDF).
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "okänd panic".to_string()
+    }
+}
+
+/// Drar ut text ur en PDF. Returnerar `None` om PDF:en saknar tillräckligt med text (t.ex. skannad PDF)
+/// eller om textbiblioteket misslyckas/kraschar — då faller avläsningen tillbaka på bildrendering.
 fn extrahera_pdf_text(data: &[u8]) -> Option<String> {
-    let ra = pdf_extract::extract_text_from_mem(data).ok()?;
+    let ra = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(data)
+    })) {
+        Ok(Ok(text)) => text,
+        Ok(Err(e)) => {
+            tracing::warn!(fel = %e, "PDF-textläsning misslyckades, provar bildrendering i stället");
+            return None;
+        }
+        Err(p) => {
+            tracing::warn!(orsak = %panic_text(p), "PDF-textläsning kraschade, provar bildrendering i stället");
+            return None;
+        }
+    };
     let rader: Vec<&str> = ra
         .lines()
         .map(str::trim)
@@ -152,41 +175,51 @@ fn rendera_pdf_forsta_sida(data: &[u8]) -> Result<Vec<u8>> {
     use hayro::vello_cpu::color::palette::css::WHITE;
     use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
-    let pdf = Pdf::new(Arc::new(data.to_vec()))
-        .map_err(|_| Fel::regel("PDF-filen går inte att läsa"))?;
-    let sida = pdf
-        .pages()
-        .first()
-        .ok_or_else(|| Fel::regel("PDF-filen innehåller inga sidor"))?;
-    let (w, h) = sida.render_dimensions();
-    let langsta = w.max(h).max(1.0);
-    // 2x skala (~144 DPI för A4) ger tydlig text utan att överstiga MAX_SIDA.
-    let skala = 2.0_f32.min(MAX_SIDA as f32 / langsta).max(0.1);
-    let cache = RenderCache::new();
-    let pixmap = hayro::render(
-        sida,
-        &cache,
-        &InterpreterSettings::default(),
-        &RenderSettings::default(),
-        &PixmapSettings { x_scale: skala, y_scale: skala, bg_color: WHITE },
-    );
-    let bredd = u32::from(pixmap.width());
-    let hojd = u32::from(pixmap.height());
-    if bredd == 0 || hojd == 0 {
-        return Err(Fel::regel("PDF-sidan har ingen storlek"));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pdf = Pdf::new(Arc::new(data.to_vec()))
+            .map_err(|_| Fel::regel("PDF-filen går inte att läsa"))?;
+        let sida = pdf
+            .pages()
+            .first()
+            .ok_or_else(|| Fel::regel("PDF-filen innehåller inga sidor"))?;
+        let (w, h) = sida.render_dimensions();
+        let langsta = w.max(h).max(1.0);
+        // 2x skala (~144 DPI för A4) ger tydlig text utan att överstiga MAX_SIDA.
+        let skala = 2.0_f32.min(MAX_SIDA as f32 / langsta).max(0.1);
+        let cache = RenderCache::new();
+        let pixmap = hayro::render(
+            sida,
+            &cache,
+            &InterpreterSettings::default(),
+            &RenderSettings::default(),
+            &PixmapSettings { x_scale: skala, y_scale: skala, bg_color: WHITE },
+        );
+        let bredd = u32::from(pixmap.width());
+        let hojd = u32::from(pixmap.height());
+        if bredd == 0 || hojd == 0 {
+            return Err(Fel::regel("PDF-sidan har ingen storlek"));
+        }
+        let mut rgb = Vec::with_capacity((bredd * hojd * 3) as usize);
+        for px in pixmap.data() {
+            rgb.push(px.r);
+            rgb.push(px.g);
+            rgb.push(px.b);
+        }
+        let bild = image::RgbImage::from_raw(bredd, hojd, rgb)
+            .ok_or_else(|| Fel::regel("Kunde inte skapa bild av PDF-sidan"))?;
+        let mut jpeg = Vec::new();
+        bild.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
+            .map_err(|_| Fel::regel("Kunde inte koda PDF-sidan som bild"))?;
+        Ok(jpeg)
+    })) {
+        Ok(res) => res,
+        Err(p) => {
+            tracing::warn!(orsak = %panic_text(p), "PDF-bildrendering kraschade");
+            Err(Fel::regel(
+                "PDF-filen gick inte att göra om till bild. Prova att ladda upp en bild eller fyll i uppgifterna själv.",
+            ))
+        }
     }
-    let mut rgb = Vec::with_capacity((bredd * hojd * 3) as usize);
-    for px in pixmap.data() {
-        rgb.push(px.r);
-        rgb.push(px.g);
-        rgb.push(px.b);
-    }
-    let bild = image::RgbImage::from_raw(bredd, hojd, rgb)
-        .ok_or_else(|| Fel::regel("Kunde inte skapa bild av PDF-sidan"))?;
-    let mut jpeg = Vec::new();
-    bild.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
-        .map_err(|_| Fel::regel("Kunde inte koda PDF-sidan som bild"))?;
-    Ok(jpeg)
 }
 
 /// Gör filen klar att skicka. Innehållet avgör vad det är, inte den filtyp som angavs vid uppladdningen.

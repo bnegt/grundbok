@@ -471,6 +471,50 @@ async fn lokal_modell_renderar_skannad_pdf_till_bild() {
 }
 
 #[tokio::test]
+async fn pdf_som_kraschar_textlasningen_faller_tillbaka_pa_bild() {
+    let m = miljo(true).await;
+
+    // PDF med /Encoding /CustomEncoding på typsnittet — får pdf-extract 0.12.1 att panicka
+    // i encoding_to_unicode_table (lib.rs:359), medan bildrenderingen klarar filen.
+    let strom = "BT /F1 12 Tf 20 350 Td (Faktura 5555 Test AB 2026-03-10 Totalt 125.00 SEK) Tj ET";
+    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = vec![0usize];
+    let objekt = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /CustomEncoding >>\nendobj\n".to_string(),
+        format!("5 0 obj\n<< /Length {} >>\nstream\n{strom}\nendstream\nendobj\n", strom.len()),
+    ];
+    for obj in &objekt {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", offsets.len()).as_bytes(),
+    );
+
+    let (ol_url, ol_anrop) = server(200, ollama(&kvitto(json!({ "leverantor": "Fallback AB" }))), DIREKT);
+    let id = m.ladda_upp(&pdf).await;
+    let res = m.las(id, &anslutning(Protokoll::Ollama, ol_url)).await.unwrap();
+    assert_eq!(res.underlag.leverantor, "Fallback AB");
+
+    let logg = ol_anrop.lock().unwrap();
+    assert_eq!(logg.len(), 1);
+    let b64 = logg[0].1["messages"][0]["images"][0]
+        .as_str()
+        .expect("när textläsningen kraschar ska första sidan skickas som bild");
+    let jpeg = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let img = image::load_from_memory(&jpeg).expect("renderad sida ska vara en giltig JPEG-bild");
+    assert_eq!((img.width(), img.height()), (600, 800));
+}
+
+#[tokio::test]
 async fn chatgpt_openai_och_antigravity_gemini_laser_bild_och_pdf() {
     let m = miljo(true).await;
 

@@ -274,7 +274,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/closing/k2` | Årsredovisning enligt K2 för AB som JSON: alla rader med jämförelseår, eget kapital, resultatdisposition, noter, frågor om bolaget får använda K2, `fel` som måste åtgärdas och `varningar` |
 | `GET /api/v1/companies/{id}/closing/k2/pdf` | Årsredovisningen som PDF med underskrifter och fastställelseintyg. Det står UTKAST på sidorna tills året är avslutat och allt är ifyllt |
 | `GET /api/v1/companies/{id}/closing/ink2` | INK2R, INK2S och bolagsskatt 20,6 % (AB) |
-| `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarfördelning (HB/KB) |
+| `GET /api/v1/companies/{id}/closing/ink4` | INK4R, INK4S och delägarnas uppgifter (HB/KB), med fältkoder och varning för konton utan ruta |
 | `GET /api/v1/companies/{id}/ab/owner-debt` | Ägarskuld per person på konto 2893 (AB) |
 | `GET/POST /api/v1/companies/{id}/modules` | Lista aktiva moduler (inbyggda + externa) och registrera extern modul |
 | `GET /api/v1/companies/{id}/ai/discover` | Skanna lokala AI-servrar (Ollama, Strata, LM Studio, vLLM), visa Claude/Codex/AGY-status och färdig MCP-konfig |

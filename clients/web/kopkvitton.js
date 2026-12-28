@@ -1,13 +1,14 @@
 import { hamta, laddaUpp, utfor } from "./api.js";
-import { beloppsfalt, el, falt, kr, lista, tillOre } from "./dom.js";
+import { beloppsfalt, el, falt, handling, kr, lista, tillOre } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 
 /** Köp och insättningar som är bokförda från banken men saknar kvitto eller underlag. */
 export async function kopkvitton(sida) {
-  const { foretag, fraga, adress, farSkriva } = sida;
-  const [kop, insattningar] = await Promise.all([
+  const { foretag, fraga, adress, farSkriva, gaTill } = sida;
+  const [kop, insattningar, uttag] = await Promise.all([
     hamta(`/companies/${foretag.id}/bank/missing-receipts`),
     hamta(`/companies/${foretag.id}/bank/missing-deposit-docs`),
+    hamta(`/companies/${foretag.id}/bank/unmatched-withdrawals`),
   ]);
   const har = `${adress}/kvitton`;
   if (fraga.has("kop")) return laggTillKvitto(sida, har, kop.find((k) => k.verifikation_id === Number(fraga.get("kop"))));
@@ -30,6 +31,22 @@ export async function kopkvitton(sida) {
       el("tbody", {}, insattningar.map((k) => el("tr", {}, el("td", { class: "datum" }, k.datum), el("td", { class: "bryt" }, k.text),
         el("td", { class: "tal" }, kr(k.ore)),
         el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${k.verifikation_id}` }, k.verifikation_nr))))))),
+    ...(uttag.length > 0 ? [
+      el("h2", {}, "Egna uttag utan privat betalt köp"),
+      el("p", {}, "Uttag på 2013 som inte matchar något privat betalt kvitto på 2018. Om uttaget var ersättning för ett köp, lägg in kvittot. Annars kan du markera det som rent privat."),
+      el("div", { class: "rulla" }, el("table", {},
+        el("thead", {}, el("tr", {}, ["Datum", "Text", "Belopp", "Verifikation", farSkriva && ""].filter((x) => x !== false).map((t) =>
+          el("th", { scope: "col", class: t === "Belopp" && "tal" }, t)))),
+        el("tbody", {}, uttag.map((u) => el("tr", {},
+          el("td", { class: "datum" }, u.datum),
+          el("td", { class: "bryt" }, u.text),
+          el("td", { class: "tal" }, kr(-u.ore)),
+          el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${u.verifikation_id}` }, u.verifikation_nr)),
+          farSkriva && el("td", {}, handling("Rent privat", async () => {
+            await utfor(foretag.id, "markera_privat_uttag", { bankrad_id: u.bankrad_id, privat: true });
+            gaTill(har);
+          }))))))),
+    ] : []),
   ];
 }
 

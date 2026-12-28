@@ -344,6 +344,122 @@ pub async fn insattningar_utan_underlag(db: &Db, foretag_id: i64) -> Result<Vec<
     .await?)
 }
 
+/// Egna uttag (2013) från banken i enskild firma som saknar ett motsvarande privat betalt köp (2018)
+/// med samma belopp (eller summan av upp till 5 köp) inom 30 dagar före eller 7 dagar efter uttaget.
+/// Varje köp paras bara ihop med ett uttag, rättade verifikationer räknas inte, och uttag markerade som
+/// `privat_uttag = 1` utelämnas.
+pub async fn egna_uttag_utan_kop(db: &Db, foretag_id: i64) -> Result<Vec<KopUtanKvitto>> {
+    let (form,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?")
+        .bind(foretag_id)
+        .fetch_one(db.pool())
+        .await?;
+    if form != "enskild" {
+        return Ok(Vec::new());
+    }
+
+    let uttag: Vec<KopUtanKvitto> = sqlx::query_as(
+        "SELECT t.id AS bankrad_id, t.datum, t.text, t.ore, v.id AS verifikation_id, v.serie || v.nummer AS verifikation_nr \
+         FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id JOIN verifikation v ON v.id = t.verifikation_id \
+         WHERE i.foretag_id = ? AND t.status = 'bokford' AND t.ore < 0 AND t.privat_uttag = 0 \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
+           AND EXISTS (SELECT 1 FROM verifikationrad r WHERE r.verifikation_id = v.id AND r.konto_id = 2013 AND r.ore > 0) \
+         ORDER BY t.datum ASC, t.id ASC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+
+    if uttag.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let kop: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT v.id, v.datum, -r.ore \
+         FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id \
+         JOIN verifikationrad r ON r.verifikation_id = v.id \
+         WHERE a.foretag_id = ? AND r.konto_id = 2018 AND r.ore < 0 \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
+           AND EXISTS (SELECT 1 FROM verifikationrad r2 WHERE r2.verifikation_id = v.id \
+                       AND (r2.konto_id >= 4000 OR r2.konto_id BETWEEN 1000 AND 1499 OR r2.konto_id = 2641)) \
+         ORDER BY v.datum ASC, v.id ASC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?;
+
+    let kop_parsade: Vec<(i64, NaiveDate, i64)> = kop
+        .into_iter()
+        .filter_map(|(id, dat, ore)| dag(&dat).ok().map(|d| (id, d, ore)))
+        .collect();
+    let mut anvanda = std::collections::HashSet::new();
+
+    // Pass 1: exakt 1-mot-1 på belopp närmast i tid inom [-30, +7] dagar
+    let mut kvar: Vec<(KopUtanKvitto, NaiveDate)> = Vec::new();
+    for u in uttag {
+        let u_dag = dag(&u.datum)?;
+        let belopp = -u.ore;
+        let basta = kop_parsade
+            .iter()
+            .filter(|(id, d, ore)| {
+                !anvanda.contains(id) && *ore == belopp && {
+                    let diff = (u_dag - *d).num_days();
+                    (-7..=30).contains(&diff)
+                }
+            })
+            .min_by_key(|(id, d, _)| ((u_dag - *d).num_days().abs(), *id));
+        if let Some((id, _, _)) = basta {
+            anvanda.insert(*id);
+        } else {
+            kvar.push((u, u_dag));
+        }
+    }
+
+    // Pass 2: uttag som är summan av 2–5 oanvända privata köp inom fönstret
+    fn hitta_summa(kandidater: &[(i64, i64)], start: usize, mal: i64, max_antal: usize, valda: &mut Vec<i64>) -> bool {
+        if mal == 0 {
+            return valda.len() >= 2;
+        }
+        if mal < 0 || max_antal == 0 || start >= kandidater.len() {
+            return false;
+        }
+        for i in start..kandidater.len() {
+            let (id, ore) = kandidater[i];
+            if ore <= mal {
+                valda.push(id);
+                if hitta_summa(kandidater, i + 1, mal - ore, max_antal - 1, valda) {
+                    return true;
+                }
+                valda.pop();
+            }
+        }
+        false
+    }
+
+    let mut saknas = Vec::new();
+    for (u, u_dag) in kvar {
+        let belopp = -u.ore;
+        let kandidater: Vec<(i64, i64)> = kop_parsade
+            .iter()
+            .filter(|(id, d, ore)| {
+                !anvanda.contains(id) && *ore < belopp && {
+                    let diff = (u_dag - *d).num_days();
+                    (-7..=30).contains(&diff)
+                }
+            })
+            .map(|(id, _, ore)| (*id, *ore))
+            .collect();
+        let mut valda = Vec::new();
+        if hitta_summa(&kandidater, 0, belopp, 5, &mut valda) {
+            anvanda.extend(valda);
+        } else {
+            saknas.push(u);
+        }
+    }
+
+    saknas.reverse(); // senaste först, som övriga listor
+    Ok(saknas)
+}
+
 /// Bokförda bankköp som troligen är samma köp som kvittot, närmast i tid först. Slutför med `komplettera_kvitto`
 /// i stället för att bokföra kvittot en gång till.
 pub async fn kop_for_kvitto(db: &Db, foretag_id: i64, underlag_id: i64) -> Result<Vec<KopUtanKvitto>> {

@@ -243,6 +243,7 @@ impl Miljo {
         let ver = self.bokfor(&c, "2025-06-10", &[(konto, ore), (6110, -ore)]).await["verifikation"]["id"].clone();
         self.kor(&c, "koppla_bankrad", json!({ "bankrad_id": andra, "verifikation_id": ver })).await;
         self.kor(&c, "bokfor_bankrad", json!({ "bankrad_id": rad, "motkonto": 6110, "motpart": "Butiken" })).await;
+        self.kor(&c, "markera_privat_uttag", json!({ "bankrad_id": rad, "privat": true })).await;
         let fore = self.loggrader().await;
         let csv = "Datum;Text;Belopp\n2025-06-01;PROV;-5,00\n";
         let rader = bank::tolka_csv(csv.as_bytes(), b';', 0, 1, 2, None).unwrap();

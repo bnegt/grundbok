@@ -2405,6 +2405,15 @@ async fn insattningar_utan_underlag_ep(
     Ok(Json(grundbok_core::bankforslag::insattningar_utan_underlag(&state.db, ctx.id()).await?))
 }
 
+async fn egna_uttag_utan_kop_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<grundbok_core::bankforslag::KopUtanKvitto>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::bankforslag::egna_uttag_utan_kop(&state.db, ctx.id()).await?))
+}
+
 async fn aterkommande_bankrader_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2802,6 +2811,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/bank/suggestions", get(bank_forslag_ep))
         .route("/api/v1/companies/{company_id}/bank/missing-receipts", get(bankkop_utan_kvitto_ep))
         .route("/api/v1/companies/{company_id}/bank/missing-deposit-docs", get(insattningar_utan_underlag_ep))
+        .route("/api/v1/companies/{company_id}/bank/unmatched-withdrawals", get(egna_uttag_utan_kop_ep))
         .route("/api/v1/companies/{company_id}/bank/recurring", get(aterkommande_bankrader_ep))
         .route("/api/v1/companies/{company_id}/receipts/{receipt_id}/bank-matches", get(bankkop_for_kvitto_ep))
         .route("/api/v1/companies/{company_id}/bank/import", post(importera_bank_ep))

@@ -1795,6 +1795,12 @@ async fn hamta_dokument_ep(
     Ok(Json(DokumentDetalj { dokument, rader }))
 }
 
+/// En PDF som sparades när dokumentet skickades, till exempel i programmet det flyttades från. Den visas som den är.
+fn originalet(state: &AppState, fil: &str, sha256: &str) -> ApiResult<Response> {
+    let bytes = state.store.read_verified(fil, Some(sha256).filter(|s| !s.is_empty()))?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/documents/{document_id}/pdf", responses((status = 200), (status = 404)))]
 async fn dokument_pdf_ep(
     State(state): State<Arc<AppState>>,
@@ -1809,6 +1815,9 @@ async fn dokument_pdf_ep(
         .await
         .map_err(Fel::Databas)?
         .ok_or_else(|| Fel::saknas("Dokumentet finns inte"))?;
+    if !dok.pdf.is_empty() {
+        return originalet(&state, &dok.pdf, "");
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(dok.kund_id)
         .fetch_one(state.db.pool())
@@ -2107,6 +2116,9 @@ async fn faktura_pdf_ep(
         .await
         .map_err(Fel::Databas)?
         .ok_or_else(|| Fel::saknas("Fakturan finns inte"))?;
+    if !f.pdf.is_empty() {
+        return originalet(&state, &f.pdf, &f.pdf_sha256);
+    }
     let kund: Kund = sqlx::query_as("SELECT * FROM kund WHERE id = ?")
         .bind(f.kund_id)
         .fetch_one(state.db.pool())

@@ -81,7 +81,7 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
 - Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
-- Under **Kunder** lägger du till och ändrar kunder. En utfärdad faktura behåller de gamla uppgifterna.
+- Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
@@ -255,6 +255,8 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/receipts/{rid}/bank-matches` | Bokförda bankköp som troligen hör till kvittot. Slutför med `komplettera_kvitto` i stället för att bokföra igen |
 | `GET /api/v1/companies/{id}/invoices/{iid}/pdf` | Ladda ner faktura som PDF. En faktura som flyttats hit från ett annat program visas som originalet |
 | `GET /api/v1/companies/{id}/customers`, `invoices`, `documents`, `proposals`, `assets`, `partners`, `bank/reconciliations`, `audit-log`, `system-docs` | Lista. Lägg till `/{id}` för en enskild post |
+| `GET /api/v1/companies/{id}/customers/export` | Kunderna som CSV (semikolon, UTF-8). En cell som ett kalkylprogram hade tolkat som en formel får en apostrof först |
+| `POST /api/v1/companies/{id}/customers/import/preview` | Visar hur en CSV-fil (`innehall`, valfritt `kolumner`) skulle importeras. Importera med kommandot `importera_kunder` |
 | `GET /api/v1/companies/{id}/documents/{did}/pdf` | Offert eller följesedel som PDF. Utan `/pdf` ges raderna med `netto_ore` och `summor` |
 | `POST /api/v1/companies/{id}/proposals` | Skapa förslag (kräver `forslag`) |
 | `POST /api/v1/companies/{id}/proposals/{pid}/approve` | Godkänn och bokför förslag (kräver `skriv`) |

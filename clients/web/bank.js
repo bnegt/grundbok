@@ -1,7 +1,7 @@
 import { hamta, skicka, utfor } from "./api.js";
 import { avstamning } from "./avstamning.js";
 import { bankregler } from "./bankregler.js";
-import { el, falt, formular, kr, lista } from "./dom.js";
+import { el, falt, formular, kr, lasText, lista } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { kopkvitton } from "./kopkvitton.js";
 
@@ -46,16 +46,6 @@ export async function hamtaBankkonton(foretag) {
   const [bankkonton, konton] = await Promise.all([
     hamta(`/companies/${foretag.id}/bank/accounts`), hamta(`/companies/${foretag.id}/accounts`)]);
   return bankkonton.map((b) => [b.konto_id, `${b.konto_id} ${konton.find((k) => k.nummer === b.konto_id)?.namn ?? "Bankkonto"}`]);
-}
-
-/** Bankfiler är ofta sparade i Windows gamla teckenkodning i stället för UTF-8. */
-async function lasText(fil) {
-  const data = await fil.arrayBuffer();
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(data);
-  } catch {
-    return new TextDecoder("windows-1252").decode(data);
-  }
 }
 
 async function importera({ foretag, adress, farSkriva }) {

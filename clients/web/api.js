@@ -54,10 +54,13 @@ export async function provkor(foretagId, command, payload) {
 }
 
 /** Utför ett kommando. Samma nyckel vid ett nytt försök gör att inget bokförs två gånger. */
-export async function utfor(foretagId, command, payload, nyckel = crypto.randomUUID()) {
-  const svar = await anropa("POST", `/companies/${foretagId}/commands`, { command, payload }, { "Idempotency-Key": nyckel });
-  return svar.result;
+export async function utfor(foretagId, command, payload, nyckel) {
+  return (await utforHandelse(foretagId, command, payload, nyckel)).result;
 }
+
+/** Som `utfor`, men svaret har också `handelse_id`, som behövs för att ångra. */
+export const utforHandelse = (foretagId, command, payload, nyckel = crypto.randomUUID()) =>
+  anropa("POST", `/companies/${foretagId}/commands`, { command, payload }, { "Idempotency-Key": nyckel });
 
 export function laddaUpp(foretagId, fil) {
   const data = new FormData();

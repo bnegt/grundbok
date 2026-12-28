@@ -26,6 +26,7 @@ use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
 use crate::handelselogg::{self, Forsok};
 use crate::forslag;
+use crate::kundfil;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
 use crate::moms;
@@ -139,6 +140,9 @@ pub enum Command {
         kund_id: i64,
         #[serde(flatten)]
         andring: faktura::UppdateraKund,
+    },
+    ImporteraKunder {
+        kunder: Vec<kundfil::Importkund>,
     },
     SkapaFakturaUtkast {
         kund_id: i64,
@@ -616,6 +620,7 @@ impl Command {
             Self::RattaVerifikation { .. } => "ratta_verifikation",
             Self::SkapaKund { .. } => "skapa_kund",
             Self::UppdateraKund { .. } => "uppdatera_kund",
+            Self::ImporteraKunder { .. } => "importera_kunder",
             Self::SkapaFakturaUtkast { .. } => "skapa_faktura_utkast",
             Self::UppdateraFakturaUtkast { .. } => "uppdatera_faktura_utkast",
             Self::TaBortFakturaUtkast { .. } => "ta_bort_faktura_utkast",
@@ -733,6 +738,7 @@ impl Command {
             CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
             CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till en ny kund" },
             CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra uppgifter på en befintlig kund" },
+            CommandSpec { command: "importera_kunder", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till flera kunder, eller ändra dem som har kund_id. Alla sparas eller ingen" },
             CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa ett nytt kundfakturautkast" },
             CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
             CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
@@ -1086,6 +1092,9 @@ async fn kor(
         }
         Command::UppdateraKund { kund_id, andring } => {
             serde_json::to_value(Box::pin(faktura::uppdatera_kund(db, ctx, kund_id, &andring)).await?)?
+        }
+        Command::ImporteraKunder { kunder } => {
+            serde_json::to_value(Box::pin(kundfil::importera(db, ctx, &kunder)).await?)?
         }
         Command::SkapaFakturaUtkast { kund_id, betalningsvillkor, rader, texter } => {
             let f = Box::pin(faktura::skapa_utkast_med_texter(db, ctx, kund_id, betalningsvillkor, &rader, &texter)).await?;

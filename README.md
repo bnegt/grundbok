@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.svg" alt="Grundbok" width="220">
+</p>
+
 # Grundbok
 
 [![Build & Test Grundbok](https://github.com/bnegt/grundbok/actions/workflows/release.yml/badge.svg)](https://github.com/bnegt/grundbok/actions/workflows/release.yml)

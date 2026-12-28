@@ -39,7 +39,9 @@ function visa(...innehall) {
 
 function ruta(rubrik, ...innehall) {
   document.title = `${rubrik} – Grundbok`;
-  visa(el("main", { class: "smal" }, el("p", { class: "marke" }, "Grundbok"), el("h1", {}, rubrik), innehall));
+  visa(el("main", { class: "smal" },
+    el("p", { class: "marke marke-stor" }, el("img", { src: "/webb/ikon.svg", alt: "", width: 36, height: 36 }), "Grundbok"),
+    el("h1", {}, rubrik), innehall));
 }
 
 function visaInloggning() {
@@ -182,7 +184,7 @@ function sidhuvud(foretag, vald) {
   const val = session.foretag.map((f) => el("option", { value: f.id, selected: f.id === foretag.id }, f.namn));
   if (session.far_skapa_foretag) val.push(el("option", { value: "nytt" }, "Nytt företag …"));
   return el("header", {},
-    el("a", { class: "marke", href: `#/${foretag.id}` }, "Grundbok"),
+    el("a", { class: "marke", href: `#/${foretag.id}` }, el("img", { src: "/webb/ikon.svg", alt: "", width: 24, height: 24 }), "Grundbok"),
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
     el("nav", { "aria-label": "Sidor" }, Object.entries(SIDOR).map(([sida, [namn]]) =>
       el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": sida === vald && "page" }, namn))),

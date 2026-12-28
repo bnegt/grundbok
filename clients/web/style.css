@@ -16,7 +16,9 @@ main { max-width: 60rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 main.smal { max-width: 26rem; padding-top: 12vh; }
 h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1rem; }
 a { color: var(--accent); }
-.marke { font-weight: 700; color: var(--accent); text-decoration: none; margin: 0 0 .25rem; }
+.marke { display: inline-flex; align-items: center; gap: .4rem; font-weight: 700; color: var(--accent); text-decoration: none; margin: 0 0 .5rem; }
+.marke img { display: block; flex: none; }
+.marke-stor { font-size: 1.25rem; }
 
 header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .6rem 1rem;
   background: var(--yta); border-bottom: 1px solid var(--kant); }

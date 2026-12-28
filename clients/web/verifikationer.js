@@ -138,7 +138,9 @@ async function visaVerifikation(sida) {
   return [
     el("p", {}, el("a", { href: `${adress}?ar=${ver.ar_id}` }, "Alla verifikationer")),
     el("div", { class: "rubrikrad" }, el("h1", {}, `${v.nr} ${ver.text}`),
-      farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta")),
+      farSkriva && el("div", { class: "knappar" },
+        el("a", { class: "knapp", href: `${adress}/ny?kopia=${ver.id}` }, "Kopiera till ny"),
+        farRattas && el("a", { class: "knapp", href: `${adress}/${ver.id}?ratta` }, "Rätta"))),
     el("dl", {},
       uppgift("Datum", ver.datum), uppgift("Motpart", ver.motpart), uppgift("Hänvisning", ver.hanvisning),
       uppgift("Bokförd", tidpunkt(ver.skapad)),
@@ -279,15 +281,18 @@ async function egetUttag({ foretag, adress, farSkriva, gaTill }) {
   ];
 }
 
-async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
+/* Med `?kopia=` i adressen är texten, motparten och raderna ifyllda från en tidigare verifikation. */
+async function nyVerifikation({ foretag, fraga, adress, farSkriva, gaTill }) {
   if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
-  const [konton, mallar] = await Promise.all([
+  const kopia = fraga.get("kopia");
+  const [konton, mallar, fran] = await Promise.all([
     hamta(`/companies/${foretag.id}/accounts`),
     hamta(`/companies/${foretag.id}/voucher-templates`),
+    kopia && hamta(`/companies/${foretag.id}/vouchers/${encodeURIComponent(kopia)}`),
   ]);
-  const { ruta, las, fyll } = radredigerare(konton);
-  const textFalt = falt("Text", "text", { required: true, autofocus: true }, "Vad det gäller");
-  const motpartFalt = falt("Motpart", "motpart", { required: true }, "Den du köpt av eller sålt till");
+  const { ruta, las, fyll } = radredigerare(konton, fran ? medKonto(fran.rader) : undefined);
+  const textFalt = falt("Text", "text", { required: true, autofocus: true, value: fran?.verifikation.text }, "Vad det gäller");
+  const motpartFalt = falt("Motpart", "motpart", { required: true, value: fran?.verifikation.motpart }, "Den du köpt av eller sålt till");
 
   const mallVal = [
     ["", "– Välj mall –"],
@@ -312,11 +317,11 @@ async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
             mallFel.textContent = "Välj en mall först";
             return;
           }
-          const body = {
-            ...(val.startsWith("egen:") ? { mall_id: Number(val.slice(5)) } : { fardig_kod: val.slice(7) }),
-            ...(beloppInp.value.trim() ? { total_ore: tillOre(beloppInp.value.trim()) } : {}),
-          };
           try {
+            const body = {
+              ...(val.startsWith("egen:") ? { mall_id: Number(val.slice(5)) } : { fardig_kod: val.slice(7) }),
+              ...(beloppInp.value.trim() ? { total_ore: tillOre(beloppInp.value.trim()) } : {}),
+            };
             const svar = await skicka(`/companies/${foretag.id}/voucher-templates/preview`, body);
             if (svar.text) textFalt.querySelector("input").value = svar.text;
             if (svar.motpart) motpartFalt.querySelector("input").value = svar.motpart;
@@ -332,7 +337,9 @@ async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {
   return [
     el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
     el("h1", {}, "Ny verifikation"),
-    mallRuta,
+    fran && el("p", {}, "Ifylld från ", el("a", { href: `${adress}/${fran.verifikation.id}` }, fran.nr),
+      ". Datumet är dagens. Hänvisningen och underlaget följer inte med."),
+    !fran && mallRuta,
     ...medGranskning({
       foretag,
       kommando: "bokfor_verifikation",

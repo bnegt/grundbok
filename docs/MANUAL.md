@@ -77,7 +77,7 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 
 Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
-- Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
+- Under **Verifikationer** kan du söka, bokföra och rätta. **Kopiera till ny** fyller i en ny verifikation från en tidigare. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
 - Under **Verifikationer → Mallar** sparar du konteringsmallar för sådant som återkommer, till exempel hyra. En mall har fasta belopp, andelar av totalen eller moms. Den fyller i raderna på en ny verifikation, men bokför aldrig själv. En bokförd verifikation går också att spara som mall.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
 - Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.

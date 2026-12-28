@@ -29,6 +29,7 @@ const MIGRERINGAR: &[&str] = &[
     include_str!("../migrations/sqlite/0009_koppling_makulering.sql"),
     include_str!("../migrations/sqlite/0010_egen_lon.sql"),
     include_str!("../migrations/sqlite/0011_plugin_aktivering.sql"),
+    include_str!("../migrations/sqlite/0012_konteringsmall.sql"),
 ];
 
 /// Huvudpool för Grundbok-motorn.
@@ -41,8 +42,7 @@ pub struct Db {
 impl Db {
     /// Öppnar eller skapar en SQLite-databas på fil, kör migrering och laddar BAS-kontoplanen.
     pub async fn connect_sqlite(path: impl AsRef<Path>) -> Result<Self> {
-        let nyckelskydd = Nyckelskydd::ladda_eller_skapa()?;
-        Self::connect_sqlite_med_nyckel(path, nyckelskydd).await
+        Self::connect_sqlite_med_nyckel(path, Nyckelskydd::standard()).await
     }
 
     /// Som [`Db::connect_sqlite`], men med ett givet nyckelskydd för krypterade AI-nycklar.
@@ -120,6 +120,11 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         if klartext_rader.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.nyckelskydd.forbered() {
+            // Bokföringen ska gå att öppna ändå. Nycklarna krypteras vid nästa start där det går.
+            tracing::error!("Sparade AI-nycklar ligger kvar okrypterade i databasen. {e}");
             return Ok(());
         }
         let antal = klartext_rader.len();

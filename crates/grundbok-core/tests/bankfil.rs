@@ -326,6 +326,46 @@ async fn binara_filer_nekas_vid_text_och_csv_granskning() {
     assert_eq!(g.rader.len(), 1);
 }
 
+#[tokio::test]
+async fn varnar_nar_bankfil_eller_inklistrad_text_laggs_pa_fel_bankkonto() {
+    let m = miljo().await;
+    // Lägg in kontonummer med clearingnummer, mellanslag och bindestreck på 1930 och lägg till 1940
+    foretag::lagg_till_bankkonto(&m.db, &m.ctx, 1930, "8327-9, 123 456 789-0").await.unwrap();
+    foretag::lagg_till_bankkonto(&m.db, &m.ctx, 1940, "8327-9, 987 654 321-0").await.unwrap();
+
+    // 1. Kontonummer i CSV matchar 1930 trots att clearingnummer och formatering skiljer sig
+    assert!(bankfil::samma_kontonummer("8327-9, 123 456 789-0", "1234567890"));
+    assert!(!bankfil::samma_kontonummer("8327-9, 123 456 789-0", "9876543210"));
+
+    let csv = "Kontonummer,Bokföringsdag,Beskrivning,Belopp,Bokfört saldo\n\
+               1234567890,2026-03-02,\"Kaffe\",-50.00,950.00\n\
+               1234567890,2026-03-03,\"Lunch\",-100.00,850.00\n";
+    let pa_ratt = bankfil::granska_csv(&m.db, &m.ctx, &Granskning { innehall: csv, konto: 1930, ..Granskning::default() })
+        .await
+        .unwrap();
+    assert_eq!(pa_ratt.foreslaget_konto, None);
+    assert!(pa_ratt.varningar.is_empty(), "{:?}", pa_ratt.varningar);
+
+    let pa_fel = bankfil::granska_csv(&m.db, &m.ctx, &Granskning { innehall: csv, konto: 1940, ..Granskning::default() })
+        .await
+        .unwrap();
+    assert_eq!(pa_fel.foreslaget_konto, Some(1930));
+    assert!(pa_fel.varningar.iter().any(|v| v.contains("1930")), "{:?}", pa_fel.varningar);
+
+    // 2. Inklistrad text utan kontonummer: importera på 1930, granska sedan på 1940 -> varnar och föreslår 1930
+    let inklistrad = "2026-03-02\tKaffe\t-50,00\t950,00\n2026-03-03\tLunch\t-100,00\t850,00";
+    assert_eq!(m.importera(inklistrad, None).await.1, 2);
+    let kl_fel = bankfil::granska_klistrad(&m.db, &m.ctx, 1940, inklistrad).await.unwrap();
+    assert_eq!(kl_fel.foreslaget_konto, Some(1930));
+    assert!(kl_fel.varningar.iter().any(|v| v.contains("1930")), "{:?}", kl_fel.varningar);
+
+    // 3. En enstaka överföring mellan egna konton ger ingen varning
+    let overforing = "2026-03-04\tÖverföring\t50,00\t5 050,00";
+    let kl_ok = bankfil::granska_klistrad(&m.db, &m.ctx, 1940, overforing).await.unwrap();
+    assert_eq!(kl_ok.foreslaget_konto, None);
+    assert!(kl_ok.varningar.is_empty(), "{:?}", kl_ok.varningar);
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
     let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None, referens: None };

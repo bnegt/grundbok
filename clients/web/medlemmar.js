@@ -1,7 +1,7 @@
 import { andra, hamta, skicka, taBort } from "./api.js";
 import { el, falt, formular, handling, lista } from "./dom.js";
 
-const ROLLER = [["las", "Läsa"], ["forslag", "Läsa och lämna förslag"], ["skriv", "Bokföra och fakturera"], ["admin", "Administrera"]];
+export const ROLLER = [["las", "Läsa"], ["forslag", "Läsa och lämna förslag"], ["skriv", "Bokföra och fakturera"], ["admin", "Administrera"]];
 
 /** Vilka som har tillgång till företaget. Bara för administratörer. */
 export async function medlemmar({ foretag, adress, farAdministrera, gaTill }) {

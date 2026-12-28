@@ -5,6 +5,7 @@ pub mod events;
 pub mod logg;
 pub mod losenord;
 mod medlemmar;
+mod nycklar;
 pub mod skrivbord;
 pub mod start;
 pub mod webb;
@@ -21,7 +22,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::NaiveDate;
 use events::{EventBus, LiveEvent};
@@ -283,6 +284,9 @@ fn default_version() -> String {
         medlemmar::lagg_till_ep,
         medlemmar::andra_ep,
         medlemmar::ta_bort_ep,
+        nycklar::lista_ep,
+        nycklar::skapa_ep,
+        nycklar::aterkalla_ep,
         losenord::begar_kod_ep,
         losenord::aterstall_losenord_ep,
         skapa_foretag_ep,
@@ -377,6 +381,7 @@ fn default_version() -> String {
         losenord::BytLosenordReq,
         medlemmar::NyMedlemReq,
         medlemmar::RollReq,
+        nycklar::NyNyckelReq,
         losenord::AterstallningSvar,
         losenord::AterstallLosenordReq,
     ))
@@ -466,8 +471,9 @@ async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> 
         return Ok(Inloggad::Tjanst);
     }
 
-    let row: Option<(i64, i64, String, String)> = sqlx::query_as(
-        "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter \
+    let row: Option<(i64, i64, String, String, i64, bool)> = sqlx::query_as(
+        "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter, k.id, \
+         COALESCE(k.senast_anvand < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'), 1) \
          FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id \
          WHERE k.nyckel_hash = ? AND k.aktiv = 1 AND u.aktiv = 1",
     )
@@ -475,9 +481,15 @@ async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> 
     .fetch_optional(state.db.pool())
     .await
     .map_err(Fel::Databas)?;
-    let Some((foretag_id, uid, uname, ratter_json)) = row else {
+    let Some((foretag_id, uid, uname, ratter_json, nyckel_id, anteckna)) = row else {
         return Err(Fel::obehorig("Ogiltig API-nyckel eller token").into());
     };
+    if anteckna {
+        // Får inte hindra anropet
+        if let Err(e) = foretag::nyckel_anvand(&state.db, nyckel_id).await {
+            tracing::warn!("Kunde inte anteckna när nyckel {nyckel_id} användes: {e}");
+        }
+    }
     Ok(Inloggad::Nyckel {
         foretag_id,
         actor: Actor::new(uid, uname, "api"),
@@ -2806,6 +2818,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve",
             post(godkann_forslag_ep),
         )
+        .route("/api/v1/companies/{company_id}/api-keys", get(nycklar::lista_ep).post(nycklar::skapa_ep))
+        .route("/api/v1/companies/{company_id}/api-keys/{key_id}", delete(nycklar::aterkalla_ep))
         .route("/api/v1/companies/{company_id}/members", get(medlemmar::lista_ep).post(medlemmar::lagg_till_ep))
         .route("/api/v1/companies/{company_id}/members/{user_id}", put(medlemmar::andra_ep).delete(medlemmar::ta_bort_ep))
         .route("/api/v1/companies/{company_id}/customers", get(lista_kunder_ep))

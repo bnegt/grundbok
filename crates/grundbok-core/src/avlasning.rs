@@ -36,7 +36,7 @@ const MAX_PDF_TEXT: usize = 30_000;
 pub(crate) const SPARR_MINUTER: i64 = 15;
 
 pub const PROMPT_BAS: &str = r#"Du läser av svenska och utländska kvitton och fakturor för bokföring. Svara med JSON med fälten:
-- leverantor: butikens eller säljarens namn — den som skickat fakturan eller kvittot, aldrig mottagaren eller "fakturaadress". Använd avsändarens organisationsnummer, bankgiro eller webbadress som stöd.
+- leverantor: butikens eller säljarens namn — den som skickat fakturan eller kvittot, aldrig mottagaren eller "fakturaadress". Använd avsändarens organisationsnummer, bankgiro eller webbadress som stöd. Lämna tomt ("") om säljaren inte går att läsa.
 - typ: "faktura" om det är en faktura, annars "kvitto".
 - datum: köpdatum eller fakturadatum (ÅÅÅÅ-MM-DD).
 - forfallodatum: fakturans förfallodatum (ÅÅÅÅ-MM-DD), tomt för kvitto.
@@ -603,7 +603,42 @@ fn ser_ut_som_netto(tot_abs: i64, moms_abs: i64) -> bool {
     false
 }
 
-fn granska(t: &TolkningSvar, momsregistrerad: bool, eget_foretag: &str) -> Forslag {
+/// Känner igen när modellen råkat kopiera promptens beskrivning i stället för ett riktigt leverantörsnamn.
+fn ar_prompttext_leverantor(namn: &str) -> bool {
+    let low = namn.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const FRASER: &[&str] = &[
+        "butikens eller säljarens namn",
+        "säljarens namn",
+        "butikens namn",
+        "leverantörens namn",
+        "okänd leverantör",
+        "okänd",
+    ];
+    if FRASER.contains(&low.as_str()) {
+        return true;
+    }
+    if low.chars().count() >= 12 {
+        let prompt_rad = PROMPT_BAS
+            .lines()
+            .find(|r| r.starts_with("- leverantor:"))
+            .unwrap_or("")
+            .to_lowercase();
+        if prompt_rad.contains(&low) {
+            return true;
+        }
+    }
+    false
+}
+
+fn granska(
+    t: &TolkningSvar,
+    momsregistrerad: bool,
+    eget_foretag: &str,
+    oppna_ar: &[(NaiveDate, NaiveDate)],
+) -> Forslag {
     let mut varningar = Vec::new();
     let datum = |s: &str| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok();
 
@@ -613,12 +648,28 @@ fn granska(t: &TolkningSvar, momsregistrerad: bool, eget_foretag: &str) -> Forsl
         Some(d) if d > crate::types::idag() => {
             varningar.push(("datum", "Datumet ligger i framtiden. Kontrollera det.".to_string()));
         }
+        Some(d) if !oppna_ar.is_empty() && !oppna_ar.iter().any(|(s, e)| d >= *s && d <= *e) => {
+            varningar.push((
+                "datum",
+                format!("Datumet ({d}) ligger utanför företagets öppna räkenskapsår. Kontrollera datumet."),
+            ));
+        }
+        Some(d) if oppna_ar.is_empty() && d.year() < crate::types::idag().year() - 1 => {
+            varningar.push((
+                "datum",
+                format!("Datumet ({d}) ligger långt tillbaka i tiden. Kontrollera datumet."),
+            ));
+        }
         Some(_) => {}
     }
 
-    let leverantor = kort(&t.leverantor, 120);
-    if !leverantor.is_empty()
-        && !eget_foretag.is_empty()
+    let mut leverantor = kort(&t.leverantor, 120);
+    if ar_prompttext_leverantor(&leverantor) {
+        leverantor.clear();
+    }
+    if leverantor.is_empty() {
+        varningar.push(("leverantor", "Leverantören kunde inte läsas. Fyll i säljarens namn själv.".to_string()));
+    } else if !eget_foretag.is_empty()
         && normalisera_leverantor(&leverantor) == normalisera_leverantor(eget_foretag)
     {
         varningar.push((
@@ -833,7 +884,22 @@ pub async fn las_av_med(
     let mut kontoforslag_orsak = None;
     let mut data_json = None;
     if let Ok(t) = &tolkat {
-        let f = granska(t, momsregistrerad, &eget_foretag);
+        let ar_rader: Vec<(String, String)> = sqlx::query_as(
+            "SELECT start, slut FROM rakenskapsar WHERE foretag_id = ? AND stangt = 0",
+        )
+        .bind(ctx.id())
+        .fetch_all(&mut *tx)
+        .await?;
+        let oppna_ar: Vec<(NaiveDate, NaiveDate)> = ar_rader
+            .into_iter()
+            .filter_map(|(s, e)| {
+                Some((
+                    NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()?,
+                    NaiveDate::parse_from_str(&e, "%Y-%m-%d").ok()?,
+                ))
+            })
+            .collect();
+        let f = granska(t, momsregistrerad, &eget_foretag, &oppna_ar);
         if let Some(tidigare) = tidigare_konto_for_leverantor(&mut tx, ctx.id(), &f.leverantor, &alla_konton).await? {
             kontoforslag = Some(tidigare);
             kontoforslag_orsak = Some("Som förra gången".to_string());

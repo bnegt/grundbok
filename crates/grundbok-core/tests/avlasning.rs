@@ -763,3 +763,59 @@ async fn kontoforslag_anvander_tidigare_leverantor_och_undviker_1220_under_grans
     let res3 = m.las(id3, &anslutning(Protokoll::Ollama, url3)).await.unwrap();
     assert_eq!(res3.kontoforslag, Some(5410), "1220 får inte föreslås under gränsen för mindre värde");
 }
+
+#[tokio::test]
+async fn datum_utanfor_rakenskapsar_och_prompttext_som_leverantor_varnas() {
+    let m = miljo(true).await;
+    foretag::satt_forsta_rakenskapsar(
+        &m.db,
+        &m.ctx,
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+    )
+    .await
+    .unwrap();
+    let varningar_for = |u: &underlag::Underlag| -> Vec<(String, String)> {
+        serde_json::from_str(&u.varningar).unwrap()
+    };
+
+    // #291: datum före det öppna räkenskapsåret (2025-12-31) varnar med det lästa datumet
+    let (u_gammal_url, _) = server(200, ollama(&kvitto(json!({ "datum": "2025-12-31" }))), DIREKT);
+    let id1 = m.ladda_upp(&bild(20, 41)).await;
+    let u1 = m.las(id1, &anslutning(Protokoll::Ollama, u_gammal_url)).await.unwrap().underlag;
+    assert!(
+        varningar_for(&u1).iter().any(|(f, msg)| f == "datum" && msg.contains("2025-12-31")),
+        "datum före öppet räkenskapsår ska varna: {:?}",
+        varningar_for(&u1)
+    );
+
+    // #291: datum i det öppna året ger ingen varning
+    let (u_ratt_url, _) = server(200, ollama(&kvitto(json!({ "datum": "2026-03-10" }))), DIREKT);
+    let id2 = m.ladda_upp(&bild(20, 42)).await;
+    let u2 = m.las(id2, &anslutning(Protokoll::Ollama, u_ratt_url)).await.unwrap().underlag;
+    assert!(varningar_for(&u2).is_empty(), "{:?}", varningar_for(&u2));
+
+    // #291: datum efter det öppna året (framtida 2028-01-15) ger varning på datum
+    let (u_efter_url, _) = server(200, ollama(&kvitto(json!({ "datum": "2028-01-15" }))), DIREKT);
+    let id3 = m.ladda_upp(&bild(20, 43)).await;
+    let u3 = m.las(id3, &anslutning(Protokoll::Ollama, u_efter_url)).await.unwrap().underlag;
+    assert!(varningar_for(&u3).iter().any(|(f, _)| f == "datum"));
+
+    // #292: prompttext som leverantör ("butikens eller säljarens namn") rensas och ger varning på leverantör
+    let (u_prompt_url, _) = server(
+        200,
+        ollama(&kvitto(json!({ "leverantor": "butikens eller säljarens namn" }))),
+        DIREKT,
+    );
+    let id4 = m.ladda_upp(&bild(20, 44)).await;
+    let u4 = m.las(id4, &anslutning(Protokoll::Ollama, u_prompt_url)).await.unwrap().underlag;
+    assert_eq!(u4.leverantor, "");
+    assert!(varningar_for(&u4).iter().any(|(f, _)| f == "leverantor"));
+
+    // #292: tom leverantör ger också varning på leverantör
+    let (u_tom_url, _) = server(200, ollama(&kvitto(json!({ "leverantor": "" }))), DIREKT);
+    let id5 = m.ladda_upp(&bild(20, 45)).await;
+    let u5 = m.las(id5, &anslutning(Protokoll::Ollama, u_tom_url)).await.unwrap().underlag;
+    assert_eq!(u5.leverantor, "");
+    assert!(varningar_for(&u5).iter().any(|(f, _)| f == "leverantor"));
+}

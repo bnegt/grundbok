@@ -985,6 +985,150 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
     Ok(uppd)
 }
 
+async fn krav_inget_bokfort(tx: &mut SkrivTx<'_>, foretag_id: i64, vad: &str) -> Result<()> {
+    let (bokfort,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE a.foretag_id = ?1) \
+             OR EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ?1 AND stangt = 1) \
+             OR EXISTS (SELECT 1 FROM momsperiod WHERE foretag_id = ?1 AND aterkallad = 0)",
+    )
+    .bind(foretag_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if bokfort {
+        return Err(Fel::regel(format!("{vad} kan bara ändras innan något är bokfört")));
+    }
+    Ok(())
+}
+
+async fn har_ingaende_balans(tx: &mut SkrivTx<'_>, foretag_id: i64) -> Result<bool> {
+    let (finns,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM ingaendebalans b JOIN rakenskapsar a ON a.id = b.ar_id WHERE a.foretag_id = ?)",
+    )
+    .bind(foretag_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(finns)
+}
+
+/// Byter bolagsform så länge inget är bokfört. Kontona för eget kapital skiljer sig mellan formerna, så en ingående
+/// balans måste tas bort först.
+pub async fn byt_bolagsform(db: &Db, ctx: &ForetagCtx, form: Bolagsform) -> Result<Foretag> {
+    let mut tx = db.begin_handelse(ctx, "byt_bolagsform").await?;
+    let fore: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if fore.form == form.as_str() {
+        return Ok(fore);
+    }
+    krav_inget_bokfort(&mut tx, ctx.id(), "Bolagsformen").await?;
+    if har_ingaende_balans(&mut tx, ctx.id()).await? {
+        return Err(Fel::regel("Ta bort den ingående balansen först. Eget kapital har andra konton i den nya bolagsformen."));
+    }
+    let (delagare, annat_ar): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ?1), \
+                EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ?1 AND slut NOT LIKE '%-12-31')",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if delagare {
+        return Err(Fel::regel("Företaget har delägare. Ångra att de lades till innan bolagsformen byts."));
+    }
+    if form == Bolagsform::Enskild && (annat_ar || fore.ar_borjar != 1) {
+        return Err(Fel::regel("En enskild firma har kalenderår. Ändra räkenskapsåret så att det slutar den 31 december först."));
+    }
+    sqlx::query("UPDATE foretag SET form = ? WHERE id = ?")
+        .bind(form.as_str())
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    let uppd = sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Väljer företagets första räkenskapsår så länge inget är bokfört. Det kan vara kortare eller längre än tolv månader,
+/// men högst 18 (bokföringslagen 3 kap. 3 §). Följande år börjar dagen efter `slut`.
+pub async fn satt_forsta_rakenskapsar(
+    db: &Db,
+    ctx: &ForetagCtx,
+    start: NaiveDate,
+    slut: NaiveDate,
+) -> Result<Rakenskapsar> {
+    let i_ar = crate::types::idag().year();
+    if !(i_ar - 7..=i_ar + 1).contains(&start.year()) {
+        return Err(Fel::regel(format!("Kontrollera startdatumet, året {} ser fel ut", start.year())));
+    }
+    if slut <= start {
+        return Err(Fel::regel("Räkenskapsåret måste sluta efter att det börjar"));
+    }
+    let dagen_efter = slut + chrono::Duration::days(1);
+    if dagen_efter.day() != 1 {
+        return Err(Fel::regel("Räkenskapsåret måste sluta den sista dagen i en månad"));
+    }
+    if start.checked_add_months(chrono::Months::new(18)).is_none_or(|langst| dagen_efter > langst) {
+        return Err(Fel::regel("Räkenskapsåret får vara högst 18 månader"));
+    }
+
+    let mut tx = db.begin_handelse(ctx, "satt_forsta_rakenskapsar").await?;
+    krav_inget_bokfort(&mut tx, ctx.id(), "Räkenskapsåret").await?;
+    let foretag: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
+        return Err(Fel::regel("En enskild firma har kalenderår. Räkenskapsåret måste sluta den 31 december."));
+    }
+    let befintliga: Vec<Rakenskapsar> =
+        sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? ORDER BY start")
+            .bind(ctx.id())
+            .fetch_all(&mut *tx)
+            .await?;
+    let (start_str, slut_str) = (start.format("%Y-%m-%d").to_string(), slut.format("%Y-%m-%d").to_string());
+    let id = match befintliga.as_slice() {
+        [] => sqlx::query("INSERT INTO rakenskapsar (foretag_id, start, slut, metod) VALUES (?, ?, ?, ?)")
+            .bind(ctx.id())
+            .bind(&start_str)
+            .bind(&slut_str)
+            .bind(&foretag.metod)
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid(),
+        [ar] => {
+            if ar.start != start_str && har_ingaende_balans(&mut tx, ctx.id()).await? {
+                return Err(Fel::regel(format!(
+                    "Den ingående balansen gäller den {}. Ta bort den innan startdatumet ändras.",
+                    ar.start
+                )));
+            }
+            let (utanfor,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM avstamning WHERE ar_id = ? AND datum NOT BETWEEN ? AND ?)",
+            )
+            .bind(ar.id)
+            .bind(&start_str)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+            if utanfor {
+                return Err(Fel::regel("Det finns en bankavstämning med ett datum utanför det nya räkenskapsåret"));
+            }
+            sqlx::query("UPDATE rakenskapsar SET start = ?, slut = ? WHERE id = ?")
+                .bind(&start_str)
+                .bind(&slut_str)
+                .bind(ar.id)
+                .execute(&mut *tx)
+                .await?;
+            ar.id
+        }
+        _ => return Err(Fel::regel("Företaget har redan flera räkenskapsår")),
+    };
+    sqlx::query("UPDATE foretag SET ar_borjar = ? WHERE id = ?")
+        .bind(i64::from(dagen_efter.month()))
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    let ar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(ar)
+}
+
 /// Byter momsperiod (`ar`, `kvartal`, `manad`).
 /// Tillåts inte om ett öppet räkenskapsår redan har låsta momsperioder.
 pub async fn byt_momsperiod(db: &Db, ctx: &ForetagCtx, ny_period: &str) -> Result<Foretag> {

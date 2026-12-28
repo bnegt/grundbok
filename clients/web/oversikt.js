@@ -26,6 +26,7 @@ export async function oversikt({ foretag, fraga, adress, gaTill }) {
     return [el("h1", {}, "Översikt"), el("p", {}, "Inget är bokfört än. Räkenskapsåret skapas med den första verifikationen.")];
   }
   const { kort: k, manader: { manader } } = await hamta(`/companies/${foretag.id}/overview?ar_id=${valt.id}`);
+  const flera = new Set(manader.map((m) => m.ar)).size > 1;
   const moms = `#/${foretag.id}/rapporter/moms?ar=${valt.id}`;
   const summa = (falt) => manader.reduce((s, m) => s + m[falt], 0);
   return [
@@ -44,7 +45,7 @@ export async function oversikt({ foretag, fraga, adress, gaTill }) {
       el("caption", {}, "Bokförda inkomster och utgifter, inklusive moms (kr)"),
       el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Månad"), el("th", { scope: "col", class: "tal" }, "In"),
         el("th", { scope: "col", class: "tal" }, "Ut"))),
-      el("tbody", {}, manader.map((m) => el("tr", {}, el("th", { scope: "row" }, MANADER[m.manad - 1]),
+      el("tbody", {}, manader.map((m) => el("tr", {}, el("th", { scope: "row" }, `${MANADER[m.manad - 1]}${flera ? ` ${m.ar}` : ""}`),
         el("td", { class: "tal" }, kr(m.in_ore)), el("td", { class: "tal" }, kr(m.ut_ore))))),
       el("tfoot", {}, el("tr", {}, el("th", { scope: "row" }, "Summa"), el("td", { class: "tal" }, kr(summa("in_ore"))),
         el("td", { class: "tal" }, kr(summa("ut_ore")))))),

@@ -291,6 +291,9 @@ impl Miljo {
     async fn bokslut_enskild(&mut self) {
         let c = self.foretag(Bolagsform::Enskild, Metod::Kontant, false).await;
         self.kor(&c, "byt_momsperiod", json!({ "momsperiod": "kvartal" })).await;
+        self.kor(&c, "byt_bolagsform", json!({ "form": "ab" })).await;
+        self.kor(&c, "byt_bolagsform", json!({ "form": "enskild" })).await;
+        self.kor(&c, "satt_forsta_rakenskapsar", json!({ "start": "2024-01-01", "slut": "2024-12-31" })).await;
         self.kor(&c, "satt_nasta_nummer", json!({ "slag": "offert", "nummer": 500 })).await;
         self.kor(&c, "byt_bokforingsmetod", json!({ "metod": "faktura" })).await;
         self.kor(&c, "byt_bokforingsmetod", json!({ "metod": "kontant" })).await;

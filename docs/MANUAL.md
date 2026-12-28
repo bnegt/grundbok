@@ -329,6 +329,8 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 | `satt_nasta_nummer` | Fortsätter en nummerserie från ett annat program. `slag` är `faktura`, `offert` eller `foljesedel`. Fakturor: bara innan den första är utfärdad. Övriga: ett högre nummer än det högsta använda |
 | `uppdatera_foretag` | Namn, adress, betalningsuppgifter med mera. Momsregistreringen kan avslutas först när all moms är redovisad |
 | `byt_bokforingsmetod` | `kontant` eller `faktura`. Går bara innan något bokförts i ett öppet år och när inga obokförda, obetalda fakturor finns |
+| `byt_bolagsform` | `enskild`, `hb`, `kb` eller `ab`. Bara innan något är bokfört. Nekas om det finns ingående balans eller delägare |
+| `satt_forsta_rakenskapsar` | `start` och `slut` för det första räkenskapsåret, högst 18 månader. Bara innan något är bokfört. Följande år börjar dagen efter `slut`. En enskild firma måste sluta den 31 december |
 | `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |
 | `spara_kontoval` | Lägger till ett eget konto eller ändrar namn, momskod, kategori och om det är aktivt. Gäller bara det egna företaget |
 | `lagg_till_bankkonto`, `ta_bort_bankkonto` | Företagets bankkonton. Listas med `GET …/bank/accounts` |

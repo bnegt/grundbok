@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any
 
 
@@ -24,6 +25,21 @@ class GrundbokClient:
         self.token = token
         self.company_id = company_id
         self.timeout = timeout
+
+    def _send(self, req: urllib.request.Request) -> Any:
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+                if resp.headers.get_content_type() == "application/json":
+                    return json.loads(raw.decode("utf-8"))
+                return raw
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            try:
+                msg = json.loads(body).get("fel", body)
+            except Exception:
+                msg = body
+            raise GrundbokError(e.code, msg) from e
 
     def _request(
         self,
@@ -51,19 +67,7 @@ class GrundbokClient:
             headers["Idempotency-Key"] = idempotency_key
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-                if resp.headers.get_content_type() == "application/json":
-                    return json.loads(raw.decode("utf-8"))
-                return raw
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            try:
-                msg = json.loads(body).get("fel", body)
-            except Exception:
-                msg = body
-            raise GrundbokError(e.code, msg) from e
+        return self._send(req)
 
     def accounts(self) -> list[dict[str, Any]]:
         return self._request("GET", f"/api/v1/companies/{self.company_id}/accounts")
@@ -155,25 +159,41 @@ class GrundbokClient:
         """Räkenskapsåren, det senaste först."""
         return self._request("GET", f"/api/v1/companies/{self.company_id}/fiscal-years")
 
-    def upload_receipt(self, filename: str, data: bytes, mime: str = "application/pdf") -> dict[str, Any]:
+    def upload_receipt(
+        self,
+        filename: str,
+        data: bytes,
+        mime: str = "application/pdf",
+        *,
+        actor_id: int | None = None,
+        actor_name: str | None = None,
+    ) -> dict[str, Any]:
         """Laddar upp ett kvitto/underlag direkt till Grundbok (sparas atomiskt med SHA-256)."""
-        boundary = "----GrundbokBoundary7MA4YWxkTrZu0gW"
+        boundary = f"----GrundbokBoundary{uuid.uuid4().hex}"
+        clean = filename.replace("\r", "").replace("\n", "")
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        encoded = urllib.parse.quote(clean, safe="")
         body = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{escaped}"; filename*=UTF-8\'\'{encoded}\r\n'
             f"Content-Type: {mime}\r\n\r\n"
         ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if actor_id is not None:
+            headers["X-Actor-Id"] = str(actor_id)
+        if actor_name:
+            headers["X-Actor-Name"] = actor_name
         req = urllib.request.Request(
             f"{self.base_url}/api/v1/companies/{self.company_id}/receipts",
             data=body,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-            },
+            headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._send(req)
 
     def download_receipt(self, receipt_id: int) -> bytes:
         """Hämtar ett SHA-256-verifierat underlag från Grundbok."""

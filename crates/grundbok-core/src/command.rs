@@ -9,6 +9,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::angra::{self, Angra};
 use crate::ab;
 use crate::ai_providers;
 use crate::avlasning;
@@ -21,6 +22,7 @@ use crate::dokument;
 use crate::faktura::{self, FakturaRad, NyFakturaRad};
 use crate::filstore::FileStore;
 use crate::foretag::{self, Rakenskapsar};
+use crate::handelselogg::{self, Forsok};
 use crate::forslag;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
@@ -411,6 +413,10 @@ pub enum Command {
         leverantor: String,
         modell: String,
     },
+    /// Ångrar en händelse ur händelseloggen, om den inte är bokförd.
+    AngraHandelse {
+        handelse_id: i64,
+    },
     UppdateraForetag {
         #[serde(flatten)]
         andring: foretag::UppdateraForetag,
@@ -462,11 +468,12 @@ fn default_tolv() -> i32 {
 }
 
 /// Metadata om ett kommando (för UI-upptäckt och OpenAPI-dokumentation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CommandSpec {
     pub command: &'static str,
     pub kravd_ratt: &'static str,
     pub stoder_dry_run: bool,
+    pub angra: Angra,
     pub beskrivning: &'static str,
 }
 
@@ -529,6 +536,7 @@ impl Command {
             Self::RegistreraWebhook { .. } => "registrera_webhook",
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
+            Self::AngraHandelse { .. } => "angra_handelse",
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
             Self::BytBokforingsmetod { .. } => "byt_bokforingsmetod",
             Self::BytMomsperiod { .. } => "byt_momsperiod",
@@ -563,67 +571,68 @@ impl Command {
     /// Full katalog över alla kommandon i Grundbok (för UI och verktyg).
     pub fn katalog() -> &'static [CommandSpec] {
         &[
-            CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
-            CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
-            CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
-            CommandSpec { command: "spara_underlag_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Spara eller rätta uppgifterna på ett obokfört underlag, och godkänn det som obetald faktura (kontantmetoden)" },
-            CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
-            CommandSpec { command: "komplettera_kvitto", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Koppla ett kvitto till ett köp som bokförts från banken och bokför momsen" },
-            CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
-            CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
-            CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till en ny kund" },
-            CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra uppgifter på en befintlig kund" },
-            CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa ett nytt kundfakturautkast" },
-            CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
-            CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
-            CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
-            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
-            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
-            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
-            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
-            CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa och numrera offert eller följesedel" },
-            CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
-            CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
-            CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
-            CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
-            CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
-            CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ändra en befintlig standardregel för bankrader" },
-            CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ta bort en standardregel för bankrader" },
-            CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Registrera låst bankavstämning" },
-            CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till post i inventarieförteckningen" },
-            CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
-            CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Ångra en registrerad försäljning eller utrangering" },
-            CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
-            CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
-            CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avsluta och stäng räkenskapsår" },
-            CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
-            CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
-            CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
-            CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
-            CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
-            CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
-            CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
-            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Importera verifikationer från SIE 4-fil" },
-            CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
-            CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Godkänn och bokför ett väntande förslag" },
-            CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avslå ett väntande förslag" },
-            CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
-            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
-            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Återför periodiseringsfond till beskattning (2110/8819)" },
-            CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
-            CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
-            CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
-            CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
-            CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera HMAC-signerad webhook" },
-            CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Registrera extern modul för UI-upptäckt" },
-            CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
-            CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
-            CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
-            CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
-            CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
-            CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
-            CommandSpec { command: "ta_bort_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ta bort ett bankkonto från företagets bankkontolista" },
-            CommandSpec { command: "uppdatera_mall", kravd_ratt: "admin", stoder_dry_run: false, beskrivning: "Ändra företagets faktura-, offert- och följesedelsmall" },
+            CommandSpec { command: "bokfor_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför en ny verifikation i obruten nummerserie (och koppla ev. underlag_ids)" },
+            CommandSpec { command: "koppla_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Underlaget hör till en bokförd verifikation och måste bevaras."), beskrivning: "Koppla ett uppladdat underlag/kvitto till en befintlig verifikation" },
+            CommandSpec { command: "las_av_underlag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avläsningen ändrar inget i bokföringen. Läs av igen eller ändra uppgifterna."), beskrivning: "Läs av ett uppladdat kvitto/underlag med vald AI och fyll i ett förslag (bokför inget, betald leverantör kostar pengar)" },
+            CommandSpec { command: "spara_underlag_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara eller rätta uppgifterna på ett obokfört underlag, och godkänn det som obetald faktura (kontantmetoden)" },
+            CommandSpec { command: "markera_bilaga", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Markera ett underlag som bilaga som inte ska bokföras" },
+            CommandSpec { command: "komplettera_kvitto", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Koppla ett kvitto till ett köp som bokförts från banken och bokför momsen" },
+            CommandSpec { command: "bokfor_underlag", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför ett uppladdat kvitto/underlag utifrån belopp, moms och kostnadskonto" },
+            CommandSpec { command: "ratta_verifikation", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Rätta en verifikation med en vändande (och valfri ersättande) verifikation" },
+            CommandSpec { command: "skapa_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till en ny kund" },
+            CommandSpec { command: "uppdatera_kund", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra uppgifter på en befintlig kund" },
+            CommandSpec { command: "skapa_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa ett nytt kundfakturautkast" },
+            CommandSpec { command: "uppdatera_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra ett fakturautkast (huvud och/eller rader) innan utfärdande" },
+            CommandSpec { command: "ta_bort_faktura_utkast", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett fakturautkast som ännu inte utfärdats" },
+            CommandSpec { command: "utfarda_faktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Utfärda och lås faktura, bokför 1510 vid faktureringsmetoden och publicera faktura.utfardad" },
+            CommandSpec { command: "kreditera_faktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En kreditfaktura är bokförd. Utfärda en ny faktura i stället."), beskrivning: "Skapa och utfärda kreditfaktura för en utfärdad kundfaktura (hel eller partiell)" },
+            CommandSpec { command: "betala_kundfaktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av kundfaktura (fakturerings- och kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
+            CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
+            CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa och numrera offert eller följesedel" },
+            CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
+            CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
+            CommandSpec { command: "angra_bankimport", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ångra och ta bort en bankimport där ingen rad ännu är bokförd" },
+            CommandSpec { command: "skapa_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa standardregel för automatiskt förslag på bankrader" },
+            CommandSpec { command: "andra_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en befintlig standardregel för bankrader" },
+            CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en standardregel för bankrader" },
+            CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En avstämning är låst. Gör en ny i stället."), beskrivning: "Registrera låst bankavstämning" },
+            CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till post i inventarieförteckningen" },
+            CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
+            CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avyttringen är redan vänd i bokföringen. Registrera den igen i stället."), beskrivning: "Ångra en registrerad försäljning eller utrangering" },
+            CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
+            CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
+            CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett avslutat räkenskapsår kan inte öppnas igen."), beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Årsbokslutet är räkenskapsinformation och måste bevaras."), beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
+            CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett undertecknat årsbokslut är låst."), beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
+            CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Systemdokumentationen måste bevaras. Spara en ny version i stället."), beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
+            CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
+            CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
+            CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Momsperioden är redan vänd i bokföringen. Bokför den igen i stället."), beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
+            CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Kommando, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
+            CommandSpec { command: "importera_sie4", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("De importerade verifikationerna är bokförda. Rätta dem en och en."), beskrivning: "Importera verifikationer från SIE 4-fil" },
+            CommandSpec { command: "foresla_verifikation", kravd_ratt: "forslag", stoder_dry_run: true, angra: Angra::Aterstall, beskrivning: "Lämna förslag på verifikation för mänskligt godkännande" },
+            CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Godkänn och bokför ett väntande förslag" },
+            CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Avslå ett väntande förslag" },
+            CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
+            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2110)" },
+            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110/8819)" },
+            CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
+            CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
+            CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
+            CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
+            CommandSpec { command: "registrera_webhook", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera HMAC-signerad webhook" },
+            CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera extern modul för UI-upptäckt" },
+            CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
+            CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
+            CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
+            CommandSpec { command: "byt_momsperiod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt momsperiod (ar/kvartal/manad) om inget öppet år har låsta momsperioder" },
+            CommandSpec { command: "spara_kontoval", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till ett eget konto eller ändra företagets namn, momskod eller aktiv-status på ett konto" },
+            CommandSpec { command: "lagg_till_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till eller uppdatera ett bankkonto i 1900-serien" },
+            CommandSpec { command: "ta_bort_bankkonto", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett bankkonto från företagets bankkontolista" },
+            CommandSpec { command: "angra_handelse", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Aterstall, beskrivning: "Ångra en händelse som inte är bokförd, eller få förslag på rättelse (kräver samma behörighet som det som ångras)" },
+            CommandSpec { command: "uppdatera_mall", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra företagets faktura-, offert- och följesedelsmall" },
         ]
     }
 }
@@ -633,6 +642,9 @@ impl Command {
 pub struct CommandResponse {
     pub command: String,
     pub dry_run: bool,
+    /// Kommandots rad i händelseloggen, till exempel för att ångra. Tomt om inget ändrades.
+    #[serde(default)]
+    pub handelse_id: Option<i64>,
     pub result: Value,
 }
 
@@ -677,7 +689,32 @@ pub async fn execute_med_filer(
     }
     // Allt kommandot sparar hör till samma rad i händelseloggen
     let ctx = &ctx.for_kommando(cmd_name.as_str());
+    match kor(db, store, moduler, ctx, cmd, dry_run).await {
+        Ok(result) => Ok(CommandResponse { command: cmd_name, dry_run, handelse_id: ctx.handelse_id(), result }),
+        Err(fel) => {
+            if !dry_run {
+                let forsok = Forsok {
+                    foretag_id: Some(ctx.id()),
+                    actor: Some(&ctx.actor),
+                    kommando: &cmd_name,
+                    orsakad_av: ctx.handelse_id(),
+                    ..Forsok::default()
+                };
+                handelselogg::misslyckades(db, forsok, &fel).await;
+            }
+            Err(fel)
+        }
+    }
+}
 
+async fn kor(
+    db: &Db,
+    store: Option<&FileStore>,
+    moduler: &ModulRegistry,
+    ctx: &ForetagCtx,
+    cmd: Command,
+    dry_run: bool,
+) -> Result<Value> {
     let result: Value = match cmd {
         Command::BokforVerifikation { datum, text, motpart, hanvisning, kalla, rader, underlag_ids } => {
             let indata = NyVerifikation {
@@ -1181,6 +1218,7 @@ pub async fn execute_med_filer(
             ai_providers::valj_leverantor(db, ctx, &leverantor, &modell).await?;
             json!({ "leverantor": leverantor, "modell": modell })
         }
+        Command::AngraHandelse { handelse_id } => angra::angra(db, ctx, handelse_id, dry_run).await?,
         Command::UppdateraForetag { andring } => {
             serde_json::to_value(foretag::uppdatera_foretag(db, ctx, &andring).await?)?
         }
@@ -1217,9 +1255,5 @@ pub async fn execute_med_filer(
         }
     };
 
-    Ok(CommandResponse {
-        command: cmd_name,
-        dry_run,
-        result,
-    })
+    Ok(result)
 }

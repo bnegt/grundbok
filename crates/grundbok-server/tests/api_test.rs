@@ -2235,14 +2235,14 @@ async fn sse_bankimport_last_event_id_och_resync_vid_efterslapning() {
         .unwrap();
     assert_eq!(imp.status(), StatusCode::OK);
 
-    // 2. Ett nummer från före en omstart eller utanför bufferten -> klienten ska läsa om
+    // 2. Ett nummer som inte finns i loggen, till exempel från en äldre version -> klienten ska läsa om
     let sse = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/companies/{fid}/events"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header("last-event-id", "0")
+                .header("last-event-id", "1766000000000")
                 .body(Body::empty())
                 .unwrap(),
         )

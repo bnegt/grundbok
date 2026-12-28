@@ -4,20 +4,22 @@ pub mod events;
 pub mod logg;
 pub mod webb;
 
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::NaiveDate;
-use events::EventBus;
+use events::{EventBus, LiveEvent};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use grundbok_core::ab;
@@ -32,6 +34,7 @@ use grundbok_core::dokument::{Dokument, DokumentRad};
 use grundbok_core::faktura::{self, Faktura, FakturaRad, FakturaSummor, Kund};
 use grundbok_core::foretag::{self, Bankkonto, Delagare, Foretag, Konto, Mall, NyttForetag, Rakenskapsar};
 use grundbok_core::forslag::Forslag;
+use grundbok_core::handelselogg::{self, Forsok, Handelse, HandelseDetalj, HandelseFilter};
 use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier::{self, Inventarie};
@@ -46,7 +49,7 @@ use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
 use grundbok_core::underlag;
-use grundbok_core::{Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
+use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
@@ -86,6 +89,10 @@ impl From<Fel> for ApiError {
     }
 }
 
+/// Felet i ett svar, så att [`logga_nekade`] slipper läsa kroppen.
+#[derive(Clone)]
+struct Orsak(String);
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         // Databasens egna spärrar, till exempel mot att ändra en bokförd verifikation. Texten är skriven för användaren.
@@ -104,7 +111,8 @@ impl IntoResponse for ApiError {
             }
             Fel::Databas(_) | Fel::Io(_) | Fel::Json(_) => return logg::internt_fel(&self.0),
         };
-        (status, Json(FelSvar::ny(self.0.to_string()))).into_response()
+        let orsak = Orsak(self.0.to_string());
+        (status, Extension(orsak.clone()), Json(FelSvar::ny(orsak.0))).into_response()
     }
 }
 
@@ -296,6 +304,9 @@ fn default_version() -> String {
         hamta_avstamning_ep,
         lista_andringar_ep,
         hamta_andring_ep,
+        lista_handelser_ep,
+        hamta_handelse_ep,
+        lista_handelser_utan_foretag_ep,
         lista_dokumentation_ep,
         hamta_dokumentation_ep,
         skapa_webhook_ep,
@@ -560,7 +571,7 @@ async fn skapa_anvandare_ep(
             return Err(Fel::obehorig("Fler användare skapas med tjänstetoken eller en API-nyckel").into());
         }
     };
-    let id = foretag::skapa_anvandare_som(
+    let svar = foretag::skapa_anvandare_som(
         &state.db,
         &actor,
         foretag_id,
@@ -569,7 +580,8 @@ async fn skapa_anvandare_ep(
         &req.epost,
         &req.losenord,
     )
-    .await?;
+    .await;
+    let id = med_logg(&state, foretag_id, &actor, "skapa_anvandare", svar).await?;
     Ok((StatusCode::CREATED, Json(IdSvar { id })))
 }
 
@@ -595,7 +607,7 @@ async fn skapa_foretag_ep(
             actor
         }
     };
-    let f = foretag::skapa_foretag_som(
+    let svar = foretag::skapa_foretag_som(
         &state.db,
         &actor,
         req.user_id,
@@ -609,7 +621,8 @@ async fn skapa_foretag_ep(
             ar_borjar: None,
         },
     )
-    .await?;
+    .await;
+    let f = med_logg(&state, None, &actor, "skapa_foretag", svar).await?;
     Ok((StatusCode::CREATED, Json(f)))
 }
 
@@ -809,7 +822,14 @@ async fn dispatch_command(
     cmd: Command,
     dry_run: bool,
 ) -> ApiResult<(StatusCode, CommandResponse)> {
-    let ctx = authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?;
+    let ctx = match cmd {
+        // Samma behörighet som för det som ångras
+        Command::AngraHandelse { handelse_id } if !dry_run => {
+            let ratt = angra::kravd_ratt(&state.db, company_id, handelse_id).await?;
+            authenticate(state, headers, company_id, ratt).await?
+        }
+        _ => authenticate(state, headers, company_id, cmd.kravd_ratt(dry_run)).await?,
+    };
     let cmd_name = cmd.namn();
 
     let idem_key = headers
@@ -870,12 +890,81 @@ async fn dispatch_command(
             .await
             .map_err(Fel::Databas)?;
         }
-        state
-            .events
-            .publish(ctx.id(), cmd_name, &ctx.actor.username, resp.result.clone());
+        sand_handelse(state, &ctx, resp.handelse_id, resp.result.clone()).await;
     }
 
     Ok((status, resp))
+}
+
+/// Skickar händelsen, och det den ledde till, till anslutna klienter. Utan id ändrades inget.
+async fn sand_handelse(state: &AppState, ctx: &ForetagCtx, id: Option<i64>, data: serde_json::Value) {
+    let Some(id) = id else { return };
+    match handelselogg::med_foljder(&state.db, ctx.id(), id).await {
+        Ok(rader) => {
+            for h in rader {
+                let mut ev = LiveEvent::ur_loggen(ctx.id(), h);
+                if ev.seq == id {
+                    ev.actor.clone_from(&ctx.actor.username);
+                    ev.data = data.clone();
+                }
+                state.events.publish(ev);
+            }
+        }
+        // Kommandot är redan sparat, och klienten får händelsen nästa gång den ansluter
+        Err(e) => tracing::warn!("Händelse {id} kunde inte skickas i strömmen: {e}"),
+    }
+}
+
+/// Loggar om något utanför kommandokanalen misslyckades.
+async fn med_logg<T>(state: &AppState, foretag_id: Option<i64>, actor: &Actor, kommando: &str, svar: Result<T, Fel>) -> Result<T, Fel> {
+    if let Err(fel) = &svar {
+        let forsok = Forsok { foretag_id, actor: Some(actor), kommando, ..Forsok::default() };
+        handelselogg::misslyckades(&state.db, forsok, fel).await;
+    }
+    svar
+}
+
+/// Middleware: sparar nekade anrop i händelseloggen, även från okända. Nyckeln sparas aldrig.
+async fn logga_nekade(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let huvuden = req.headers().clone();
+    let anrop = format!("{} {}", req.method(), req.uri().path());
+    let kalla = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+    let svar = next.run(req).await;
+    let status = svar.status();
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+        return svar;
+    }
+    let (foretag_id, actor) = match status {
+        StatusCode::UNAUTHORIZED => vem_nekades(&state, &huvuden, &anrop).await,
+        // En främmande sida kan ha skickat med webbläsarens cookie. Det var inte användaren.
+        _ => (None, None),
+    };
+    let orsak = svar.extensions().get::<Orsak>().map_or_else(
+        || match status {
+            StatusCode::TOO_MANY_REQUESTS => "För många inloggningsförsök".to_string(),
+            _ => "Anropet kom från en otillåten sida eller ett otillåtet värdnamn".to_string(),
+        },
+        |o| o.0.clone(),
+    );
+    let forsok = Forsok { foretag_id, actor: actor.as_ref(), kommando: &anrop, kalla: &kalla, orsakad_av: None };
+    handelselogg::nekades(&state.db, forsok, &orsak).await;
+    svar
+}
+
+/// Företaget och användaren bakom ett nekat anrop, om de är kända. Företaget i adressen räcker inte som bevis.
+async fn vem_nekades(state: &AppState, headers: &HeaderMap, anrop: &str) -> (Option<i64>, Option<Actor>) {
+    match inloggad(state, headers).await {
+        Ok(Inloggad::Nyckel { foretag_id, actor, .. }) => (Some(foretag_id), Some(actor)),
+        Ok(Inloggad::Session(actor)) => {
+            let id = anrop.split("/companies/").nth(1).and_then(|s| s.split('/').next()?.parse().ok());
+            let medlem = match id {
+                Some(id) => matches!(webb::ratter(state, id, actor.user_id).await, Ok(Some(_))),
+                None => false,
+            };
+            (id.filter(|_| medlem), Some(actor))
+        }
+        _ => (None, None),
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/commands", responses((status = 200, description = "Katalog över alla kommandon")))]
@@ -1023,11 +1112,11 @@ async fn upload_receipt_ep(
             .bytes()
             .await
             .map_err(|e| Fel::regel(format!("Kunde inte läsa fil: {e}")))?;
-        let u = underlag::spara(&state.db, &state.store, &ctx, &filnamn, &mime, &bytes).await?;
+        let ctx = ctx.for_kommando("ladda_upp_underlag");
+        let svar = underlag::spara(&state.db, &state.store, &ctx, &filnamn, &mime, &bytes).await;
+        let u = med_logg(&state, Some(ctx.id()), &ctx.actor, "ladda_upp_underlag", svar).await?;
         let val = serde_json::to_value(&u).map_err(Fel::Json)?;
-        state
-            .events
-            .publish(ctx.id(), "underlag_uppladdat", &ctx.actor.username, val.clone());
+        sand_handelse(&state, &ctx, ctx.handelse_id(), val.clone()).await;
         return Ok((StatusCode::CREATED, Json(val)));
     }
     Err(Fel::regel("Ingen fil skickades med").into())
@@ -1788,6 +1877,42 @@ async fn hamta_andring_ep(
     Ok(Json(state.db.hamta_andring(ctx.id(), entry_id).await?))
 }
 
+/// Händelseloggen: allt som har hänt i företaget, även det som nekades. Senaste först.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/event-log", responses((status = 200)))]
+async fn lista_handelser_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<HandelseFilter>,
+) -> ApiResult<Json<Vec<Handelse>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(handelselogg::lista(&state.db, Some(ctx.id()), &q).await?))
+}
+
+/// En händelse med det den ändrade, och om den kan ångras.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/event-log/{event_id}", responses((status = 200), (status = 404)))]
+async fn hamta_handelse_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, event_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<HandelseDetalj>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(handelselogg::hamta(&state.db, &ctx, event_id).await?))
+}
+
+/// Händelser som inte hör till något företag, till exempel anrop med okänd nyckel. Kräver tjänstetoken.
+#[utoipa::path(get, path = "/api/v1/event-log", responses((status = 200)))]
+async fn lista_handelser_utan_foretag_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HandelseFilter>,
+) -> ApiResult<Json<Vec<Handelse>>> {
+    if !matches!(inloggad(&state, &headers).await?, Inloggad::Tjanst) {
+        return Err(Fel::obehorig("Serverns händelselogg kräver tjänstetoken").into());
+    }
+    Ok(Json(handelselogg::lista(&state.db, None, &q).await?))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/system-docs", responses((status = 200)))]
 async fn lista_dokumentation_ep(
     State(state): State<Arc<AppState>>,
@@ -2058,7 +2183,8 @@ async fn importera_bank_ep(
         })));
     }
 
-    let (imp_id, nya, dubbletter) = grundbok_core::bank::spara_bankimport(
+    let ctx = ctx.for_kommando("importera_bank");
+    let svar = grundbok_core::bank::spara_bankimport(
         &state.db,
         &state.store,
         &ctx,
@@ -2068,7 +2194,8 @@ async fn importera_bank_ep(
         &rader,
         inklistrad,
     )
-    .await?;
+    .await;
+    let (imp_id, nya, dubbletter) = med_logg(&state, Some(ctx.id()), &ctx.actor, "importera_bank", svar).await?;
 
     let val = serde_json::json!({
         "dry_run": false,
@@ -2077,17 +2204,13 @@ async fn importera_bank_ep(
         "dubbletter": dubbletter,
         "rader": rader,
     });
-    state.events.publish(
-        ctx.id(),
-        "bank_importerad",
-        &ctx.actor.username,
-        serde_json::json!({
-            "import_id": imp_id,
-            "konto": req.konto,
-            "nya": nya,
-            "dubbletter": dubbletter,
-        }),
-    );
+    let data = serde_json::json!({
+        "import_id": imp_id,
+        "konto": req.konto,
+        "nya": nya,
+        "dubbletter": dubbletter,
+    });
+    sand_handelse(&state, &ctx, ctx.handelse_id(), data).await;
 
     Ok(Json(val))
 }
@@ -2134,28 +2257,22 @@ async fn events_sse_ep(
     let rx = state.events.subscribe();
 
     let mut initial: Vec<std::result::Result<Event, Infallible>> = Vec::new();
-    let mut min_live_seq: u64 = 0;
+    let mut skickade: HashSet<i64> = HashSet::new();
 
-    if let Some(last_id) = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    if let Some(last_id) =
+        headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<i64>().ok())
     {
-        match state.events.replay_since(fid, last_id) {
-            events::ReplayResult::Events(missed) => {
-                for ev in missed {
-                    min_live_seq = min_live_seq.max(ev.seq);
-                    let json = serde_json::to_string(&ev).unwrap_or_default();
-                    initial.push(Ok(Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event)
-                        .data(json)));
+        match handelselogg::efter(&state.db, fid, last_id, events::MAX_MISSADE).await? {
+            Some(missade) => {
+                for h in missade {
+                    skickade.insert(h.id);
+                    initial.push(Ok(sse_handelse(&LiveEvent::ur_loggen(fid, h))));
                 }
             }
-            events::ReplayResult::ResyncRequired => {
+            None => {
                 let data = serde_json::json!({
                     "reason": "history_truncated",
-                    "message": "Last-Event-ID är för gammalt; läs om aktuell status."
+                    "message": "Last-Event-ID är okänt eller för gammalt; läs om aktuell status."
                 });
                 initial.push(Ok(Event::default().event("resync").data(data.to_string())));
             }
@@ -2163,13 +2280,7 @@ async fn events_sse_ep(
     }
 
     let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(ev) if ev.foretag_id == fid && ev.seq > min_live_seq => {
-            let json = serde_json::to_string(&ev).unwrap_or_default();
-            Some(Ok(Event::default()
-                .id(ev.seq.to_string())
-                .event(ev.event)
-                .data(json)))
-        }
+        Ok(ev) if ev.foretag_id == fid && !skickade.contains(&ev.seq) => Some(Ok(sse_handelse(&ev))),
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
             let data = serde_json::json!({
                 "reason": "lagged",
@@ -2183,6 +2294,11 @@ async fn events_sse_ep(
 
     let stream = tokio_stream::iter(initial).chain(live);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+}
+
+fn sse_handelse(ev: &LiveEvent) -> Event {
+    let json = serde_json::to_string(ev).unwrap_or_default();
+    Event::default().id(ev.seq.to_string()).event(&ev.event).data(json)
 }
 
 /// Bygger hela Axum-routern med säkerhetsmiddleware och storleksgränser.
@@ -2277,6 +2393,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/assets/{asset_id}", get(hamta_inventarie_ep))
         .route("/api/v1/companies/{company_id}/partners", get(lista_delagare_ep))
         .route("/api/v1/companies/{company_id}/partners/{partner_id}", get(hamta_delagare_ep))
+        .route("/api/v1/event-log", get(lista_handelser_utan_foretag_ep))
+        .route("/api/v1/companies/{company_id}/event-log", get(lista_handelser_ep))
+        .route("/api/v1/companies/{company_id}/event-log/{event_id}", get(hamta_handelse_ep))
         .route("/api/v1/companies/{company_id}/audit-log", get(lista_andringar_ep))
         .route("/api/v1/companies/{company_id}/audit-log/{entry_id}", get(hamta_andring_ep))
         .route("/api/v1/companies/{company_id}/system-docs", get(lista_dokumentation_ep))
@@ -2314,6 +2433,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(26 * 1024 * 1024))
         .layer(middleware::from_fn(webb::sessionsskydd))
         .layer(middleware::from_fn_with_state(state.clone(), local_origin_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), logga_nekade))
         .layer(middleware::from_fn(logg::logga_anrop))
         .with_state(state)
 }

@@ -213,7 +213,7 @@ async fn arsavslut_hinder_fran(
     .bind(&ar.slut)
     .fetch_one(&mut *conn)
     .await?;
-    if aktiva_inv > 0 && !inventarier::avskrivning_ar_bokford(&mut *conn, ar.id).await? {
+    if aktiva_inv > 0 && !ar.utan_avskrivning && !inventarier::avskrivning_ar_bokford(&mut *conn, ar.id).await? {
         // Är allt redan avskrivet (12xx är noll) finns inget att bokföra
         let (rorelse,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(r.ore), 0) FROM verifikationrad r \

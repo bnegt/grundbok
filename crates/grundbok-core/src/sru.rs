@@ -23,6 +23,16 @@ const SISTA_SLUT: (i32, u32, u32) = (2027, 8, 31);
 /// Ruta 1.16, underlag för skattereduktion för gåva, finns från och med 2026P4.
 const GAVA: u16 = 1581;
 
+/// Fältkoder i INK2 och INK4 som bara tar emot plus, `Numeriskt_B` i Skatteverkets tabeller. Övriga belopp får ha minus.
+#[rustfmt::skip]
+const BARA_PLUS: &[u16] = &[
+    80, 84, 86, 93, 95, 96, 97, 98, 1581, 7104, 7114, 7132,
+    7133, 7153, 7154, 7155, 7156, 7312, 7313, 7420, 7427, 7450, 7525, 7537,
+    7550, 7641, 7642, 7650, 7654, 7656, 7657, 7658, 7659, 7660, 7661, 7663,
+    7666, 7670, 7750, 7755, 7756, 7757, 7758, 7759, 7760, 7761, 7762, 7763,
+    7765, 7770, 8023, 8026, 8028, 8101, 8102, 8103, 8104, 8105,
+];
+
 /// Rutorna i NE som räknas fram i det förenklade årsbokslutet, med fältkod.
 const NE: &[(&str, u16)] = &[
     ("B1", 7200),
@@ -177,8 +187,7 @@ impl Byggare<'_> {
         if kronor == 0 {
             return;
         }
-        let far_vara_minus = ["NE", "INK2R", "INK4R"].iter().any(|n| b.typ.split('-').next() == Some(n));
-        if kronor < 0 && !far_vara_minus {
+        if kronor < 0 && BARA_PLUS.contains(&kod) {
             self.hinder.push(format!("Ruta {ruta} är {kronor} kr, men Skatteverket tar inte emot ett minus där. Kontrollera bokföringen."));
             return;
         }
@@ -410,6 +419,31 @@ mod tests {
         for slut in ["2022-08-31", "2027-09-30"] {
             assert!(period(d(slut)).unwrap_err().to_string().contains("inte inlagda"));
         }
+    }
+
+    #[test]
+    fn minus_foljer_skatteverkets_datatyp() {
+        let ar = Rakenskapsar {
+            id: 1,
+            foretag_id: 1,
+            start: "2025-01-01".into(),
+            slut: "2025-12-31".into(),
+            nasta_vernr: 1,
+            last_till: None,
+            stangt: true,
+            utan_avskrivning: false,
+            arkiv_hamtat: None,
+            metod: "faktura".into(),
+            uppgifter: "{}".into(),
+        };
+        let mut b = Byggare { ar: &ar, period: "2025P4", hinder: Vec::new() };
+        let mut s = b.block("INK2S");
+        b.belopp(&mut s, "4.3a", 7651, -5);
+        assert_eq!(s.uppgifter.last().unwrap(), &(7651, "-5".to_string()));
+        assert!(b.hinder.is_empty());
+        b.belopp(&mut s, "4.1", 7650, -5);
+        assert_eq!(b.hinder.len(), 1);
+        assert_eq!(s.uppgifter.len(), 3, "rutan ska inte komma med");
     }
 
     #[test]

@@ -4,9 +4,39 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use grundbok_core::demo;
-use grundbok_server::{build_router, logg, start};
+use grundbok_server::{build_router, logg, plugin, start};
+
+#[derive(Subcommand)]
+enum Kommando {
+    /// Installera, uppdatera, ta bort eller lista plugin på en server.
+    Plugin {
+        #[command(subcommand)]
+        atgard: PluginAtgard,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginAtgard {
+    /// Installera ett plugin från GitHub (ägare/projekt eller https://github.com/ägare/projekt).
+    Installera {
+        repo: String,
+        /// Bekräfta installation av tredjepartsplugin (utanför bnegt/*).
+        #[arg(long)]
+        bekrafta_tredjepart: bool,
+    },
+    /// Uppdatera ett installerat plugin till senaste GitHub-releasen.
+    Uppdatera { namn: String },
+    /// Ta bort ett installerat plugin (data behålls om inte --ta-bort-data anges).
+    TaBort {
+        namn: String,
+        #[arg(long)]
+        ta_bort_data: bool,
+    },
+    /// Lista installerade plugin.
+    Lista,
+}
 
 #[derive(Parser)]
 #[command(name = "grundbok-server", about = "Fristående bokföringstjänst med OpenAPI 3.1",
@@ -44,6 +74,9 @@ struct Cli {
     /// Valfri fast tjänstetoken för betrodda klienter. Om tom genereras en slumpad token vid start.
     #[arg(long, env = "GRUNDBOK_TOKEN")]
     token: Option<String>,
+
+    #[command(subcommand)]
+    kommando: Option<Kommando>,
 }
 
 #[tokio::main]
@@ -52,6 +85,38 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(logg::niva(std::env::var("RUST_LOG").ok().as_deref())?)
         .init();
+
+    if let Some(Kommando::Plugin { atgard }) = cli.kommando {
+        if cli.demo || demo::ar_demokatalog(&cli.data_dir) {
+            anyhow::bail!("Plugin är avstängda i demoläget.");
+        }
+        let kalla = plugin::installera::GitHubKalla::default();
+        match atgard {
+            PluginAtgard::Lista => {
+                let alla = plugin::installera::lista(&cli.data_dir)?;
+                if alla.is_empty() {
+                    println!("Inga plugin är installerade.");
+                } else {
+                    for p in alla {
+                        println!("{} {} ({}) [{}]", p.namn, p.version, p.titel, p.repo);
+                    }
+                }
+            }
+            PluginAtgard::Installera { repo, bekrafta_tredjepart } => {
+                let info = plugin::installera::installera(&cli.data_dir, &kalla, &repo, bekrafta_tredjepart).await?;
+                println!("Installerade {} {} från {}", info.namn, info.version, info.repo);
+            }
+            PluginAtgard::Uppdatera { namn } => {
+                let info = plugin::installera::uppdatera(&cli.data_dir, &kalla, &namn).await?;
+                println!("Uppdaterade {} till {}", info.namn, info.version);
+            }
+            PluginAtgard::TaBort { namn, ta_bort_data } => {
+                plugin::installera::ta_bort(&cli.data_dir, &namn, ta_bort_data)?;
+                println!("Tog bort pluginet {namn}");
+            }
+        }
+        return Ok(());
+    }
 
     if !cli.bind.ip().is_loopback() {
         anyhow::bail!(

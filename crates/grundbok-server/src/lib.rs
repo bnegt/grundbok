@@ -6,6 +6,7 @@ pub mod logg;
 pub mod losenord;
 mod medlemmar;
 mod nycklar;
+pub mod plugin;
 pub mod skrivbord;
 pub mod start;
 pub mod webb;
@@ -2381,6 +2382,134 @@ async fn faktura_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[derive(Deserialize)]
+struct PluginRepoReq {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    bekrafta_tredjepart: bool,
+}
+
+#[derive(Deserialize)]
+struct PluginTaBortQuery {
+    #[serde(default)]
+    ta_bort_data: bool,
+}
+
+#[derive(Serialize)]
+struct PluginListaSvar {
+    installerade: Vec<plugin::manifest::InstalleratPlugin>,
+    kan_hantera_i_webb: bool,
+    demo: bool,
+}
+
+fn plugin_data_dir(state: &AppState) -> std::path::PathBuf {
+    let rot = state.store.root();
+    if rot.file_name().is_some_and(|n| n == grundbok_core::demo::FILKATALOG) {
+        if let Some(p) = rot.parent() {
+            return p.to_path_buf();
+        }
+    }
+    rot.to_path_buf()
+}
+
+async fn krav_skrivbordsadmin(state: &AppState, headers: &HeaderMap) -> ApiResult<std::path::PathBuf> {
+    let data_dir = plugin_data_dir(state);
+    if grundbok_core::demo::ar_demokatalog(&data_dir) {
+        return Err(Fel::regel("Plugin är avstängda i demoläget").into());
+    }
+    if !state.avslut.gar() {
+        return Err(Fel::obehorig(
+            "På en server installeras och hanteras plugin bara i terminalen med grundbok-server plugin",
+        )
+        .into());
+    }
+    let anv_id = match inloggad(state, headers).await? {
+        Inloggad::Session(actor) | Inloggad::Nyckel { actor, .. } => actor.user_id,
+        Inloggad::Tjanst => {
+            return Err(Fel::obehorig("Plugin i skrivbordsprogrammet kräver en inloggad administratör").into());
+        }
+    };
+    let (saknar_admin,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM foretag f \
+                        WHERE NOT EXISTS (SELECT 1 FROM medlemskap m \
+                                          WHERE m.foretag_id = f.id AND m.anvandare_id = ? AND m.roll = 'admin'))",
+    )
+    .bind(anv_id)
+    .fetch_one(state.db.pool())
+    .await
+    .map_err(Fel::Databas)?;
+    if saknar_admin {
+        return Err(Fel::obehorig(
+            "Bara den som är administratör i alla företag i databasen får installera eller ändra plugin",
+        )
+        .into());
+    }
+    Ok(data_dir)
+}
+
+async fn lista_plugins_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<PluginListaSvar>> {
+    let _ = inloggad(&state, &headers).await?;
+    let data_dir = plugin_data_dir(&state);
+    let demo = grundbok_core::demo::ar_demokatalog(&data_dir);
+    let installerade = if demo {
+        Vec::new()
+    } else {
+        plugin::installera::lista(&data_dir)?
+    };
+    Ok(Json(PluginListaSvar {
+        installerade,
+        kan_hantera_i_webb: !demo && state.avslut.gar(),
+        demo,
+    }))
+}
+
+async fn granska_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PluginRepoReq>,
+) -> ApiResult<Json<plugin::installera::InstallationsForhandsvisning>> {
+    let _ = krav_skrivbordsadmin(&state, &headers).await?;
+    let kalla = plugin::installera::GitHubKalla::default();
+    Ok(Json(plugin::installera::granska_release(&kalla, &req.repo).await?))
+}
+
+async fn installera_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PluginRepoReq>,
+) -> ApiResult<Json<plugin::manifest::InstalleratPlugin>> {
+    let data_dir = krav_skrivbordsadmin(&state, &headers).await?;
+    let kalla = plugin::installera::GitHubKalla::default();
+    Ok(Json(
+        plugin::installera::installera(&data_dir, &kalla, &req.repo, req.bekrafta_tredjepart).await?,
+    ))
+}
+
+async fn uppdatera_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(namn): Path<String>,
+) -> ApiResult<Json<plugin::manifest::InstalleratPlugin>> {
+    let data_dir = krav_skrivbordsadmin(&state, &headers).await?;
+    let kalla = plugin::installera::GitHubKalla::default();
+    Ok(Json(plugin::installera::uppdatera(&data_dir, &kalla, &namn).await?))
+}
+
+async fn ta_bort_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(namn): Path<String>,
+    Query(q): Query<PluginTaBortQuery>,
+) -> ApiResult<StatusCode> {
+    let data_dir = krav_skrivbordsadmin(&state, &headers).await?;
+    plugin::installera::ta_bort(&data_dir, &namn, q.ta_bort_data)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/webhooks", request_body = SkapaWebhookReq, responses((status = 201)))]
 async fn skapa_webhook_ep(
     State(state): State<Arc<AppState>>,
@@ -3021,6 +3150,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/payroll", get(egen_lon_oversikt_ep))
         .route("/api/v1/companies/{company_id}/payroll/{payout_id}/pdf", get(egen_lon_pdf_ep))
         .route("/api/v1/companies/{company_id}/invoices/{invoice_id}/pdf", get(faktura_pdf_ep))
+        .route("/api/v1/plugins", get(lista_plugins_ep))
+        .route("/api/v1/plugins/preview", post(granska_plugin_ep))
+        .route("/api/v1/plugins/install", post(installera_plugin_ep))
+        .route("/api/v1/plugins/{namn}/update", post(uppdatera_plugin_ep))
+        .route("/api/v1/plugins/{namn}", delete(ta_bort_plugin_ep))
         .route("/api/v1/companies/{company_id}/webhooks", post(skapa_webhook_ep))
         .route(
             "/api/v1/companies/{company_id}/modules",

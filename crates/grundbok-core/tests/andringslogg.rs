@@ -365,6 +365,9 @@ impl Miljo {
         let nasta = self.ar(&c, 2025).await;
         self.kor(&c, "ab_aterfor_periodiseringsfond", json!({ "ar_id": nasta, "belopp": 500_000 })).await;
         self.kor(&c, "andra_rakenskapsar_slut", json!({ "ar_id": nasta, "slut": "2026-04-30" })).await;
+        self.kor(&c, "spara_egen_anstalld", json!({ "namn": "Eva", "fodelsedatum": "1985-06-15", "manadslon_ore": 4_000_000, "skatteavdrag_ore": 1_000_000 })).await;
+        let utb_id = self.kor(&c, "bokfor_egen_lon", json!({ "ar": 2026, "manad": 2, "utbetalningsdag": "2026-02-25" })).await["utbetalning"]["id"].clone();
+        self.kor(&c, "bokfor_loneskatt", json!({ "loneutbetalning_id": utb_id, "datum": "2026-03-12" })).await;
 
         let hb = self.foretag(Bolagsform::Hb, Metod::Faktura, false).await;
         self.kor(&hb, "lagg_till_delagare", json!({ "plats": 1, "namn": "Delägaren", "slag": "person", "andel_t": 1, "andel_n": 2 })).await;

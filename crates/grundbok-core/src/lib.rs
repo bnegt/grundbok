@@ -20,6 +20,7 @@ pub mod db;
 pub mod delagare;
 pub mod demo;
 pub mod dokument;
+pub mod egen_lon;
 pub mod faktura;
 pub mod filstore;
 pub mod foretag;

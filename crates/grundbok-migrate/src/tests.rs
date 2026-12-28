@@ -5,7 +5,16 @@ use tempfile::TempDir;
 use super::*;
 
 /// Tabeller som bara finns i Grundbok och inte har någon förlaga i källan.
-const BARA_GRUNDBOK: &[&str] = &["anvandare", "api_nyckel", "idempotency_post", "webhook", "extern_modul", "pagaende_handelse"];
+const BARA_GRUNDBOK: &[&str] = &[
+    "anvandare",
+    "api_nyckel",
+    "idempotency_post",
+    "webhook",
+    "extern_modul",
+    "pagaende_handelse",
+    "egen_anstalld",
+    "egen_loneutbetalning",
+];
 /// Kolumner som bara finns i Grundbok och får sitt standardvärde.
 const NYA_KOLUMNER: &[(&str, &str)] = &[
     ("delagare", "roll"),

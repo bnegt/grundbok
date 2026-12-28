@@ -1740,6 +1740,36 @@ async fn reskontra_avstamning_ep(
     Ok(Json(serde_json::to_value(a).map_err(Fel::Json)?))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/payroll", responses((status = 200)))]
+async fn egen_lon_oversikt_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<grundbok_core::egen_lon::EgenLonOversikt>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(grundbok_core::egen_lon::oversikt(&state.db, ctx.id()).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/payroll/{payout_id}/pdf", responses((status = 200)))]
+async fn egen_lon_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, payout_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let besked = grundbok_core::egen_lon::hamta_lonebesked(&state.db, ctx.id(), payout_id).await?;
+    let bytes = grundbok_core::pdf::lonebesked_pdf(&besked);
+    let filnamn = format!("lonebesked-{}-{:02}.pdf", besked.ar, besked.manad);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (header::CONTENT_DISPOSITION, format!("inline; filename=\"{filnamn}\"")),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 #[derive(Serialize)]
 struct FakturaDetalj {
     faktura: Faktura,
@@ -2988,6 +3018,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/depreciation", get(avskrivning_ep))
         .route("/api/v1/companies/{company_id}/ledger/reconcile", get(reskontra_avstamning_ep))
         .route("/api/v1/companies/{company_id}/ledger/{kind}", get(reskontra_ep))
+        .route("/api/v1/companies/{company_id}/payroll", get(egen_lon_oversikt_ep))
+        .route("/api/v1/companies/{company_id}/payroll/{payout_id}/pdf", get(egen_lon_pdf_ep))
         .route("/api/v1/companies/{company_id}/invoices/{invoice_id}/pdf", get(faktura_pdf_ep))
         .route("/api/v1/companies/{company_id}/webhooks", post(skapa_webhook_ep))
         .route(

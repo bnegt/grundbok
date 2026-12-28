@@ -174,3 +174,45 @@ async fn forlust_och_ensam_delagare() {
     m.delagare(3, 1, 2).await;
     assert!(m.hinder(ar).await.contains("inte bekräftad"));
 }
+
+#[tokio::test]
+async fn hb_och_kb_med_fysisk_delagare_kraver_kalenderar() {
+    let dag = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let m = miljo(Bolagsform::Hb).await;
+    m.delagare(1, 1, 2).await;
+    // Brutet år nekas när en fysisk person är delägare (3 kap. 1 § BFL)
+    let brutet = foretag::satt_forsta_rakenskapsar(&m.db, &m.ctx, dag(2024, 5, 1), dag(2025, 4, 30)).await;
+    assert!(brutet.unwrap_err().to_string().contains("kalenderår"));
+    // Förkortat eller förlängt år som slutar 31 december går bra
+    let kalender = foretag::satt_forsta_rakenskapsar(&m.db, &m.ctx, dag(2024, 5, 1), dag(2024, 12, 31)).await;
+    assert!(kalender.is_ok());
+
+    // HB/KB med brutet räkenskapsår: bara juridiska delägare ("foretag") tillåts
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "a", "A", "", "hemligt123").await.unwrap();
+    let nytt = NyttForetag {
+        namn: "Brutet KB".into(),
+        orgnr: "969000-0001".into(),
+        form: Bolagsform::Kb,
+        metod: Metod::Faktura,
+        momsregistrerad: false,
+        momsperiod: None,
+        ar_borjar: Some(5),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "a", "test"));
+
+    let person = foretag::lagg_till_kb_delagare(&db, &ctx, 1, "Anna", "person", "komplementar", Ore::ZERO, "", 1, 2).await;
+    assert!(person.unwrap_err().to_string().contains("kalenderår"));
+
+    let bolag = foretag::lagg_till_kb_delagare(&db, &ctx, 1, "Moder AB", "foretag", "komplementar", Ore::ZERO, "", 1, 2)
+        .await
+        .unwrap();
+    // Byte till fysisk person i efterhand nekas också
+    let byte = delagare::uppdatera(&db, &ctx, bolag.id, &UppdateraDelagare { slag: Some("person".into()), ..Default::default() }).await;
+    assert!(byte.unwrap_err().to_string().contains("kalenderår"));
+
+    // Brutet första räkenskapsår tillåts när bara juridiska personer är delägare
+    let ok = foretag::satt_forsta_rakenskapsar(&db, &ctx, dag(2024, 5, 1), dag(2025, 4, 30)).await;
+    assert!(ok.is_ok());
+}

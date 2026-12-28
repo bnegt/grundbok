@@ -55,6 +55,7 @@ async fn angra_kraver_samma_behorighet_som_kommandot() {
         events: EventBus::new(),
         service_token_hash: hash_token("tjanst"),
         local_mode: true,
+        servernamn: Vec::new(),
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),

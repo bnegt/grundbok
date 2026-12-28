@@ -7,10 +7,12 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
+use crate::delagare::{self, Kapital};
 use crate::filstore::FileStore;
 use crate::foretag::{alla_konton, hamta_foretag, Rakenskapsar};
 use crate::k2_ab;
 use crate::pdf;
+use crate::rapporter::{self, BalansRapport, ResultatRapport};
 use crate::tjanst;
 use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
 
@@ -48,6 +50,19 @@ pub struct ForenklatArsbokslut {
     pub fel: Vec<String>,
     #[serde(default)]
     pub upplysningar: UpplysningarK1,
+}
+
+/// Årsbokslut enligt 6 kap. 4 § BFL för handels- och kommanditbolag (utan juridisk person som delägare).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HbArsbokslut {
+    pub ar: String,
+    pub start: String,
+    pub slut: String,
+    pub foretag_namn: String,
+    pub orgnr: String,
+    pub resultat: ResultatRapport,
+    pub balans: BalansRapport,
+    pub kapital: Kapital,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -135,8 +150,14 @@ pub fn ruta(konto: u16, ore: i64, momskod: &str) -> Option<&'static str> {
     Some(if ore < 0 { "R4" } else { "R8" })
 }
 
-/// Beräknar hela det förenklade årsbokslutet (K1/NE) för ett räkenskapsår.
+/// Beräknar hela det förenklade årsbokslutet (K1/NE) för ett räkenskapsår (bara enskild firma, 6 kap. 3 § BFL).
 pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<ForenklatArsbokslut> {
+    let foretag = hamta_foretag(db, ar.foretag_id).await?;
+    if foretag.bolagsform() != Bolagsform::Enskild {
+        return Err(Fel::regel(
+            "Förenklat årsbokslut (K1) får bara upprättas av enskild firma (6 kap. 3 § BFL).",
+        ));
+    }
     let alla = alla_konton(db, ar.foretag_id).await?;
     let mut saldon: BTreeMap<u16, Ore> = BTreeMap::new();
     for (k, v) in tjanst::utgaende(db, ar).await? {
@@ -236,6 +257,39 @@ pub async fn berakna(db: &Db, ar: &Rakenskapsar) -> Result<ForenklatArsbokslut> 
     })
 }
 
+/// Beräknar årsbokslut enligt 6 kap. 4 § BFL för handels- och kommanditbolag med enbart fysiska delägare.
+/// Har bolaget en juridisk person som delägare krävs årsredovisning enligt 6 kap. 1 § 2 p. BFL.
+pub async fn berakna_hb(db: &Db, ctx: &ForetagCtx, ar: &Rakenskapsar) -> Result<HbArsbokslut> {
+    let foretag = hamta_foretag(db, ctx.id()).await?;
+    if !matches!(foretag.bolagsform(), Bolagsform::Hb | Bolagsform::Kb) {
+        return Err(Fel::regel("Årsbokslut för handelsbolag gäller bara handels- och kommanditbolag."));
+    }
+    let (juridisk_delagare,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ? AND slag = 'foretag')")
+            .bind(ctx.id())
+            .fetch_one(db.pool())
+            .await?;
+    if juridisk_delagare {
+        return Err(Fel::regel(
+            "Ett handels- eller kommanditbolag med en juridisk person som delägare ska upprätta \
+             årsredovisning (6 kap. 1 § BFL), inte årsbokslut. Årsredovisning för HB/KB stöds inte ännu.",
+        ));
+    }
+    let resultat = rapporter::resultatrapport(db, ar).await?;
+    let balans = rapporter::balansrapport(db, ar).await?;
+    let kapital = delagare::kapital(db, ctx, ar).await?;
+    Ok(HbArsbokslut {
+        ar: ar.etikett(),
+        start: ar.start.clone(),
+        slut: ar.slut.clone(),
+        foretag_namn: foretag.namn,
+        orgnr: foretag.orgnr,
+        resultat,
+        balans,
+        kapital,
+    })
+}
+
 /// Upprättar och sparar årsbokslut/årsredovisning för ett stängt räkenskapsår med PDF och SHA-256.
 pub async fn uppratta(
     db: &Db,
@@ -277,16 +331,14 @@ pub async fn uppratta(
             ("forenklat", serde_json::to_string(&k1)?, bytes)
         }
         Bolagsform::Hb | Bolagsform::Kb => {
-            let mut k1 = berakna(db, ar).await?;
-            // Konton som inte ryms skulle annars bara saknas i bokslutet
-            if !k1.fel.is_empty() {
-                return Err(Fel::regel(k1.fel.join(" ")));
+            if upplysningar.is_some() {
+                return Err(Fel::regel(
+                    "Upplysningarna U1–U4 hör till förenklat årsbokslut för enskild firma, inte till handels- eller kommanditbolag",
+                ));
             }
-            if let Some(u) = upplysningar {
-                k1.upplysningar = u.clone();
-            }
-            let bytes = pdf::arsbokslut_pdf(&foretag, &k1)?;
-            ("arsbokslut", serde_json::to_string(&k1)?, bytes)
+            let hb = berakna_hb(db, ctx, ar).await?;
+            let bytes = pdf::hb_arsbokslut_pdf(&hb)?;
+            ("arsbokslut", serde_json::to_string(&hb)?, bytes)
         }
     };
 

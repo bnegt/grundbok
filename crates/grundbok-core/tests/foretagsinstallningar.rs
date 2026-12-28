@@ -329,3 +329,44 @@ async fn bolagsform_och_rakenskapsar_kan_andras_tills_nagot_ar_bokfort() {
     assert_eq!((manader[12].ar, manader[12].manad), (2026, 1));
     assert_eq!(manader.iter().map(|m| m.ut_ore.raw()).sum::<i64>(), 10_000);
 }
+
+#[tokio::test]
+async fn rakenskapsar_kan_laggas_om_och_forkortas_vid_avveckling() {
+    let dag = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    // 1. AB lägger om räkenskapsår efter bokföring (förlängt till 16 månader, max 18)
+    let (db, _uid, ctx) = miljo().await;
+    foretag::byt_bolagsform(&db, &ctx, Bolagsform::Ab).await.unwrap();
+    boka(&db, &ctx, &[(6110, 10_000), (1930, -10_000)]).await.unwrap();
+    let (ar_id,): (i64,) = sqlx::query_as("SELECT id FROM rakenskapsar WHERE foretag_id = ? LIMIT 1")
+        .bind(ctx.id())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // > 18 månader nekas
+    assert!(foretag::andra_rakenskapsar_slut(&db, &ctx, ar_id, dag(2026, 7, 31), false).await.is_err());
+    // Slut före bokförd verifikation (2025-02-03) nekas
+    assert!(foretag::andra_rakenskapsar_slut(&db, &ctx, ar_id, dag(2025, 1, 31), false).await.is_err());
+
+    // Omläggning till 2026-04-30 (16 månader) uppdaterar även ar_borjar = 5
+    let uppd = foretag::andra_rakenskapsar_slut(&db, &ctx, ar_id, dag(2026, 4, 30), false).await.unwrap();
+    assert_eq!(uppd.slut, "2026-04-30");
+    assert_eq!(foretag::hamta_foretag(&db, ctx.id()).await.unwrap().ar_borjar, 5);
+
+    // 2. Enskild firma: omläggning till brutet år nekas, men förkortning vid avveckling tillåts (även mitt i månad)
+    let (db_ef, _uid_ef, ctx_ef) = miljo().await;
+    boka(&db_ef, &ctx_ef, &[(6110, 5_000), (1930, -5_000)]).await.unwrap();
+    let (ar_ef,): (i64,) = sqlx::query_as("SELECT id FROM rakenskapsar WHERE foretag_id = ? LIMIT 1")
+        .bind(ctx_ef.id())
+        .fetch_one(db_ef.pool())
+        .await
+        .unwrap();
+
+    assert!(foretag::andra_rakenskapsar_slut(&db_ef, &ctx_ef, ar_ef, dag(2025, 6, 30), false).await.is_err());
+    // Vid avveckling får inte året förlängas
+    assert!(foretag::andra_rakenskapsar_slut(&db_ef, &ctx_ef, ar_ef, dag(2026, 3, 31), true).await.is_err());
+    // Vid avveckling får året förkortas till valfri dag >= sista verifikationen
+    let avv = foretag::andra_rakenskapsar_slut(&db_ef, &ctx_ef, ar_ef, dag(2025, 8, 15), true).await.unwrap();
+    assert_eq!(avv.slut, "2025-08-15");
+    assert_eq!(foretag::hamta_foretag(&db_ef, ctx_ef.id()).await.unwrap().ar_borjar, 1);
+}

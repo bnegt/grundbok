@@ -53,6 +53,13 @@ pub async fn oppna(data_dir: &Path) -> Result<(Db, FileStore)> {
     Ok((db, FileStore::new(data_dir.join(demo::FILKATALOG))?))
 }
 
+/// Ett namn som servern nås på, utan `https://` och port.
+pub fn tolka_servernamn(namn: &str) -> std::result::Result<String, String> {
+    let ok = !namn.is_empty()
+        && namn.split('.').all(|d| !d.is_empty() && !d.starts_with('-') && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    if ok { Ok(namn.to_ascii_lowercase()) } else { Err("ange bara namnet, till exempel bokforing.example.se".into()) }
+}
+
 pub fn slumpad_token() -> String {
     let mut bytes = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -60,12 +67,13 @@ pub fn slumpad_token() -> String {
 }
 
 /// Startar modulerna och rensningen av händelseloggen. `data_dir` är katalogen som `db` och `store` ligger i.
+/// Utan `servernamn` är det lokalt läge.
 pub async fn tillstand(
     db: Db,
     store: FileStore,
     data_dir: &Path,
     token: &str,
-    local_mode: bool,
+    servernamn: Vec<String>,
     avslut: Avslut,
 ) -> Result<Arc<AppState>> {
     #[allow(unused_mut)]
@@ -93,7 +101,8 @@ pub async fn tillstand(
         moduler,
         events: EventBus::new(),
         service_token_hash: hash_token(token),
-        local_mode,
+        local_mode: servernamn.is_empty(),
+        servernamn,
         sessioner: Default::default(),
         avslut,
         aterstallning: Aterstallning::i_katalog(data_dir),

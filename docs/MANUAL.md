@@ -6,14 +6,15 @@ Den här manualen beskriver hur **Grundbok** är uppbyggt, hur du installerar oc
 
 ## 1. Översikt: Så fungerar Grundbok
 
-Grundbok består av fyra delar i samma Rust-arbetsyta:
+Grundbok består av fem delar i samma Rust-arbetsyta:
 
 | Komponent | Roll |
 |---|---|
-| `grundbok-core` | Själva bokföringsmotorn (ren Rust, inga webbberoenden). Hanterar verifikationer, konton, moms, fakturor, bank, inventarier, K1, INK4, SIE 4, PDF och BFL-skydd. |
-| `grundbok-server` | Fristående HTTP-tjänst (Axum) med OpenAPI 3.1 (`/openapi.json` och `/docs`), inloggning/API-nycklar, filuppladdning och idempotency. |
+| `grundbok-core` | Själva bokföringsmotorn (ren Rust, inga webbberoenden). Hanterar verifikationer, konton, moms, fakturor, offerter, bank, inventarier, K1, K2, INK2, INK4, SIE 4, PDF och BFL-skydd. |
+| `grundbok-server` | Fristående HTTP-tjänst (Axum) med OpenAPI 3.1 (`/openapi.json` och `/docs`), inbyggd webbklient, inloggning/API-nycklar, filuppladdning och idempotency. |
 | `grundbok-mcp` | Fristående MCP-server (stdio/JSON-RPC) så att AI-assistenter kan läsa bokföring och lämna förslag utan att kunna bokföra själva. |
 | `grundbok-migrate` | Engångsverktyg för att flytta befintlig bokföring och kvitton från en äldre Django/SQLite-databas (`db.sqlite3`). |
+| `grundbok-mod-lager` | Valbar lagermodul (`--features lager`) med egna `mod_lager_*`-tabeller och automatiskt lageruttag vid utfärdad faktura. |
 
 ### Grundprinciper
 - **Belopp i ören (`Ore(i64)`):** Inga flyttal används för pengar. Debet är plus (`+`) och kredit är minus (`-`). En verifikation måste alltid balansera (`summa == 0`).
@@ -82,9 +83,12 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
 - Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
+- Under **Offerter** skriver du offerter och följesedlar, utfärdar dem, laddar ner PDF, registrerar kundens svar, kopierar och gör en följesedel eller faktura av en offert.
 - Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
-- Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas.
-- Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. Under **Importer** kan du ångra en import där inget är bokfört. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Regler och avstämning görs genom API:et tills de finns här.
+- Under **Inventarier** lägger du in inventarier, ändrar eller tar bort dem, registrerar försäljning eller skrotning och bokför årets avskrivning (för enskild firma med huvudregel, alternativregel, full avskrivning eller utan avskrivning; för HB, KB och AB planenlig med eller utan överavskrivning). En bokförd avskrivning kan ångras och bokföras om.
+- Under **Bokslut** ser du vad som återstår innan året kan avslutas, tar upp obetalda fakturor vid årsskiftet om du har kontantmetoden och avslutar året. För aktiebolag sköter du också periodiseringsfonder, skattemässiga justeringar (INK2S), bolagsskatt, F-skattavräkning, genomgång före årsavslutet samt årsstämma med vinstdisposition och stämmoprotokoll som PDF. När året är avslutat sparar du årsbokslut (K1) eller årsredovisning (K2) som PDF och laddar upp det undertecknade exemplaret.
+- Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas. Innan något är bokfört kan du även byta företagsform och första räkenskapsår, och innan den första fakturan är utfärdad sätta startnummer. Där finns också **Fakturamall** (logotyp, brevpapper, färg och förhandsvisning som PDF) samt **Delägare** för handels- och kommanditbolag (delägare, kapital och bekräftelse av resultatfördelning).
+- Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Där finns även **Avstämning** mot kontoutdraget, **Köp utan kvitto** (för att komplettera bokförda bankköp med kvitto och moms), **Regler** (egna bankregler och förslag på återkommande rader) samt **Importer** (där du kan ångra en import där inget är bokfört).
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
 - Under **Företaget → Användare** väljer en administratör vilka som har tillgång till företaget och om de får läsa, lämna förslag, bokföra eller administrera. En ny användare får ett lösenord som bara visas en gång, och byter det sedan själv. Tar du bort någon finns användaren kvar i loggen, men kommer inte åt företaget. Användarens API-nycklar för företaget slutar också gälla.

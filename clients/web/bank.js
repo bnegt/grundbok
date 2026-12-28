@@ -1,7 +1,7 @@
 import { hamta, skicka, utfor } from "./api.js";
 import { avstamning } from "./avstamning.js";
 import { bankregler } from "./bankregler.js";
-import { el, falt, formular, kr, lasText, lista } from "./dom.js";
+import { el, falt, formular, kr, lasText, lista, lokalDag } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { kopkvitton } from "./kopkvitton.js";
 
@@ -172,7 +172,7 @@ async function importerna({ foretag, adress, farSkriva, gaTill }) {
       el("thead", {}, el("tr", {}, ["Inlagd", "Fil", "Konto", "Period"].map((r) => el("th", { scope: "col" }, r)),
         el("th", { scope: "col", class: "tal" }, "Rader"), el("th", { scope: "col", class: "tal" }, "Bokförda"),
         farSkriva && el("th", { scope: "col" }, "Ångra"))),
-      el("tbody", {}, alla.map((i) => el("tr", {}, el("td", { class: "datum" }, i.skapad.slice(0, 10)),
+      el("tbody", {}, alla.map((i) => el("tr", {}, el("td", { class: "datum" }, lokalDag(i.skapad)),
         el("td", {}, i.inklistrad ? "Inklistrad text" : i.filnamn), el("td", {}, i.konto_id),
         el("td", { class: "datum" }, i.fran ? `${i.fran} till ${i.tom}` : ""), el("td", { class: "tal" }, i.antal_nya),
         el("td", { class: "tal" }, i.antal_bokforda),

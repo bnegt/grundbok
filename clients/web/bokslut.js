@@ -1,5 +1,5 @@
 import { hamta, laddaUpp, utfor } from "./api.js";
-import { el, falt, formular, idag, kr, lista, tillOre } from "./dom.js";
+import { el, falt, formular, idag, kr, lista, lokalDag, tidpunkt, tillOre } from "./dom.js";
 import { forhandsvisning, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
 
@@ -51,7 +51,7 @@ async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen
           ? "Bolagsskatten stämmer med beräkningen"
           : `Beräknad skatt ${kronor(ink.beraknad_bolagsskatt_kr)}, bokförd ${kronor(ink.bokford_skatt_kr)}`),
         uppgift(el("a", { href: till("genomgang") }, "Genomgång"), gjord.genomgang
-          ? `Gjord av ${gjord.genomgang.av} ${gjord.genomgang.tid.slice(0, 10)}` : "Inte gjord än")),
+          ? `Gjord av ${gjord.genomgang.av} ${lokalDag(gjord.genomgang.tid)}` : "Inte gjord än")),
     ] : []),
     ...(farSkriva && foretaget.metod === "kontant" ? [el("details", {}, el("summary", {}, "Ta upp obetalda fakturor vid årets slut"),
       el("p", {}, "Med kontantmetoden bokförs fakturor som inte var betalda när året tog slut, både dina egna och leverantörernas."),
@@ -77,8 +77,6 @@ async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen
   ];
 }
 
-const DATUMTID = { dateStyle: "short", timeStyle: "short" };
-
 /* Efter årsavslutet */
 
 async function avslutat(s) {
@@ -91,7 +89,7 @@ async function avslutat(s) {
     el("p", {}, "Året är avslutat."),
     el("h2", {}, bolag ? "Årsredovisning" : "Årsbokslut"),
     sparade.length > 0 && el("ul", {}, sparade.map((b) => el("li", {},
-      pdf(foretag, `statements/${b.id}/pdf`, `Från ${new Date(b.skapad).toLocaleString("sv-SE", DATUMTID)}`), b.undertecknat_id && [" – undertecknat, ",
+      pdf(foretag, `statements/${b.id}/pdf`, `Från ${tidpunkt(b.skapad)}`), b.undertecknat_id && [" – undertecknat, ",
         el("a", { href: `#/${foretag.id}/underlag/${b.undertecknat_id}` }, "visa exemplaret")]))),
     ...(farSkriva && !undertecknat ? [
       sparade.length === 0 && el("p", {}, `Spara först ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF och skriv sedan under.`),
@@ -227,7 +225,7 @@ function justeringar({ foretag, ar, ink, farAndra, igen }) {
 async function genomgang({ foretag, ar, las, farAndra, till, gaTill }) {
   const { punkter, genomgang: gjord } = await las("review");
   return [
-    gjord && el("p", {}, `Genomgången är gjord av ${gjord.av} ${gjord.tid.slice(0, 10)}.`),
+    gjord && el("p", {}, `Genomgången är gjord av ${gjord.av} ${lokalDag(gjord.tid)}.`),
     !farAndra ? el("ul", {}, punkter.map((p) => el("li", {}, p.text)))
       : formular(gjord ? "Spara en ny genomgång" : "Spara genomgången", [
         el("p", {}, "Kryssa i varje punkt när du har kontrollerat den, även om den inte gäller ditt bolag."),

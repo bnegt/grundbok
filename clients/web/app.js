@@ -47,7 +47,56 @@ function visaInloggning() {
   ], async (data) => {
     session = await skicka("/auth/session", Object.fromEntries(data));
     await visaSida();
-  }));
+  }), session.kan_aterstalla && el("p", {},
+    el("button", { class: "lank", type: "button", onclick: visaGlomt }, "Glömt lösenordet?")));
+}
+
+/** Två fält för ett nytt lösenord. Läs dem med `nyttLosenord`. */
+const losenordsfalt = (hjalp = "Minst 8 tecken.") => [
+  falt("Nytt lösenord", "losenord", { required: true, type: "password", minlength: 8, autocomplete: "new-password" }, hjalp),
+  falt("Lösenordet igen", "igen", { required: true, type: "password", autocomplete: "new-password" }),
+];
+
+function nyttLosenord(data) {
+  if (data.get("igen") !== data.get("losenord")) throw new Error("Lösenorden är inte lika");
+  return data.get("losenord");
+}
+
+const tillInloggning = () => el("p", {}, el("button", { class: "lank", type: "button", onclick: visaInloggning }, "Till inloggningen"));
+
+function visaGlomt() {
+  ruta("Glömt lösenordet", el("p", {}, "Du kan välja ett nytt på datorn där Grundbok är installerat. ",
+    "Grundbok sparar en kod i en fil där, och den skriver du in i nästa steg."),
+  formular("Skapa en kod", [], async () => visaAterstall((await skicka("/auth/recovery")).fil)), tillInloggning());
+}
+
+function visaAterstall(fil) {
+  ruta("Välj ett nytt lösenord", el("p", {}, "Öppna den här filen på datorn där Grundbok är installerat. Koden gäller i 15 minuter."),
+    el("p", {}, el("code", { class: "sokvag" }, fil)),
+    formular("Spara och logga in", [
+      falt("Koden från filen", "kod", { required: true, autofocus: true, autocomplete: "off", spellcheck: "false" }),
+      falt("Användarnamn", "anvandarnamn", { required: true, autocomplete: "username" }, "Står också i filen."),
+      losenordsfalt(),
+    ], async (data) => {
+      session = await skicka("/auth/recovery/password",
+        { kod: data.get("kod"), anvandarnamn: data.get("anvandarnamn"), losenord: nyttLosenord(data) });
+      await visaSida();
+    }), tillInloggning());
+}
+
+function visaKonto() {
+  ruta("Byt lösenord", el("p", {}, `Du är inloggad som ${session.anvandare.anvandarnamn}. `,
+    "När du byter lösenord loggas du ut i andra webbläsare."),
+  formular("Byt lösenord", [
+    // Dolt fält, så att webbläsarens lösenordshanterare vet vilket konto det gäller
+    el("input", { type: "text", name: "anvandarnamn", autocomplete: "username", value: session.anvandare.anvandarnamn, hidden: true }),
+    falt("Nuvarande lösenord", "nuvarande", { required: true, type: "password", autofocus: true, autocomplete: "current-password" }),
+    losenordsfalt(),
+  ], async (data) => {
+    session = await skicka("/auth/password", { nuvarande: data.get("nuvarande"), nytt: nyttLosenord(data) });
+    ruta("Lösenordet är bytt", el("p", { role: "status" }, "Använd det nya nästa gång du loggar in."),
+      el("p", {}, el("a", { href: "#/" }, "Tillbaka till bokföringen")));
+  }), el("p", {}, el("a", { href: "#/" }, "Avbryt")));
 }
 
 function visaForstaStart() {
@@ -56,7 +105,7 @@ function visaForstaStart() {
       falt("Användarnamn", "anvandarnamn", { required: true, autofocus: true, autocomplete: "username" }),
       falt("Ditt namn", "namn", { autocomplete: "name" }),
       falt("Lösenord", "losenord", { required: true, type: "password", minlength: 8, autocomplete: "new-password" },
-        "Minst 8 tecken. Skriv upp det, för det går inte att återställa här."),
+        "Minst 8 tecken."),
       falt("Lösenordet igen", "igen", { required: true, type: "password", autocomplete: "new-password" }),
     ], async (data) => {
       const { igen, ...uppgifter } = Object.fromEntries(data);
@@ -135,7 +184,8 @@ function sidhuvud(foretag, vald) {
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
     el("nav", { "aria-label": "Sidor" }, Object.entries(SIDOR).map(([sida, [namn]]) =>
       el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": sida === vald && "page" }, namn))),
-    el("div", { class: "vem" }, session.anvandare.namn || session.anvandare.anvandarnamn, loggaUtKnapp(), avslutaKnapp()));
+    el("div", { class: "vem" },
+      el("a", { href: "#/konto", title: "Byt lösenord" }, session.anvandare.namn || session.anvandare.anvandarnamn), loggaUtKnapp(), avslutaKnapp()));
 }
 
 function gaTill(adress) {
@@ -149,6 +199,7 @@ async function visaSida() {
   if (!session.inloggad) return session.forsta_start ? visaForstaStart() : visaInloggning();
   const [vag, fraga] = location.hash.split("?");
   const [, foretagId, sida, del] = vag.split("/");
+  if (foretagId === "konto") return visaKonto();
   if (foretagId === "nytt" || session.foretag.length === 0) return visaNyttForetag();
   const foretag = session.foretag.find((f) => f.id === Number(foretagId)) ?? session.foretag[0];
   const vald = Object.hasOwn(SIDOR, sida ?? "") ? sida : "oversikt";

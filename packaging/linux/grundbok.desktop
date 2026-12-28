@@ -6,3 +6,8 @@ Exec=grundbok
 Icon=grundbok
 Terminal=false
 Categories=Office;Finance;
+Actions=byt-server;
+
+[Desktop Action byt-server]
+Name=Byt server
+Exec=grundbok --valj-server

@@ -6,7 +6,7 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-use crate::auth::{generate_api_key, hash_password};
+use crate::auth::{generate_api_key, hash_password, verify_password};
 use crate::ctx::{Actor, ForetagCtx};
 use crate::db::{Db, SkrivTx};
 use crate::kontoplan;
@@ -173,11 +173,6 @@ async fn spara_anvandare(
     losenord: &str,
     bara_forsta: bool,
 ) -> Result<i64> {
-    let uname = anvandarnamn.trim();
-    if uname.is_empty() {
-        return Err(Fel::regel("Ange ett användarnamn"));
-    }
-    let hash = hash_password(losenord)?;
     let mut tx = db.begin_handelse_utan_foretag(foretag_id, actor, "skapa_anvandare").await?;
     if bara_forsta {
         let (finns,): (bool,) =
@@ -186,6 +181,23 @@ async fn spara_anvandare(
             return Err(Fel::konflikt("Det finns redan en användare. Logga in i stället."));
         }
     }
+    let id = infoga_anvandare(&mut tx, anvandarnamn, namn, epost, losenord).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(crate) async fn infoga_anvandare(
+    conn: &mut sqlx::SqliteConnection,
+    anvandarnamn: &str,
+    namn: &str,
+    epost: &str,
+    losenord: &str,
+) -> Result<i64> {
+    let uname = anvandarnamn.trim();
+    if uname.is_empty() {
+        return Err(Fel::regel("Ange ett användarnamn"));
+    }
+    let hash = hash_password(losenord)?;
     let res = sqlx::query(
         "INSERT INTO anvandare (anvandarnamn, namn, epost, losenord_hash, aktiv) VALUES (?, ?, ?, ?, 1)",
     )
@@ -193,7 +205,7 @@ async fn spara_anvandare(
     .bind(namn.trim())
     .bind(epost.trim())
     .bind(hash)
-    .execute(&mut *tx)
+    .execute(conn)
     .await
     .map_err(|e| {
         if e.to_string().contains("UNIQUE") {
@@ -202,9 +214,46 @@ async fn spara_anvandare(
             Fel::Databas(e)
         }
     })?;
-    let id = res.last_insert_rowid();
-    tx.commit().await?;
+    Ok(res.last_insert_rowid())
+}
+
+/// Byter `actor`s eget lösenord. Det nuvarande måste stämma.
+pub async fn byt_losenord(db: &Db, actor: &Actor, nuvarande: &str, nytt: &str) -> Result<()> {
+    let hash: Option<String> = sqlx::query_scalar("SELECT losenord_hash FROM anvandare WHERE id = ? AND aktiv = 1")
+        .bind(actor.user_id)
+        .fetch_optional(db.pool())
+        .await?;
+    if !hash.is_some_and(|h| verify_password(nuvarande, &h)) {
+        return Err(Fel::regel("Det nuvarande lösenordet stämmer inte"));
+    }
+    if nuvarande == nytt {
+        return Err(Fel::regel("Välj ett annat lösenord än det du har"));
+    }
+    spara_losenord(db, actor, "byt_losenord", nytt).await
+}
+
+/// Ger användaren ett nytt lösenord utan att det gamla behövs, och returnerar användarens id. Den som anropar
+/// ansvarar för att det är tillåtet.
+pub async fn aterstall_losenord(db: &Db, anvandarnamn: &str, nytt: &str) -> Result<i64> {
+    let namn = anvandarnamn.trim();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM anvandare WHERE anvandarnamn = ? AND aktiv = 1")
+        .bind(namn)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or_else(|| Fel::regel(format!("Det finns ingen aktiv användare som heter {namn}")))?;
+    spara_losenord(db, &Actor::new(id, namn, "webb"), "aterstall_losenord", nytt).await?;
     Ok(id)
+}
+
+async fn spara_losenord(db: &Db, actor: &Actor, handelse: &str, nytt: &str) -> Result<()> {
+    let hash = hash_password(nytt)?;
+    let mut tx = db.begin_handelse_utan_foretag(None, actor, handelse).await?;
+    sqlx::query("UPDATE anvandare SET losenord_hash = ? WHERE id = ?")
+        .bind(hash)
+        .bind(actor.user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Skapar ett nytt företag och gör skaparen till företagsadministratör.
@@ -308,6 +357,61 @@ pub async fn skapa_api_nyckel(
     // Nyckeln och dess hash får aldrig hamna i loggen
     tx.commit().await?;
     Ok((id, raw))
+}
+
+/// En nyckel som gäller. Själva nyckeln sparas aldrig, bara början av den.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ApiNyckel {
+    pub id: i64,
+    pub namn: String,
+    pub prefix: String,
+    #[serde(serialize_with = "som_json")]
+    pub ratter: String,
+    /// Användaren som nyckeln handlar som.
+    pub anvandarnamn: String,
+    pub skapad: String,
+    /// Uppdateras högst en gång i timmen.
+    pub senast_anvand: Option<String>,
+}
+
+fn som_json<S: serde::Serializer>(s: &str, ut: S) -> std::result::Result<S::Ok, S::Error> {
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default().serialize(ut)
+}
+
+pub async fn lista_api_nycklar(db: &Db, foretag_id: i64) -> Result<Vec<ApiNyckel>> {
+    Ok(sqlx::query_as(
+        "SELECT k.id, k.namn, k.prefix, k.ratter, u.anvandarnamn, k.skapad, k.senast_anvand \
+         FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id WHERE k.foretag_id = ? AND k.aktiv = 1 ORDER BY k.id DESC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// Nyckeln slutar gälla direkt. Raden finns kvar för loggens skull.
+pub async fn aterkalla_api_nyckel(db: &Db, ctx: &ForetagCtx, nyckel_id: i64) -> Result<()> {
+    let mut tx = db.begin_handelse(ctx, "aterkalla_api_nyckel").await?;
+    let res = sqlx::query("UPDATE api_nyckel SET aktiv = 0 WHERE id = ? AND foretag_id = ? AND aktiv = 1")
+        .bind(nyckel_id)
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(Fel::saknas("Nyckeln finns inte eller är redan återkallad"));
+    }
+    tx.commit().await
+}
+
+/// Antecknar att nyckeln används, om det var mer än en timme sedan sist.
+pub async fn nyckel_anvand(db: &Db, nyckel_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE api_nyckel SET senast_anvand = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND (senast_anvand IS NULL OR senast_anvand < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'))",
+    )
+    .bind(nyckel_id)
+    .execute(db.pool())
+    .await?;
+    Ok(())
 }
 
 /// Hämtar valt företag.
@@ -688,9 +792,21 @@ async fn spara_delagare(
         return Err(Fel::regel("Andelen måste vara större än noll"));
     }
     let mut tx = db.begin_handelse(ctx, "lagg_till_delagare").await?;
-    let (form,): (String,) = sqlx::query_as("SELECT form FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    let (form, ar_borjar, annat_ar): (String, i64, bool) = sqlx::query_as(
+        "SELECT f.form, f.ar_borjar, EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = f.id AND slut NOT LIKE '%-12-31') \
+         FROM foretag f WHERE f.id = ?",
+    )
+    .bind(ctx.id())
+    .fetch_one(&mut *tx)
+    .await?;
     if !matches!(form.as_str(), "hb" | "kb") {
         return Err(Fel::regel("Bara handels- och kommanditbolag har delägare"));
+    }
+    if slag == "person" && (ar_borjar != 1 || annat_ar) {
+        return Err(Fel::regel(
+            "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+             Ändra räkenskapsåret så att det slutar den 31 december först.",
+        ));
     }
     let res = sqlx::query(
         "INSERT INTO delagare (foretag_id, plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n) \
@@ -970,6 +1086,25 @@ pub async fn byt_bokforingsmetod(db: &Db, ctx: &ForetagCtx, ny_metod: Metod) -> 
         )));
     }
 
+    if ny_metod == Metod::Kontant {
+        let senaste_ar: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM rakenskapsar WHERE foretag_id = ? AND stangt = 1 ORDER BY slut DESC LIMIT 1",
+        )
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((ar_id,)) = senaste_ar {
+            let oms = crate::bokslut::nettoomsattning_conn(&mut tx, ar_id).await?;
+            if oms.raw() > crate::bokslut::TRE_MILJONER_ORE {
+                return Err(Fel::regel(format!(
+                    "Nettoomsättningen det senaste avslutade räkenskapsåret ({} kr) överstiger gränsen på \
+                     3 000 000 kr för kontantmetoden (5 kap. 2 § BFL).",
+                    oms.kr()
+                )));
+            }
+        }
+    }
+
     sqlx::query("UPDATE foretag SET metod = ? WHERE id = ?")
         .bind(ny_str)
         .bind(ctx.id())
@@ -1080,6 +1215,19 @@ pub async fn satt_forsta_rakenskapsar(
     if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
         return Err(Fel::regel("En enskild firma har kalenderår. Räkenskapsåret måste sluta den 31 december."));
     }
+    if matches!(foretag.bolagsform(), Bolagsform::Hb | Bolagsform::Kb) && dagen_efter.month() != 1 {
+        let (fysisk,): (bool,) =
+            sqlx::query_as("SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ? AND slag = 'person')")
+                .bind(ctx.id())
+                .fetch_one(&mut *tx)
+                .await?;
+        if fysisk {
+            return Err(Fel::regel(
+                "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+                 Räkenskapsåret måste sluta den 31 december.",
+            ));
+        }
+    }
     let befintliga: Vec<Rakenskapsar> =
         sqlx::query_as("SELECT * FROM rakenskapsar WHERE foretag_id = ? ORDER BY start")
             .bind(ctx.id())
@@ -1131,6 +1279,127 @@ pub async fn satt_forsta_rakenskapsar(
     let ar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(ar)
+}
+
+/// Lägger om slutdatumet för ett pågående (öppet, senaste) räkenskapsår (högst 18 månader, 3 kap. 3 § BFL),
+/// eller förkortar det sista räkenskapsåret vid avveckling (`avveckling = true`).
+/// Vid omläggning (`!avveckling`) uppdateras även `foretag.ar_borjar` så efterföljande år följer det nya slutet.
+pub async fn andra_rakenskapsar_slut(
+    db: &Db,
+    ctx: &ForetagCtx,
+    ar_id: i64,
+    nytt_slut: NaiveDate,
+    avveckling: bool,
+) -> Result<Rakenskapsar> {
+    let mut tx = db.begin_handelse(ctx, "andra_rakenskapsar_slut").await?;
+    let foretag: Foretag =
+        sqlx::query_as("SELECT * FROM foretag WHERE id = ?").bind(ctx.id()).fetch_one(&mut *tx).await?;
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if ar.stangt {
+        return Err(Fel::regel("Ett avslutat räkenskapsår kan inte ändras"));
+    }
+    let (finns_senare,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM rakenskapsar WHERE foretag_id = ? AND start > ?)")
+            .bind(ctx.id())
+            .bind(&ar.start)
+            .fetch_one(&mut *tx)
+            .await?;
+    if finns_senare {
+        return Err(Fel::regel("Bara det senaste räkenskapsåret kan läggas om eller förkortas"));
+    }
+
+    let start = ar.start_date()?;
+    let gammalt_slut = ar.slut_date()?;
+    if nytt_slut <= start {
+        return Err(Fel::regel("Räkenskapsåret måste sluta efter att det börjar"));
+    }
+    let dagen_efter = nytt_slut + chrono::Duration::days(1);
+    if start.checked_add_months(chrono::Months::new(18)).is_none_or(|langst| dagen_efter > langst) {
+        return Err(Fel::regel("Räkenskapsåret får vara högst 18 månader (3 kap. 3 § BFL)"));
+    }
+
+    if avveckling {
+        if nytt_slut > gammalt_slut {
+            return Err(Fel::regel("Vid avveckling kan räkenskapsåret bara förkortas, inte förlängas (3 kap. 3 § BFL)"));
+        }
+    } else {
+        if dagen_efter.day() != 1 {
+            return Err(Fel::regel("Räkenskapsåret måste sluta den sista dagen i en månad"));
+        }
+        if foretag.bolagsform() == Bolagsform::Enskild && dagen_efter.month() != 1 {
+            return Err(Fel::regel(
+                "En enskild firma har kalenderår (3 kap. 1 § BFL). Använd avveckling = true för att förkorta sista året.",
+            ));
+        }
+        if matches!(foretag.bolagsform(), Bolagsform::Hb | Bolagsform::Kb) && dagen_efter.month() != 1 {
+            let (fysisk,): (bool,) =
+                sqlx::query_as("SELECT EXISTS (SELECT 1 FROM delagare WHERE foretag_id = ? AND slag = 'person')")
+                    .bind(ctx.id())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if fysisk {
+                return Err(Fel::regel(
+                    "Ett handels- eller kommanditbolag med en fysisk person som delägare har kalenderår (3 kap. 1 § BFL). \
+                     Använd avveckling = true för att förkorta sista året.",
+                ));
+            }
+        }
+    }
+
+    let slut_str = nytt_slut.format("%Y-%m-%d").to_string();
+    let (ver_efter,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM verifikation WHERE ar_id = ? AND datum > ?)")
+            .bind(ar.id)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+    if ver_efter {
+        return Err(Fel::regel("Det finns bokförda verifikationer efter det nya slutdatumet"));
+    }
+    let (moms_efter,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM momsperiod WHERE foretag_id = ? AND aterkallad = 0 AND slut > ? AND start >= ?)",
+    )
+    .bind(ctx.id())
+    .bind(&slut_str)
+    .bind(&ar.start)
+    .fetch_one(&mut *tx)
+    .await?;
+    if moms_efter || ar.last_till.as_deref().is_some_and(|l| l > slut_str.as_str()) {
+        return Err(Fel::regel("Det finns en låst momsperiod efter det nya slutdatumet"));
+    }
+    let (avst_efter,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM avstamning WHERE ar_id = ? AND datum > ?)")
+            .bind(ar.id)
+            .bind(&slut_str)
+            .fetch_one(&mut *tx)
+            .await?;
+    if avst_efter {
+        return Err(Fel::regel("Det finns en bankavstämning efter det nya slutdatumet"));
+    }
+
+    sqlx::query("UPDATE rakenskapsar SET slut = ? WHERE id = ?")
+        .bind(&slut_str)
+        .bind(ar.id)
+        .execute(&mut *tx)
+        .await?;
+    if !avveckling {
+        sqlx::query("UPDATE foretag SET ar_borjar = ? WHERE id = ?")
+            .bind(i64::from(dagen_efter.month()))
+            .bind(ctx.id())
+            .execute(&mut *tx)
+            .await?;
+    }
+    let uppd: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?")
+        .bind(ar.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(uppd)
 }
 
 /// Byter momsperiod (`ar`, `kvartal`, `manad`).

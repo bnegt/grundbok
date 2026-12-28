@@ -1,7 +1,11 @@
 //! Grundbok HTTP-API-tjänst (Axum + OpenAPI 3.1 + säkerhetshärdning + realtids-SSE).
 
+pub mod anslutning;
 pub mod events;
 pub mod logg;
+pub mod losenord;
+mod medlemmar;
+mod nycklar;
 pub mod skrivbord;
 pub mod start;
 pub mod webb;
@@ -18,7 +22,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::NaiveDate;
 use events::{EventBus, LiveEvent};
@@ -49,10 +53,11 @@ use grundbok_core::paket;
 use grundbok_core::pdf;
 use grundbok_core::bankfil::{self, Granskning, Kolumner};
 use grundbok_core::planenlig;
-use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
+use grundbok_core::rapporter::{self, BalansRapport, GrundbokRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
+use grundbok_core::kundfil;
 use grundbok_core::underlag;
 use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
@@ -68,10 +73,14 @@ pub struct AppState {
     /// Lokal start-token (används i `--local` eller som tjänstetoken för betrodda klienter).
     pub service_token_hash: String,
     pub local_mode: bool,
+    /// Namnen som servern nås på genom en proxy med HTTPS. Tomt i lokalt läge.
+    pub servernamn: Vec<String>,
     /// Inloggade webbläsare.
     pub sessioner: webb::Sessioner,
     /// Om webbklienten får avsluta programmet.
     pub avslut: start::Avslut,
+    /// Hur ett glömt lösenord återställs.
+    pub aterstallning: losenord::Aterstallning,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -270,6 +279,16 @@ fn default_version() -> String {
         webb::logga_ut_ep,
         webb::forsta_start_ep,
         webb::avsluta_ep,
+        losenord::byt_losenord_ep,
+        medlemmar::lista_ep,
+        medlemmar::lagg_till_ep,
+        medlemmar::andra_ep,
+        medlemmar::ta_bort_ep,
+        nycklar::lista_ep,
+        nycklar::skapa_ep,
+        nycklar::aterkalla_ep,
+        losenord::begar_kod_ep,
+        losenord::aterstall_losenord_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
@@ -287,6 +306,8 @@ fn default_version() -> String {
         resultat_ep,
         balans_ep,
         huvudbok_ep,
+        grundbok_ep,
+        grundbok_pdf_ep,
         moms_ep,
         sie4_ep,
         skapa_forslag_ep,
@@ -296,6 +317,7 @@ fn default_version() -> String {
         oversikt_ep,
         k1_ep,
         k1_pdf_ep,
+        hb_arsbokslut_pdf_ep,
         k2_ep,
         k2_pdf_ep,
         periodiseringsfonder_ep,
@@ -312,6 +334,8 @@ fn default_version() -> String {
         reskontra_avstamning_ep,
         lista_kunder_ep,
         hamta_kund_ep,
+        exportera_kunder_ep,
+        granska_kundimport_ep,
         lista_fakturor_ep,
         hamta_faktura_ep,
         faktura_pdf_ep,
@@ -354,6 +378,12 @@ fn default_version() -> String {
         webb::SessionForetag,
         webb::LoggaInReq,
         webb::ForstaStartReq,
+        losenord::BytLosenordReq,
+        medlemmar::NyMedlemReq,
+        medlemmar::RollReq,
+        nycklar::NyNyckelReq,
+        losenord::AterstallningSvar,
+        losenord::AterstallLosenordReq,
     ))
 )]
 pub struct ApiDoc;
@@ -375,15 +405,26 @@ fn ar_lokalt_ursprung(origin: &HeaderValue) -> bool {
     }
 }
 
-/// Middleware: Skyddar lokal tjänst (`127.0.0.1`) mot cross-origin och DNS-rebinding från webbläsare.
+/// Sant om servern är inställd för namnet.
+fn ar_servernamn(state: &AppState, vard: &str) -> bool {
+    state.servernamn.iter().any(|n| n.eq_ignore_ascii_case(vard))
+}
+
+/// Middleware: Godtar bara den egna datorn och de inställda servernamnen, som skydd mot cross-origin och
+/// DNS-rebinding från webbläsare. Servernamnen nås bara krypterat.
 async fn local_origin_guard(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if state.local_mode {
+    if state.local_mode || !state.servernamn.is_empty() {
         let nekad = |fel: &str| (StatusCode::FORBIDDEN, Json(FelSvar::ny(fel))).into_response();
-        if !req.headers().get_all(header::ORIGIN).iter().all(ar_lokalt_ursprung) {
+        let fran_servern = |v: &HeaderValue| {
+            v.to_str().ok().and_then(|s| s.parse::<Uri>().ok()).is_some_and(|u| {
+                u.scheme_str() == Some("https") && u.host().is_some_and(|h| ar_servernamn(&state, h))
+            })
+        };
+        if !req.headers().get_all(header::ORIGIN).iter().all(|o| ar_lokalt_ursprung(o) || fran_servern(o)) {
             return nekad("Otillåten Origin mot lokal Grundbok-tjänst");
         }
         // Vid DNS-rebinding pekar ett främmande namn på den här datorn. Då avslöjar Host-namnet det.
@@ -391,12 +432,16 @@ async fn local_origin_guard(
             v.to_str()
                 .ok()
                 .and_then(|s| s.parse::<Authority>().ok())
-                .is_some_and(|a| ar_lokal_vard(a.host()))
+                .is_some_and(|a| ar_lokal_vard(a.host()) || ar_servernamn(&state, a.host()))
         };
         if !req.headers().get_all(header::HOST).iter().all(lokal_host)
-            || !req.uri().host().is_none_or(ar_lokal_vard)
+            || !req.uri().host().is_none_or(|h| ar_lokal_vard(h) || ar_servernamn(&state, h))
         {
             return nekad("Otillåtet Host-namn mot lokal Grundbok-tjänst");
+        }
+        // Proxyn berättar om den tog emot anropet okrypterat
+        if !state.local_mode && req.headers().get_all("x-forwarded-proto").iter().any(|v| v != "https") {
+            return nekad("Anslutningen är inte krypterad. Använd https://");
         }
     }
     next.run(req).await
@@ -426,18 +471,25 @@ async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> 
         return Ok(Inloggad::Tjanst);
     }
 
-    let row: Option<(i64, i64, String, String)> = sqlx::query_as(
-        "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter \
+    let row: Option<(i64, i64, String, String, i64, bool)> = sqlx::query_as(
+        "SELECT k.foretag_id, k.anvandare_id, u.anvandarnamn, k.ratter, k.id, \
+         COALESCE(k.senast_anvand < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'), 1) \
          FROM api_nyckel k JOIN anvandare u ON u.id = k.anvandare_id \
-         WHERE k.nyckel_hash = ? AND k.aktiv = 1",
+         WHERE k.nyckel_hash = ? AND k.aktiv = 1 AND u.aktiv = 1",
     )
     .bind(&token_hash)
     .fetch_optional(state.db.pool())
     .await
     .map_err(Fel::Databas)?;
-    let Some((foretag_id, uid, uname, ratter_json)) = row else {
+    let Some((foretag_id, uid, uname, ratter_json, nyckel_id, anteckna)) = row else {
         return Err(Fel::obehorig("Ogiltig API-nyckel eller token").into());
     };
+    if anteckna {
+        // Får inte hindra anropet
+        if let Err(e) = foretag::nyckel_anvand(&state.db, nyckel_id).await {
+            tracing::warn!("Kunde inte anteckna när nyckel {nyckel_id} användes: {e}");
+        }
+    }
     Ok(Inloggad::Nyckel {
         foretag_id,
         actor: Actor::new(uid, uname, "api"),
@@ -1240,6 +1292,33 @@ async fn huvudbok_ep(
     Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto).await?))
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal", responses((status = 200)))]
+async fn grundbok_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<GrundbokRapport>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(rapporter::grundbok(&state.db, &ar).await?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal/pdf", responses((status = 200)))]
+async fn grundbok_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let gb = rapporter::grundbok(&state.db, &ar).await?;
+    let bytes = pdf::grundbok_pdf(&foretag, &gb)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/vat", responses((status = 200)))]
 async fn moms_ep(
     State(state): State<Arc<AppState>>,
@@ -1327,6 +1406,20 @@ async fn export_package_ep(
         .into_response())
 }
 
+async fn kontroll_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<DagQuery>,
+) -> ApiResult<Json<grundbok_core::kontroll::Bokforingskontroll>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let dag = match q.dag {
+        Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| Fel::regel("Ogiltigt datum"))?,
+        None => grundbok_core::types::idag(),
+    };
+    Ok(Json(grundbok_core::kontroll::kontrollera(&state.db, &state.store, &ctx, dag).await?))
+}
+
 async fn kontrollera_filer_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1378,6 +1471,20 @@ async fn k1_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/hb-arsbokslut/pdf", responses((status = 200)))]
+async fn hb_arsbokslut_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let hb = arsbokslut::berakna_hb(&state.db, &ctx, &ar).await?;
+    let bytes = pdf::hb_arsbokslut_pdf(&hb)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/statements", responses((status = 200)))]
 async fn lista_arsbokslut_ep(
     State(state): State<Arc<AppState>>,
@@ -1410,16 +1517,22 @@ async fn sparat_arsbokslut_pdf_ep(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
+#[derive(Deserialize)]
+struct K2Query {
+    ar_id: Option<i64>,
+    medelantal_anstallda: Option<u32>,
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/k2", responses((status = 200)))]
 async fn k2_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     Ok(Json(serde_json::to_value(k2).map_err(Fel::Json)?))
 }
 
@@ -1428,11 +1541,11 @@ async fn k2_pdf_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<K2Query>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let k2 = k2_ab::berakna(&state.db, &ar).await?;
+    let k2 = k2_ab::berakna_med_anstallda(&state.db, &ar, q.medelantal_anstallda).await?;
     let bytes = pdf::k2_arsredovisning_pdf(&k2)?;
     Ok((
         [
@@ -1686,6 +1799,43 @@ async fn lista_kunder_ep(
             .await
             .map_err(Fel::Databas)?;
     Ok(Json(rows))
+}
+
+/// Kundregistret som CSV-fil.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers/export", responses((status = 200)))]
+async fn exportera_kunder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let csv = kundfil::exportera(&state.db, ctx.id()).await?;
+    let huvuden = [
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+        (header::CONTENT_DISPOSITION, "attachment; filename=\"kunder.csv\""),
+    ];
+    Ok((huvuden, csv).into_response())
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct KundGranskaReq {
+    /// CSV-filens text. Den första raden ska vara rubriker.
+    pub innehall: String,
+    /// Fältets namn och kolumnens nummer från noll. Gissas från rubrikerna om det utelämnas.
+    #[serde(default)]
+    pub kolumner: Option<std::collections::BTreeMap<String, usize>>,
+}
+
+/// Visar hur en CSV-fil med kunder skulle importeras. Sparar inget. Importera med kommandot `importera_kunder`.
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/customers/import/preview", request_body = KundGranskaReq, responses((status = 200)))]
+async fn granska_kundimport_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<KundGranskaReq>,
+) -> ApiResult<Json<kundfil::Kundgranskning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(kundfil::granska(&state.db, ctx.id(), &req.innehall, req.kolumner).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers/{customer_id}", responses((status = 200), (status = 404)))]
@@ -2510,10 +2660,12 @@ async fn arsavslut_hinder_ep(
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let hinder = grundbok_core::bokslut::arsavslut_hinder(&state.db, ctx.id(), ar.id).await?;
+    let varningar = grundbok_core::bokslut::arsavslut_varningar(&state.db, ctx.id(), ar.id).await?;
     Ok(Json(serde_json::json!({
         "ar_id": ar.id,
         "kan_stangas": hinder.is_empty(),
         "hinder": hinder,
+        "varningar": varningar,
     })))
 }
 
@@ -2592,6 +2744,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
         )
         .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
+        .route("/api/v1/auth/password", post(losenord::byt_losenord_ep))
+        .route("/api/v1/auth/recovery", post(losenord::begar_kod_ep))
+        .route("/api/v1/auth/recovery/password", post(losenord::aterstall_losenord_ep))
         .route("/api/v1/app/quit", post(webb::avsluta_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
@@ -2628,6 +2783,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
         .route("/api/v1/companies/{company_id}/reports/general-ledger", get(huvudbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/journal", get(grundbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
@@ -2661,7 +2818,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/proposals/{proposal_id}/approve",
             post(godkann_forslag_ep),
         )
+        .route("/api/v1/companies/{company_id}/api-keys", get(nycklar::lista_ep).post(nycklar::skapa_ep))
+        .route("/api/v1/companies/{company_id}/api-keys/{key_id}", delete(nycklar::aterkalla_ep))
+        .route("/api/v1/companies/{company_id}/members", get(medlemmar::lista_ep).post(medlemmar::lagg_till_ep))
+        .route("/api/v1/companies/{company_id}/members/{user_id}", put(medlemmar::andra_ep).delete(medlemmar::ta_bort_ep))
         .route("/api/v1/companies/{company_id}/customers", get(lista_kunder_ep))
+        .route("/api/v1/companies/{company_id}/customers/export", get(exportera_kunder_ep))
+        .route("/api/v1/companies/{company_id}/customers/import/preview", post(granska_kundimport_ep))
         .route("/api/v1/companies/{company_id}/customers/{customer_id}", get(hamta_kund_ep))
         .route("/api/v1/companies/{company_id}/invoices", get(lista_fakturor_ep))
         .route("/api/v1/companies/{company_id}/invoices/{invoice_id}", get(hamta_faktura_ep))
@@ -2682,9 +2845,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/system-docs/{doc_id}", get(hamta_dokumentation_ep))
         .route("/api/v1/companies/{company_id}/package", get(export_package_ep))
         .route("/api/v1/companies/{company_id}/files/check", get(kontrollera_filer_ep))
+        .route("/api/v1/companies/{company_id}/checks", get(kontroll_ep))
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
         .route("/api/v1/companies/{company_id}/closing/k1/pdf", get(k1_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/hb-arsbokslut/pdf", get(hb_arsbokslut_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))

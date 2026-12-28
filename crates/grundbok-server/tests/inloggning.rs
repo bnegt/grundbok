@@ -26,8 +26,10 @@ async fn tom_server() -> (Router, Db, tempfile::TempDir) {
         events: EventBus::new(),
         service_token_hash: hash_token(TOKEN),
         local_mode: true,
+        servernamn: Vec::new(),
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }));
     (app, db, dir)
 }
@@ -80,7 +82,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
     let (app, _db, _dir) = tom_server().await;
     let oppna = ["/", "/webb/1", "/health", "/docs", "/openapi.json", "/api/v1/commands"];
     // Själva inloggningen provas i `webbklient.rs`
-    let inloggningen = ["/api/v1/auth/session", "/api/v1/auth/setup"];
+    let inloggningen = ["/api/v1/auth/session", "/api/v1/auth/setup", "/api/v1/auth/recovery", "/api/v1/auth/recovery/password"];
     let ver = json!({"datum": "2025-01-01", "text": "t", "motpart": "m", "rader": []});
     let alla = adresser();
     assert!(alla.len() > 60, "routern lästes inte rätt: {} adresser", alla.len());
@@ -93,12 +95,16 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
         let body = match adress.rsplit('/').next().unwrap() {
             "commands" => json!({"command": "arsavslut", "payload": {"ar_id": 1}}),
             "users" => anvandare("inkraktare"),
+            "members" => json!({"anvandarnamn": "x", "roll": "las"}),
+            "api-keys" => json!({"namn": "x", "roll": "las"}),
+            "password" => json!({"nuvarande": "x", "nytt": "y"}),
             "companies" => foretaget(1),
             "vouchers" => ver.clone(),
             "proposals" => json!({"motivering": "m", "verifikation": ver}),
             "import" | "preview" => json!({"format": "klistrad", "innehall": "x", "konto": 1930}),
             "webhooks" => json!({"url": "https://example.se/krok"}),
             "modules" => json!({"namn": "m"}),
+            _ if adress.contains("/members/") => json!({"roll": "las"}),
             _ => json!({}),
         };
         let typ = if adress.ends_with("/receipts") || adress.ends_with("/template/images") { "multipart/form-data; boundary=x" } else { "application/json" };

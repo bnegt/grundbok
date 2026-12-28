@@ -69,7 +69,7 @@ async fn ar_grundbok(adress: SocketAddr) -> std::io::Result<bool> {
 pub async fn kor(listener: TcpListener, data_dir: &Path, redo: impl FnOnce()) -> Result<()> {
     let (db, store) = start::oppna(data_dir).await?;
     let avslut = Avslut::mojligt();
-    let state = start::tillstand(db.clone(), store, &start::slumpad_token(), true, avslut.clone()).await?;
+    let state = start::tillstand(db.clone(), store, data_dir, &start::slumpad_token(), Vec::new(), avslut.clone()).await?;
     let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     tracing::info!("Grundbok är igång på http://{}", listener.local_addr()?);
     redo();
@@ -102,14 +102,18 @@ pub fn oppna_i_webblasaren(mal: &str) {
     }
 }
 
+/// Text som kan läggas in i HTML, även i ett attribut.
+pub(crate) fn html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
 /// Programmet har inget fönster, så felet visas som en sida i webbläsaren.
 pub fn felsida(fel: &str, logg: &Path) -> String {
-    let text = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
         "<!doctype html><html lang=\"sv\"><meta charset=\"utf-8\"><title>Grundbok kunde inte starta</title>\
          <style>:root{{color-scheme:light dark}}body{{font:1rem/1.5 system-ui,sans-serif;max-width:36rem;margin:12vh auto;padding:0 1rem}}</style>\
          <h1>Grundbok kunde inte starta</h1><p>{}</p><p>Mer kan stå i loggen: {}</p></html>\n",
-        text(fel),
-        text(&logg.display().to_string())
+        html(fel),
+        html(&logg.display().to_string())
     )
 }

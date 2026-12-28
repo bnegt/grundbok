@@ -214,3 +214,42 @@ async fn en_posts_historik_och_filter() {
     let d = handelselogg::hamta(&db, &ctx, andrad).await.unwrap();
     assert_eq!((d.antal_andringar, d.andringar.len(), &d.angra["mojligt"]), (1, 1, &json!(true)));
 }
+
+#[tokio::test]
+async fn bilagor_och_foljesedlar_skyddas_av_triggers_och_rensas_inte() {
+    let (db, ctx) = miljo().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = grundbok_core::FileStore::new(dir.path()).unwrap();
+
+    // 1. Bilaga: klassas som `regler` och skyddas av BFL-trigger mot DELETE
+    let u = grundbok_core::underlag::spara(&db, &store, &ctx, "avtal.pdf", "application/pdf", b"%PDF-1.4 a")
+        .await
+        .unwrap();
+    kor(&db, &ctx, "markera_bilaga", json!({ "underlag_id": u.id }), false).await.unwrap();
+    let (klass,): (String,) =
+        sqlx::query_as("SELECT klass FROM andring WHERE slag = 'Underlag' AND objekt = ? ORDER BY id DESC LIMIT 1")
+            .bind(u.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(klass, "regler");
+    let del_u = sqlx::query("DELETE FROM underlag WHERE id = ?").bind(u.id).execute(db.pool()).await;
+    assert!(del_u.unwrap_err().to_string().contains("BFL:"));
+
+    // 2. Utfärdad följesedel: klassas som `regler` och skyddas av BFL-trigger mot DELETE
+    kor(&db, &ctx, "skapa_kund", json!({ "namn": "Kund", "adress": "", "ort": "" }), false).await.unwrap();
+    let rad = json!([{ "beskrivning": "Vara", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
+    kor(&db, &ctx, "skapa_dokument", json!({ "slag": "foljesedel", "kund_id": 1, "datum": "2025-05-01", "rader": rad }), false)
+        .await
+        .unwrap();
+    let (dok_id,): (i64,) = sqlx::query_as("SELECT id FROM dokument LIMIT 1").fetch_one(db.pool()).await.unwrap();
+    let (dok_klass,): (String,) =
+        sqlx::query_as("SELECT klass FROM andring WHERE slag = 'Dokument' AND objekt = ? ORDER BY id DESC LIMIT 1")
+            .bind(dok_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(dok_klass, "regler");
+    let del_d = sqlx::query("DELETE FROM dokument WHERE id = ?").bind(dok_id).execute(db.pool()).await;
+    assert!(del_d.unwrap_err().to_string().contains("BFL:"));
+}

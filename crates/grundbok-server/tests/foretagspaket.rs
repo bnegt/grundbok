@@ -48,8 +48,10 @@ impl Prov {
             events: EventBus::new(),
             service_token_hash: hash_token(TOKEN),
             local_mode: true,
+            servernamn: Vec::new(),
             sessioner: Default::default(),
             avslut: Default::default(),
+            aterstallning: Default::default(),
         }));
         Self { app, db, store, ctx: ForetagCtx::new(f.id, Actor::new(uid, "anna", "test")), _dir: dir }
     }
@@ -149,4 +151,72 @@ async fn borttagen_och_andrad_fil_stoppar_paketet() {
     assert_eq!(manifest["trasiga_filer"], trasiga);
     assert!(namn.contains(&format!("filer/{}", hel.fil)));
     assert!(!namn.iter().any(|n| n.ends_with("borta.txt") || n.ends_with("andrad.txt")), "{namn:?}");
+}
+
+#[tokio::test]
+async fn utfardad_faktura_pdf_och_bankfil_sha256_i_paketet() {
+    let p = Prov::ny().await;
+    // 1. Utfärdad faktura i Grundbok (utan sparad disk-PDF) kommer med som PDF i paketet
+    let kund = grundbok_core::faktura::skapa_kund(&p.db, &p.ctx, "Kund AB", "Gatan 1", "Staden", "").await.unwrap();
+    let rad = grundbok_core::faktura::NyFakturaRad {
+        beskrivning: "Konsult".into(),
+        antal_tusendelar: 1000,
+        enhet: "st".into(),
+        apris_ore: 100_000,
+        momssats: 25,
+        extern_artikel_ref: String::new(),
+    };
+    let utkast = grundbok_core::faktura::skapa_utkast(&p.db, &p.ctx, kund.id, 30, &[rad]).await.unwrap();
+    let datum = chrono::NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+    let faktura = grundbok_core::faktura::utfarda(&p.db, &p.ctx, utkast.id, datum).await.unwrap();
+    let nr = faktura.nummer.unwrap();
+
+    // 2. Bankfil sparas med SHA-256 och ingår i filkontrollen
+    let (imp_id, ..) =
+        bank::spara_bankimport(&p.db, &p.store, &p.ctx, "bank.csv", 1930, b"Datum;Belopp\n", &[], false)
+            .await
+            .unwrap();
+    let (bank_fil,): (String,) = sqlx::query_as("SELECT fil FROM bankimport WHERE id = ?")
+        .bind(imp_id)
+        .fetch_one(p.db.pool())
+        .await
+        .unwrap();
+
+    let (status, _, zip) = p.hamta("package").await;
+    assert_eq!(status, StatusCode::OK);
+    let (namn, manifest) = packa_upp(&zip);
+    let faktura_fil = format!("fakturor/faktura_{nr}.pdf");
+    assert!(namn.contains(&faktura_fil), "{faktura_fil} saknas i {namn:?}");
+    assert!(manifest["filer"].as_array().unwrap().iter().any(|f| f["fil"] == faktura_fil));
+
+    // Ändras bankfilen på disk upptäcks det nu via SHA-256
+    std::fs::write(p.store.root().join(&bank_fil), "manipulerad").unwrap();
+    let k = p.kontroll().await;
+    assert_eq!(k["trasiga"][0]["slag"], "bankimport");
+    assert_eq!(k["trasiga"][0]["orsak"], "skadad");
+}
+
+#[tokio::test]
+async fn fakturamallens_bilder_foljer_med() {
+    let p = Prov::ny().await;
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bild = grundbok_core::mall::spara_bild(&p.store, &p.ctx, "logotyp", png.get_ref()).unwrap();
+    let mut tx = p.db.begin_handelse(&p.ctx, "test").await.unwrap();
+    sqlx::query("INSERT INTO mall (foretag_id, logotyp, offert_logotyp) VALUES (?1, ?2, ?2)")
+        .bind(p.ctx.id())
+        .bind(&bild)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let (status, _, zip) = p.hamta("package").await;
+    assert_eq!(status, StatusCode::OK);
+    let (namn, manifest) = packa_upp(&zip);
+    assert_eq!(namn.iter().filter(|n| **n == format!("filer/{bild}")).count(), 1, "{namn:?}");
+    assert_eq!(manifest["filer"].as_array().unwrap().iter().filter(|f| f["slag"] == "mallbild").count(), 2);
+
+    std::fs::remove_file(p.store.root().join(&bild)).unwrap();
+    assert_eq!(p.kontroll().await["trasiga"][0]["namn"], "Logotyp");
 }

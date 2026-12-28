@@ -58,8 +58,10 @@ async fn server() -> (Router, Db, tempfile::TempDir) {
         events: EventBus::new(),
         service_token_hash: hash_token(TOKEN),
         local_mode: true,
+        servernamn: Vec::new(),
         sessioner: Default::default(),
         avslut: Default::default(),
+        aterstallning: Default::default(),
     }));
     (app, db, dir)
 }

@@ -7,6 +7,7 @@ use crate::dokument::{Dokument, DokumentRad};
 use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
 use crate::foretag::Foretag;
 use crate::k2_ab::K2Arsredovisning;
+use crate::mall::{Bild, Utseende};
 use crate::types::{Ore, Result};
 
 /// Kodar UTF-8-text till PDF WinAnsiEncoding (ISO-8859-1 / CP1252 för svenska tecken) och escape:ar PDF-parenteser.
@@ -50,6 +51,11 @@ fn pdf_str(s: &str) -> Vec<u8> {
 
 /// Bygger en komplett flersidig A4 PDF 1.4 ur ett slice av sid-streams.
 fn build_multi_page_pdf(pages: &[Vec<u8>]) -> Vec<u8> {
+    pdf_med_bilder(pages, &[])
+}
+
+/// Som `build_multi_page_pdf`, med bilder som sidorna kan rita under sina namn.
+fn pdf_med_bilder(pages: &[Vec<u8>], bilder: &[(&str, &Bild)]) -> Vec<u8> {
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
@@ -82,6 +88,14 @@ fn build_multi_page_pdf(pages: &[Vec<u8>]) -> Vec<u8> {
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
     );
 
+    // Bilderna ligger efter sidorna: bilden och sedan dess genomskinlighet
+    let bild_id = |i: usize| 5 + 2 * pages.len() + 2 * i;
+    let xobject = if bilder.is_empty() {
+        String::new()
+    } else {
+        let namn: Vec<String> = bilder.iter().enumerate().map(|(i, (n, _))| format!("/{n} {} 0 R", bild_id(i))).collect();
+        format!(" /XObject << {} >>", namn.join(" "))
+    };
     for (i, stream) in pages.iter().enumerate() {
         let page_id = 5 + 2 * i;
         let content_id = 6 + 2 * i;
@@ -90,7 +104,7 @@ fn build_multi_page_pdf(pages: &[Vec<u8>]) -> Vec<u8> {
             &mut offsets,
             page_id,
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobject} >> /Contents {content_id} 0 R >>"
             )
             .as_bytes(),
         );
@@ -98,6 +112,25 @@ fn build_multi_page_pdf(pages: &[Vec<u8>]) -> Vec<u8> {
         content_obj.extend_from_slice(stream);
         content_obj.extend_from_slice(b"\nendstream");
         push_obj(&mut pdf, &mut offsets, content_id, &content_obj);
+    }
+    for (i, (_, bild)) in bilder.iter().enumerate() {
+        let id = bild_id(i);
+        let objekt = |fargrymd: &str, filter: &str, extra: &str, data: &[u8]| {
+            let mut o = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{fargrymd} /BitsPerComponent 8 /Filter /{filter}{extra} /Length {} >>\nstream\n",
+                bild.bredd,
+                bild.hojd,
+                data.len()
+            )
+            .into_bytes();
+            o.extend_from_slice(data);
+            o.extend_from_slice(b"\nendstream");
+            o
+        };
+        let smask = if bild.mask.is_some() { format!(" /SMask {} 0 R", id + 1) } else { String::new() };
+        push_obj(&mut pdf, &mut offsets, id, &objekt(bild.fargrymd, bild.filter, &smask, &bild.data));
+        let mask = bild.mask.as_ref().map_or_else(|| b"null".to_vec(), |m| objekt("DeviceGray", "FlateDecode", "", m));
+        push_obj(&mut pdf, &mut offsets, id + 1, &mask);
     }
 
     let xref_pos = pdf.len();
@@ -158,6 +191,20 @@ impl PdfCanvas {
     fn hline(&mut self, x1: f32, x2: f32, y: f32) {
         self.buf
             .extend_from_slice(format!("0.5 w {x1:.1} {y:.1} m {x2:.1} {y:.1} l S\n").as_bytes());
+    }
+
+    /// Färgen på det som ritas härnäst.
+    fn farg(&mut self, [r, g, b]: [f32; 3]) {
+        self.buf.extend_from_slice(format!("{r:.3} {g:.3} {b:.3} rg {r:.3} {g:.3} {b:.3} RG\n").as_bytes());
+    }
+
+    fn ruta(&mut self, x: f32, y: f32, bredd: f32, hojd: f32) {
+        self.buf.extend_from_slice(format!("{x:.1} {y:.1} {bredd:.1} {hojd:.1} re f\n").as_bytes());
+    }
+
+    /// Ritar en bild med nedre vänstra hörnet i (x, y).
+    fn bild(&mut self, namn: &str, x: f32, y: f32, bredd: f32, hojd: f32) {
+        self.buf.extend_from_slice(format!("q {bredd:.2} 0 0 {hojd:.2} {x:.2} {y:.2} cm /{namn} Do Q\n").as_bytes());
     }
 
     /// Ritar en skarp vektor-QR-kod på angiven plats (x, y = nedre vänstra hörnet).
@@ -259,6 +306,17 @@ const VANSTER: f32 = 50.0;
 const HOGER: f32 = 545.0;
 /// Under den här höjden börjar sidfoten.
 const NEDRE: f32 = 112.0;
+const MM: f32 = 72.0 / 25.4;
+const SVART: [f32; 3] = [0.0; 3];
+
+/// `#rrggbb` som tre tal mellan 0 och 1. Svart om färgen är ogiltig.
+fn rgb(farg: &str) -> [f32; 3] {
+    let del = |i: usize| farg.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok()).map(|v| f32::from(v) / 255.0);
+    match (del(1), del(3), del(5)) {
+        (Some(r), Some(g), Some(b)) => [r, g, b],
+        _ => SVART,
+    }
+}
 
 /// Det som skiljer en faktura, en offert och en följesedel åt.
 struct Affarsdokument<'a> {
@@ -271,8 +329,12 @@ struct Affarsdokument<'a> {
     /// Vad slutsumman heter. `None` ger ett dokument utan priser.
     slutsumma: Option<&'static str>,
     kredit: bool,
+    inledning: String,
     texter: Vec<String>,
     swish: Option<String>,
+    /// Rubriken över raden för underskrift.
+    underskrift: Option<&'static str>,
+    utseende: &'a Utseende,
 }
 
 /// Flera sidor som fylls uppifrån.
@@ -289,10 +351,23 @@ impl Sidor<'_> {
         if self.y - hojd >= NEDRE {
             return false;
         }
-        self.sidor.push(std::mem::replace(&mut self.c, PdfCanvas::new()));
-        self.c.text("F2", 12.0, VANSTER, 790.0, &format!("{}, fortsättning", self.dok.rubrik));
-        self.y = 760.0;
+        let (ny, topp) = self.dok.ny_sida();
+        self.sidor.push(std::mem::replace(&mut self.c, ny));
+        self.c.text("F2", 12.0, VANSTER, topp, &format!("{}, fortsättning", self.dok.rubrik));
+        self.y = topp - 30.0;
         true
+    }
+
+    fn stycke(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        for rad in bryt_till_bredd("F1", 10.0, HOGER - VANSTER, text) {
+            self.plats(0.0);
+            self.c.text("F1", 10.0, VANSTER, self.y, &rad);
+            self.y -= 14.0;
+        }
+        self.y -= 6.0;
     }
 
     fn hoger(&mut self, font: &str, size: f32, x: f32, text: &str) {
@@ -300,6 +375,15 @@ impl Sidor<'_> {
     }
 
     fn kolumnrubriker(&mut self, moms: bool) {
+        let fylld = self.dok.utseende.mall.fylld_tabell;
+        if fylld {
+            let farg = rgb(&self.dok.utseende.mall.farg);
+            self.c.farg(farg);
+            self.c.ruta(VANSTER - 4.0, self.y - 6.0, HOGER - VANSTER + 8.0, 19.0);
+            // Vit text på en mörk färg, svart på en ljus
+            let ljus = farg[0] * 0.299 + farg[1] * 0.587 + farg[2] * 0.114 > 0.59;
+            self.c.farg(if ljus { SVART } else { [1.0; 3] });
+        }
         self.c.text("F2", 10.0, VANSTER, self.y, "Beskrivning");
         self.hoger("F2", 10.0, if self.dok.slutsumma.is_some() { 335.0 } else { HOGER }, "Antal");
         if self.dok.slutsumma.is_some() {
@@ -309,7 +393,11 @@ impl Sidor<'_> {
             }
             self.hoger("F2", 10.0, HOGER, "Belopp (kr)");
         }
-        self.c.hline(VANSTER, HOGER, self.y - 6.0);
+        if fylld {
+            self.c.farg(SVART);
+        } else {
+            self.c.hline(VANSTER, HOGER, self.y - 6.0);
+        }
         self.y -= 22.0;
     }
 }
@@ -324,14 +412,40 @@ fn antal(r: &FakturaRad) -> String {
 }
 
 impl Affarsdokument<'_> {
-    fn pdf(&self) -> Vec<u8> {
-        let mut s = Sidor { dok: self, sidor: Vec::new(), c: PdfCanvas::new(), y: 790.0 };
-        for rad in bryt_till_bredd("F2", 18.0, 310.0, &self.foretag.namn) {
-            s.c.text("F2", 18.0, VANSTER, s.y, &rad);
-            s.y -= 21.0;
+    /// En tom sida, med brevpapper om det finns, och höjden där innehållet börjar.
+    fn ny_sida(&self) -> (PdfCanvas, f32) {
+        let mut c = PdfCanvas::new();
+        if self.utseende.brevpapper.is_none() {
+            return (c, 790.0);
         }
-        let mut hoger_y = 790.0;
-        s.c.text("F2", 16.0, 380.0, hoger_y, &self.rubrik);
+        c.bild("Brevpapper", 0.0, 0.0, 595.0, 842.0);
+        (c, 842.0 - self.utseende.mall.topp.clamp(10, 120) as f32 * MM - 14.0)
+    }
+
+    fn pdf(&self) -> Vec<u8> {
+        let mall = &self.utseende.mall;
+        let (c, topp) = self.ny_sida();
+        let mut s = Sidor { dok: self, sidor: Vec::new(), c, y: topp };
+        if let Some(bild) = &self.utseende.logotyp {
+            let form = bild.hojd as f32 / bild.bredd as f32;
+            let bredd = (mall.logotyp_bredd.clamp(10, 95) as f32 * MM).min(28.0 * MM / form);
+            let hojd = bredd * form;
+            s.y = topp + 14.0 - hojd;
+            s.c.bild("Logotyp", VANSTER, s.y, bredd, hojd);
+            s.y -= 24.0;
+        } else if self.utseende.brevpapper.is_none() {
+            for rad in bryt_till_bredd("F2", 18.0, 310.0, &self.foretag.namn) {
+                s.c.text("F2", 18.0, VANSTER, s.y, &rad);
+                s.y -= 21.0;
+            }
+        }
+        let mut hoger_y = topp + 18.0;
+        s.c.farg(rgb(&mall.farg));
+        for rad in bryt_till_bredd("F2", 16.0, HOGER - 380.0, &self.rubrik) {
+            hoger_y -= 18.0;
+            s.c.text("F2", 16.0, 380.0, hoger_y, &rad);
+        }
+        s.c.farg(SVART);
         hoger_y -= 6.0;
         for (namn, varde) in self.uppgifter.iter().filter(|(_, v)| !v.trim().is_empty()) {
             for rad in bryt_till_bredd("F1", 10.0, HOGER - 380.0, &format!("{namn}: {varde}")) {
@@ -339,7 +453,7 @@ impl Affarsdokument<'_> {
                 s.c.text("F1", 10.0, 380.0, hoger_y, &rad);
             }
         }
-        s.y = s.y.min(730.0);
+        s.y = s.y.min(topp - 60.0);
         s.c.text("F2", 10.0, VANSTER, s.y, "Kund");
         for rad in self.mottagare.iter().filter(|r| !r.trim().is_empty()) {
             for rad in bryt_till_bredd("F1", 10.0, 300.0, rad) {
@@ -348,6 +462,10 @@ impl Affarsdokument<'_> {
             }
         }
         s.y = s.y.min(hoger_y) - 36.0;
+        if !self.inledning.trim().is_empty() {
+            s.stycke(&self.inledning);
+            s.y -= 10.0;
+        }
 
         // Den som inte är momsregistrerad får inte skriva ut någon moms
         let moms = self.foretag.momsregistrerad || self.rader.iter().any(|r| r.momssats > 0);
@@ -394,13 +512,8 @@ impl Affarsdokument<'_> {
             s.hoger("F2", 11.0, HOGER, &format!("{} kr", if self.kredit { -summor.total } else { summor.total }.kr()));
             s.y -= 30.0;
         }
-        for text in self.texter.iter().filter(|t| !t.trim().is_empty()) {
-            for rad in bryt_till_bredd("F1", 10.0, HOGER - VANSTER, text) {
-                s.plats(0.0);
-                s.c.text("F1", 10.0, VANSTER, s.y, &rad);
-                s.y -= 14.0;
-            }
-            s.y -= 6.0;
+        for text in &self.texter {
+            s.stycke(text);
         }
         if let Some(swish) = &self.swish {
             s.plats(98.0);
@@ -408,16 +521,31 @@ impl Affarsdokument<'_> {
             let y = s.y - 90.0;
             s.c.qr(swish, VANSTER, y, 82.0);
         }
+        if let Some(rubrik) = self.underskrift {
+            s.plats(75.0);
+            s.y -= 12.0;
+            s.c.text("F2", 10.0, VANSTER, s.y, rubrik);
+            s.y -= 42.0;
+            for (x, text) in [(VANSTER, "Ort och datum"), (220.0, "Underskrift"), (390.0, "Namnförtydligande")] {
+                s.c.hline(x, x + 155.0, s.y);
+                s.c.text("F1", 8.5, x, s.y - 11.0, text);
+            }
+        }
 
         s.sidor.push(s.c);
         let antal = s.sidor.len();
         for (i, c) in s.sidor.iter_mut().enumerate() {
             self.sidfot(c, if antal > 1 { format!("Sida {} av {antal}", i + 1) } else { String::new() });
         }
-        build_multi_page_pdf(&s.sidor.into_iter().map(|c| c.buf).collect::<Vec<_>>())
+        let bilder: Vec<(&str, &Bild)> = [("Brevpapper", &self.utseende.brevpapper), ("Logotyp", &self.utseende.logotyp)]
+            .into_iter()
+            .filter_map(|(namn, bild)| Some((namn, bild.as_ref()?)))
+            .collect();
+        pdf_med_bilder(&s.sidor.into_iter().map(|c| c.buf).collect::<Vec<_>>(), &bilder)
     }
 
-    /// Företagets uppgifter i tre spalter. Tomma uppgifter utelämnas.
+    /// Företagets uppgifter i tre spalter. Tomma uppgifter utelämnas. Är sidfoten avstängd på ett brevpapper skrivs de
+    /// i löpande text i stället, eftersom en faktura måste ha dem.
     fn sidfot(&self, c: &mut PdfCanvas, sida: String) {
         let f = self.foretag;
         let med = |namn: &str, varde: &str| if varde.trim().is_empty() { String::new() } else { format!("{namn}: {varde}") };
@@ -426,10 +554,24 @@ impl Affarsdokument<'_> {
             vec![f.namn.clone(), f.adress.clone(), format!("{} {}", f.postnr, f.ort).trim().to_string(), med("Säte", &f.sate),
                 ja(f.i_likvidation, "I likvidation")],
             vec![med("Org.nr", &f.orgnr), med("Momsreg.nr", &f.momsregnr), ja(f.f_skatt, "Godkänd för F-skatt"),
-                f.epost.clone(), f.telefon.clone()],
-            vec![med("Bankgiro", &f.bankgiro), med("Plusgiro", &f.plusgiro), med("IBAN", &f.iban), med("Swish", &f.swish), sida],
+                f.epost.clone(), f.telefon.clone(), self.utseende.mall.fot_text.clone()],
+            vec![med("Bankgiro", &f.bankgiro), med("Plusgiro", &f.plusgiro), med("IBAN", &f.iban), med("Swish", &f.swish), sida.clone()],
         ];
+        if self.utseende.brevpapper.is_some() && !self.utseende.mall.visa_fot {
+            let mut delar: Vec<String> = spalter.concat().into_iter().filter(|t| !t.trim().is_empty()).collect();
+            if !sida.is_empty() {
+                delar.pop();
+            }
+            let rader = bryt_till_bredd("F1", 7.5, HOGER - VANSTER - 60.0, &delar.join(" · "));
+            for (i, rad) in rader.iter().rev().enumerate() {
+                c.text("F1", 7.5, VANSTER, 28.0 + 9.5 * i as f32, rad);
+            }
+            c.text("F1", 7.5, HOGER - textbredd("F1", 7.5, &sida), 28.0, &sida);
+            return;
+        }
+        c.farg(rgb(&self.utseende.mall.farg));
         c.hline(VANSTER, HOGER, 98.0);
+        c.farg(SVART);
         for (x, spalt) in [VANSTER, 215.0, 380.0].into_iter().zip(spalter) {
             let rader = spalt
                 .iter()
@@ -449,7 +591,8 @@ fn kundens_adress(kund: &Kund) -> Vec<String> {
 }
 
 /// Genererar kundfaktura som PDF, med uppgifterna som krävs enligt 17 kap. 24 § mervärdesskattelagen, och valfri Swish-QR.
-pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[FakturaRad]) -> Result<Vec<u8>> {
+pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[FakturaRad], utseende: &Utseende) -> Result<Vec<u8>> {
+    let mall = &utseende.mall;
     let kredit = faktura.krediterar_id.is_some();
     let slag = if kredit { "Kreditfaktura" } else { "Faktura" };
     let rubrik = faktura.nummer.map_or_else(|| format!("{slag} (utkast)"), |n| format!("{slag} {n}"));
@@ -462,7 +605,7 @@ pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[F
         .unwrap_or_default();
     let summor = fakturasummor(rader);
     // Ett utkast eller en kreditfaktura ska inte betalas
-    let swish = (faktura.nummer.is_some() && !kredit).then(|| swish_payload(&foretag.swish, summor.total, &rubrik)).flatten();
+    let swish = (faktura.nummer.is_some() && !kredit && mall.visa_qr).then(|| swish_payload(&foretag.swish, summor.total, &rubrik)).flatten();
     let datum = |d: &Option<String>| d.clone().unwrap_or_default();
     Ok(Affarsdokument {
         uppgifter: vec![
@@ -471,6 +614,7 @@ pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[F
             ("Förfallodatum", if kredit { String::new() } else { datum(&faktura.forfallodatum) }),
             ("Avser", avser),
             ("Er referens", faktura.er_referens.clone()),
+            ("Vår referens", mall.var_referens.clone()),
         ],
         rubrik,
         foretag,
@@ -478,16 +622,25 @@ pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[F
         rader,
         slutsumma: Some(if kredit { "Att kreditera" } else { "Att betala" }),
         kredit,
-        texter: vec![faktura.momstext.clone(), faktura.meddelande.clone()],
+        inledning: if kredit { String::new() } else { mall.faktura_inledning.clone() },
+        texter: vec![
+            faktura.momstext.clone(),
+            faktura.meddelande.clone(),
+            if kredit { String::new() } else { mall.faktura_avslut.clone() },
+        ],
         swish,
+        underskrift: None,
+        utseende,
     }
     .pdf())
 }
 
 /// Genererar offert eller följesedel som PDF.
-pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[DokumentRad]) -> Result<Vec<u8>> {
+pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[DokumentRad], utseende: &Utseende) -> Result<Vec<u8>> {
     let offert = dok.slag == "offert";
-    let slag = if offert { "Offert" } else { "Följesedel" };
+    let mall = &utseende.mall;
+    let (rubrik, standard) = if offert { (&mall.offert_rubrik, "Offert") } else { (&mall.foljesedel_rubrik, "Följesedel") };
+    let slag = if rubrik.trim().is_empty() { standard } else { rubrik.trim() };
     let rader: Vec<FakturaRad> = rader
         .iter()
         .map(|r| FakturaRad {
@@ -517,6 +670,7 @@ pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[Dok
             ("Kolli", dok.kolli.clone()),
             ("Vikt", dok.vikt.clone()),
             ("Er referens", dok.er_referens.clone()),
+            ("Vår referens", mall.var_referens.clone()),
             ("Märkning", dok.markning.clone()),
         ],
         foretag,
@@ -524,8 +678,15 @@ pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[Dok
         rader: &rader,
         slutsumma: offert.then_some("Totalt"),
         kredit: false,
-        texter: vec![dok.meddelande.clone()],
+        inledning: if offert { &mall.offert_inledning } else { &mall.foljesedel_inledning }.clone(),
+        texter: vec![dok.meddelande.clone(), if offert { &mall.offert_avslut } else { &mall.foljesedel_avslut }.clone()],
         swish: None,
+        underskrift: match offert {
+            true if mall.offert_underskrift => Some("Vi accepterar offerten"),
+            false if mall.foljesedel_underskrift => Some("Varorna är mottagna"),
+            _ => None,
+        },
+        utseende,
     }
     .pdf())
 }

@@ -40,6 +40,7 @@ use grundbok_core::ink2;
 use grundbok_core::ink4;
 use grundbok_core::inventarier::{self, Inventarie};
 use grundbok_core::k2_ab;
+use grundbok_core::mall;
 use grundbok_core::modul::ModulRegistry;
 use grundbok_core::oversikt;
 use grundbok_core::paket;
@@ -264,6 +265,8 @@ fn default_version() -> String {
         granska_bankimport_ep,
         lista_bankimporter_ep,
         hamta_mall_ep,
+        ladda_upp_mallbild_ep,
+        forhandsvisa_mall_ep,
         lista_ar_ep,
         lista_verifikationer_ep,
         hamta_verifikation_ep,
@@ -673,6 +676,47 @@ async fn hamta_mall_ep(
 ) -> ApiResult<Json<Mall>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     Ok(Json(foretag::hamta_mall(&state.db, ctx.id()).await?))
+}
+
+#[derive(Deserialize)]
+struct MallbildQuery {
+    /// Fältet i mallen som bilden är till för, till exempel `logotyp` eller `brevpapper`.
+    falt: String,
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/template/images", responses((status = 201), (status = 400)))]
+async fn ladda_upp_mallbild_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<MallbildQuery>,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
+    let falt = multipart.next_field().await.map_err(|e| Fel::regel(format!("Fel vid filuppladdning: {e}")))?;
+    let falt = falt.ok_or_else(|| Fel::regel("Ingen fil skickades med"))?;
+    let bytes = falt.bytes().await.map_err(|e| Fel::regel(format!("Kunde inte läsa fil: {e}")))?;
+    let fil = mall::spara_bild(&state.store, &ctx, &q.falt, &bytes)?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "falt": q.falt, "fil": fil }))))
+}
+
+#[derive(Deserialize)]
+struct MallslagQuery {
+    slag: Option<String>,
+}
+
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/template/preview/pdf", request_body = serde_json::Value, responses((status = 200), (status = 400)))]
+async fn forhandsvisa_mall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<MallslagQuery>,
+    Json(andring): Json<foretag::UppdateraMall>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let slag = q.slag.as_deref().unwrap_or("faktura");
+    let bytes = mall::forhandsvisning(&state.db, &state.store, ctx.id(), slag, &andring).await?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/fiscal-years", responses((status = 200)))]
@@ -1778,7 +1822,8 @@ async fn dokument_pdf_ep(
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
     let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, dok.kopia.as_deref());
-    let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader)?;
+    let utseende = mall::utseende(&state.db, &state.store, ctx.id(), &dok.slag, dok.nummer, dok.kopia.as_deref()).await?;
+    let bytes = pdf::dokument_pdf(&foretag, &kund, &dok, &rader, &utseende)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
@@ -2075,7 +2120,8 @@ async fn faktura_pdf_ep(
             .map_err(Fel::Databas)?;
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
     let (foretag, kund) = faktura::uppgifter_vid_utfardandet(foretag, kund, f.kopia.as_deref());
-    let bytes = pdf::faktura_pdf(&foretag, &kund, &f, &rader)?;
+    let utseende = mall::utseende(&state.db, &state.store, ctx.id(), "faktura", f.nummer, f.kopia.as_deref()).await?;
+    let bytes = pdf::faktura_pdf(&foretag, &kund, &f, &rader, &utseende)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
@@ -2511,6 +2557,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))
         .route("/api/v1/companies/{company_id}/bank/accounts", get(lista_bankkonton_ep))
         .route("/api/v1/companies/{company_id}/template", get(hamta_mall_ep))
+        .route("/api/v1/companies/{company_id}/template/images", post(ladda_upp_mallbild_ep))
+        .route("/api/v1/companies/{company_id}/template/preview/pdf", post(forhandsvisa_mall_ep))
         .route("/api/v1/companies/{company_id}/fiscal-years", get(lista_ar_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers",

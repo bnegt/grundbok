@@ -4,6 +4,7 @@ use chrono::NaiveDate;
 use grundbok_core::dokument::{self, DokumentRad};
 use grundbok_core::faktura::{self, Faktura, FakturaRad, Fakturatexter, Kund, NyFakturaRad, UppdateraKund};
 use grundbok_core::foretag::{self, Foretag, NyttForetag, UppdateraForetag};
+use grundbok_core::mall::Utseende;
 use grundbok_core::{pdf, Actor, Bolagsform, Db, ForetagCtx, Metod};
 
 struct Miljo {
@@ -73,7 +74,7 @@ impl Miljo {
             .await
             .unwrap();
         let foretag: Foretag = foretag::hamta_foretag(&self.db, self.ctx.id()).await.unwrap();
-        let bytes = pdf::faktura_pdf(&foretag, &self.kund, f, &rader).unwrap();
+        let bytes = pdf::faktura_pdf(&foretag, &self.kund, f, &rader, &Utseende::default()).unwrap();
         texter(&bytes)
     }
 
@@ -188,7 +189,7 @@ async fn offert_har_samma_summa_som_fakturan_och_foljesedel_har_inga_priser() {
             .fetch_all(m.db.pool())
             .await
             .unwrap();
-        let pdf = pdf::dokument_pdf(&foretag, &m.kund, &d, &drader).unwrap();
+        let pdf = pdf::dokument_pdf(&foretag, &m.kund, &d, &drader, &Utseende::default()).unwrap();
         texterna.push(texter(&pdf).into_iter().flatten().map(|(.., t)| t + "\n").collect::<String>());
     }
     let f = m.utfarda(&rader, &Fakturatexter::default()).await;

@@ -9,7 +9,7 @@ use sqlx::FromRow;
 
 use crate::ctx::ForetagCtx;
 use crate::db::{Db, SkrivTx};
-use crate::foretag::{alla_konton, Foretag};
+use crate::foretag::{alla_konton, Foretag, Mall};
 use crate::kontoplan;
 use crate::tjanst::{self, NyRad, NyVerifikation, VerifikationMedRader};
 use crate::types::{avrunda_kvot, Fel, Metod, Ore, Result};
@@ -493,8 +493,10 @@ pub async fn ta_bort_utkast(db: &Db, ctx: &ForetagCtx, faktura_id: i64) -> Resul
     Ok(())
 }
 
-/// Säljarens och köparens uppgifter som de är när fakturan eller dokumentet får sitt nummer.
-pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+/// Säljarens och köparens uppgifter och mallen, som de är när fakturan eller dokumentet får sitt nummer.
+pub(crate) async fn uppgifter_nu(tx: &mut SkrivTx<'_>, foretag: &Foretag, kund: &Kund) -> Result<serde_json::Value> {
+    let mall: Option<Mall> =
+        sqlx::query_as("SELECT * FROM mall WHERE foretag_id = ?").bind(foretag.id).fetch_optional(&mut **tx).await?;
     Ok(serde_json::json!({
         "foretag": {
             "namn": foretag.namn, "orgnr": foretag.orgnr, "momsregnr": foretag.momsregnr,
@@ -503,6 +505,7 @@ pub(crate) fn parternas_uppgifter(foretag: &Foretag, kund: &Kund) -> Result<serd
             "bankgiro": foretag.bankgiro, "plusgiro": foretag.plusgiro, "swish": foretag.swish, "iban": foretag.iban,
         },
         "kund": kund,
+        "mall": mall.unwrap_or_else(|| Mall::standard(foretag.id)),
     }))
 }
 
@@ -585,7 +588,7 @@ pub(crate) async fn utfarda_med_verifikation(
         .await?;
 
     let forfallodatum = datum + Duration::days(f.betalningsvillkor);
-    let kopia = parternas_uppgifter(&foretag, &kund)?;
+    let kopia = uppgifter_nu(&mut tx, &foretag, &kund).await?;
     let nu = Utc::now().to_rfc3339();
 
     sqlx::query(
@@ -832,7 +835,7 @@ pub(crate) async fn kreditera_med_verifikation(
         .await?;
 
     let forfallodatum = datum + Duration::days(orig.betalningsvillkor);
-    let mut kopia = parternas_uppgifter(&foretag, &kund)?;
+    let mut kopia = uppgifter_nu(&mut tx, &foretag, &kund).await?;
     kopia["krediterar_nummer"] = orig_nr.into();
     let nu = Utc::now().to_rfc3339();
 

@@ -100,8 +100,8 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
             "modules" => json!({"namn": "m"}),
             _ => json!({}),
         };
-        let typ = if adress.ends_with("/receipts") { "multipart/form-data; boundary=x" } else { "application/json" };
-        let fraga = if adress.ends_with("/vat") { "?fran=2025-01-01&tom=2025-01-31" } else { "" };
+        let typ = if adress.ends_with("/receipts") || adress.ends_with("/template/images") { "multipart/form-data; boundary=x" } else { "application/json" };
+        let fraga = if adress.ends_with("/vat") { "?fran=2025-01-01&tom=2025-01-31" } else if adress.ends_with("/template/images") { "?falt=logotyp" } else { "" };
         let req = Request::builder()
             .method(metod.clone())
             .uri(format!("{adress}{fraga}"))

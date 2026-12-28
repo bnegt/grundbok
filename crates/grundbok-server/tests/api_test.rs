@@ -1729,6 +1729,60 @@ async fn andra_foretag_metod_momsperiod_kontoval_bankkonto_och_mall() {
     assert_eq!(mall["faktura_avslut"], "Tack för förtroendet!");
     assert_eq!(mall["visa_qr"], false);
 
+    // Ladda upp en logotyp, visa mallen med den innan den sparas, och spara
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(40, 20, image::Rgb([200, 30, 30])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let ladda_upp = |falt: &'static str, innehall: Vec<u8>| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let mut body = b"--gr\r\nContent-Disposition: form-data; name=\"fil\"; filename=\"l.png\"\r\n\r\n".to_vec();
+            body.extend(innehall);
+            body.extend(b"\r\n--gr--\r\n");
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/companies/{fid}/template/images?falt={falt}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=gr")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status();
+            let svar: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+            (status, svar)
+        }
+    };
+    let (st, _) = ladda_upp("logotyp", b"ingen bild".to_vec()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, svar) = ladda_upp("logotyp", png.into_inner()).await;
+    assert_eq!(st, StatusCode::CREATED, "{svar}");
+    for (slag, vantat) in [("faktura", StatusCode::OK), ("offert", StatusCode::OK), ("kvitto", StatusCode::BAD_REQUEST)] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/companies/{fid}/template/preview/pdf?slag={slag}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "logotyp": svar["fil"] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), vantat, "{slag}");
+        let bytes = axum::body::to_bytes(r.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(bytes.windows(8).any(|b| b == b"/Logotyp"), vantat == StatusCode::OK, "{slag}");
+    }
+    let (st, sparad) = post_cmd(serde_json::json!({ "command": "uppdatera_mall", "payload": { "logotyp": svar["fil"] } })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(sparad["result"]["logotyp"], svar["fil"]);
+
     // 6. Bokför en verifikation -> byte av bokföringsmetod måste nu nekas!
     let (st, _) = post_cmd(serde_json::json!({
         "command": "bokfor_verifikation",

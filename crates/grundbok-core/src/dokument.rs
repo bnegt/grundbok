@@ -222,11 +222,12 @@ async fn numrera(tx: &mut SkrivTx<'_>, ctx: &ForetagCtx, dok: &Dokument, datum: 
         .bind(ctx.id())
         .execute(&mut **tx)
         .await?;
+    let kopia = faktura::uppgifter_nu(tx, &foretag, &kund).await?;
     Ok(sqlx::query_as("UPDATE dokument SET nummer = ?, datum = ?, giltig_till = ?, kopia = ? WHERE id = ? RETURNING *")
         .bind(nummer)
         .bind(text(datum))
         .bind(giltig)
-        .bind(faktura::parternas_uppgifter(&foretag, &kund)?.to_string())
+        .bind(kopia.to_string())
         .bind(dok.id)
         .fetch_one(&mut **tx)
         .await?)

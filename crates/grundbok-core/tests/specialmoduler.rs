@@ -11,6 +11,7 @@ use grundbok_core::planenlig;
 use grundbok_core::reskontra;
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
 use grundbok_core::webhooks;
+use grundbok_core::mall::Utseende;
 use grundbok_core::{Actor, Bolagsform, Db, FileStore, ForetagCtx, Metod, Ore};
 
 async fn setup(form: Bolagsform, metod: Metod) -> (Db, FileStore, tempfile::TempDir, ForetagCtx) {
@@ -307,7 +308,7 @@ async fn reskontra_oversikt_dokument_pdf_ai_och_webhooks() {
             .await
             .unwrap();
     let foretag = foretag::hamta_foretag(&db, ctx.id()).await.unwrap();
-    let pdf_bytes = pdf::faktura_pdf(&foretag, &kund, &utf, &rader).unwrap();
+    let pdf_bytes = pdf::faktura_pdf(&foretag, &kund, &utf, &rader, &Utseende::default()).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
 
     // Reskontra per 2025-06-15 (förfallen 14 dagar -> hink 1) och avstämning mot 1510 = 0 öre skillnad!

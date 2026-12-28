@@ -1471,6 +1471,10 @@ async fn kor(
             json!({ "borttagen": konto })
         }
         Command::UppdateraMall { andring } => {
+            if let Some(store) = store {
+                andring.tillampa(&foretag::hamta_mall(db, ctx.id()).await?)?;
+                crate::mall::kontrollera_filer(store, &andring)?;
+            }
             serde_json::to_value(foretag::uppdatera_mall(db, ctx, &andring).await?)?
         }
     };

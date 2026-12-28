@@ -70,6 +70,16 @@ pub async fn kor(listener: TcpListener, data_dir: &Path, redo: impl FnOnce()) ->
     let (db, store) = start::oppna(data_dir).await?;
     let avslut = Avslut::mojligt();
     let state = start::tillstand(db.clone(), store, data_dir, &start::slumpad_token(), Vec::new(), avslut.clone()).await?;
+    state.plugins.satt_grundbok_url(format!("http://{}", listener.local_addr()?));
+    {
+        let plg = state.plugins.clone();
+        let db_plg = db.clone();
+        let dir_plg = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            plg.starta_aktiva(&db_plg, &dir_plg).await;
+        });
+    }
+    let plugins_avslut = state.plugins.clone();
     let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
     tracing::info!("Grundbok är igång på http://{}", listener.local_addr()?);
     redo();
@@ -80,6 +90,7 @@ pub async fn kor(listener: TcpListener, data_dir: &Path, redo: impl FnOnce()) ->
         // En öppen ström av händelser tar aldrig slut av sig själv
         () = async { avslut.begart().await; tokio::time::sleep(AVSLUTSTID).await } => {}
     }
+    plugins_avslut.stoppa_alla();
     db.pool().close().await;
     tracing::info!("Grundbok är avslutat");
     Ok(())

@@ -66,6 +66,13 @@ impl Sessioner {
         Some((s.anvandare_id, s.losenord.clone()))
     }
 
+    /// Kontrollerar att en webbsession med given hash fortfarande lever (används för pluginbiljetter).
+    pub(crate) fn ar_giltig_hash(&self, nyckel_hash: &str) -> Option<(i64, String)> {
+        let alla = self.0.sessioner.lock().unwrap();
+        let s = alla.get(nyckel_hash).filter(|s| s.senast.elapsed() < GILTIGHET)?;
+        Some((s.anvandare_id, s.losenord.clone()))
+    }
+
     fn avsluta(&self, nyckel: &str) {
         self.0.sessioner.lock().unwrap().remove(&hash_token(nyckel));
     }
@@ -100,6 +107,10 @@ fn sessionsnyckel(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|v| v.split(';'))
         .filter_map(|del| del.trim().split_once('='))
         .find_map(|(namn, varde)| (namn == COOKIE && !varde.is_empty()).then_some(varde))
+}
+
+pub(crate) fn sessionsnyckel_hash(headers: &HeaderMap) -> Option<String> {
+    sessionsnyckel(headers).map(hash_token)
 }
 
 fn cookie(state: &AppState, varde: &str, max_age: u64) -> [(header::HeaderName, String); 1] {
@@ -348,6 +359,7 @@ pub(crate) async fn logga_ut_ep(State(state): State<Arc<AppState>>, headers: Hea
     }
     if let Some(nyckel) = sessionsnyckel(&headers) {
         state.sessioner.avsluta(nyckel);
+        state.plugins.rensa_sessionsbiljetter(&hash_token(nyckel));
     }
     (StatusCode::NO_CONTENT, cookie(&state, "", 0)).into_response()
 }

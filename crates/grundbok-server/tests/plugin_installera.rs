@@ -351,6 +351,7 @@ async fn foretagsadmin_pa_server_nekas_installera_plugin_via_http() {
         sessioner: Default::default(),
         avslut: Avslut::default(),
         aterstallning: Aterstallning::i_katalog(dir.path()),
+        plugins: Default::default(),
     }));
 
     let resp = app

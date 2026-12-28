@@ -52,6 +52,7 @@ impl Prov {
             sessioner: Default::default(),
             avslut: Default::default(),
             aterstallning: Default::default(),
+            plugins: Default::default(),
         }));
         Self { app, db, store, ctx: ForetagCtx::new(f.id, Actor::new(uid, "anna", "test")), _dir: dir }
     }

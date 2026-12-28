@@ -59,6 +59,7 @@ async fn angra_kraver_samma_behorighet_som_kommandot() {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     }));
     let senaste = async || {
         let (id,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM handelse WHERE status = 'ok'").fetch_one(db.pool()).await.unwrap();

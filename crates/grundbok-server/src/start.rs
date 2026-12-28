@@ -106,5 +106,6 @@ pub async fn tillstand(
         sessioner: Default::default(),
         avslut,
         aterstallning: Aterstallning::i_katalog(data_dir),
+        plugins: Default::default(),
     }))
 }

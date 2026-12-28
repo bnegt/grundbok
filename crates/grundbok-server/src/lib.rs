@@ -84,6 +84,8 @@ pub struct AppState {
     pub avslut: start::Avslut,
     /// Hur ett glömt lösenord återställs.
     pub aterstallning: losenord::Aterstallning,
+    /// Processhanterare, tokens och biljetter för installerade plugin (#314).
+    pub plugins: plugin::korning::PluginHanterare,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -450,12 +452,13 @@ async fn local_origin_guard(
     next.run(req).await
 }
 
-/// Vem som anropar: betrodd klient med tjänstetoken, en API-nyckel för ett visst företag, eller en användare
-/// som har loggat in i webbklienten.
+/// Vem som anropar: betrodd klient med tjänstetoken, en API-nyckel för ett visst företag,
+/// en användare som har loggat in i webbklienten, eller ett körande plugin.
 enum Inloggad {
     Tjanst,
     Nyckel { foretag_id: i64, actor: Actor, ratter: Vec<String> },
     Session(Actor),
+    Plugin { namn: String },
 }
 
 async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> {
@@ -472,6 +475,9 @@ async fn inloggad(state: &AppState, headers: &HeaderMap) -> ApiResult<Inloggad> 
     let token_hash = hash_token(auth);
     if token_hash == state.service_token_hash {
         return Ok(Inloggad::Tjanst);
+    }
+    if let Some(namn) = state.plugins.verifiera_token_hash(&token_hash) {
+        return Ok(Inloggad::Plugin { namn });
     }
 
     let row: Option<(i64, i64, String, String, i64, bool)> = sqlx::query_as(
@@ -573,6 +579,148 @@ async fn authenticate(
             krav_ratt(&ratter, kravd_ratt)?;
             Ok(ForetagCtx::new(company_id, actor))
         }
+        Inloggad::Plugin { namn } => {
+            autentisera_plugin(state, headers, company_id, &namn, kravd_ratt).await
+        }
+    }
+}
+
+/// Kontrollerar pluginets aktivering, godkända rättigheter och eventuell biljett (`X-Plugin-Ticket`).
+/// Ett plugin får aldrig rättigheten `admin`, skrivning kräver alltid en giltig biljett, och
+/// effektiv rättighet är snittet av pluginets godkända rättigheter och användarens rättigheter.
+async fn autentisera_plugin(
+    state: &AppState,
+    headers: &HeaderMap,
+    company_id: i64,
+    namn: &str,
+    kravd_ratt: &str,
+) -> ApiResult<ForetagCtx> {
+    if kravd_ratt == "admin" {
+        return Err(Fel::obehorig("Ett plugin får aldrig utföra åtgärder som kräver admin").into());
+    }
+    let aktivt = grundbok_core::modul::hamta_aktivt_plugin(&state.db, company_id, namn)
+        .await?
+        .ok_or_else(|| Fel::obehorig("Pluginet är inte aktiverat för valt företag"))?;
+    let godkanda = aktivt.godkanda_ratter();
+    let data_dir = plugin_data_dir(state);
+    if let Ok(inst) = plugin::installera::hamta_installerat(&data_dir, namn) {
+        if grundbok_core::modul::kraver_nytt_godkannande(&godkanda, &inst.ratter) {
+            return Err(Fel::obehorig(
+                "Pluginet har uppdaterats och begär fler rättigheter som måste godkännas av en administratör",
+            )
+            .into());
+        }
+    }
+    if !godkanda.iter().any(|r| r == kravd_ratt) {
+        return Err(Fel::obehorig(format!("Pluginet saknar godkänd behörighet: {kravd_ratt}")).into());
+    }
+
+    let biljett_raw = headers
+        .get("x-plugin-ticket")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(biljett_str) = biljett_raw else {
+        if kravd_ratt != "las" {
+            return Err(Fel::obehorig("Skrivning från ett plugin kräver en giltig biljett").into());
+        }
+        return Ok(ForetagCtx::new(
+            company_id,
+            Actor::new(0, format!("plugin:{namn}"), format!("plugin:{namn}")),
+        ));
+    };
+
+    let biljett = state
+        .plugins
+        .hamta_biljett(biljett_str)
+        .ok_or_else(|| Fel::obehorig("Ogiltig eller utgången pluginbiljett"))?;
+    if biljett.plugin_namn != namn || biljett.foretag_id != company_id {
+        return Err(Fel::obehorig("Biljetten gäller inte för detta företag eller plugin").into());
+    }
+
+    match &biljett.kalla {
+        plugin::korning::BiljettKalla::Session {
+            sessionsnyckel_hash,
+            losenord_hash,
+        } => {
+            let Some((uid, sess_losen)) = state.sessioner.ar_giltig_hash(sessionsnyckel_hash) else {
+                return Err(Fel::obehorig("Inloggningen har upphört och biljetten gäller inte längre").into());
+            };
+            if uid != biljett.anvandare_id || sess_losen != *losenord_hash {
+                return Err(Fel::obehorig("Inloggningen har upphört och biljetten gäller inte längre").into());
+            }
+            let rad: Option<(String, String)> = sqlx::query_as(
+                "SELECT anvandarnamn, losenord_hash FROM anvandare WHERE id = ? AND aktiv = 1",
+            )
+            .bind(biljett.anvandare_id)
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+            let Some((anvandarnamn, db_hash)) = rad else {
+                return Err(Fel::obehorig("Användaren är inaktiv").into());
+            };
+            if hash_token(&db_hash) != *losenord_hash {
+                return Err(Fel::obehorig("Lösenordet har ändrats och biljetten gäller inte längre").into());
+            }
+            let anv_ratter = webb::ratter(state, company_id, biljett.anvandare_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Användaren är inte längre medlem i företaget"))?;
+            krav_ratt(&anv_ratter, kravd_ratt)?;
+            Ok(ForetagCtx::new(
+                company_id,
+                Actor::new(biljett.anvandare_id, anvandarnamn, format!("plugin:{namn}")),
+            ))
+        }
+        plugin::korning::BiljettKalla::Nyckel { nyckel_hash } => {
+            let rad: Option<(String, String)> = sqlx::query_as(
+                "SELECT u.anvandarnamn, k.ratter FROM api_nyckel k \
+                 JOIN anvandare u ON u.id = k.anvandare_id \
+                 WHERE k.nyckel_hash = ? AND k.aktiv = 1 AND k.foretag_id = ? \
+                   AND k.anvandare_id = ? AND u.aktiv = 1",
+            )
+            .bind(nyckel_hash)
+            .bind(company_id)
+            .bind(biljett.anvandare_id)
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(Fel::Databas)?;
+            let Some((anvandarnamn, nyckel_ratter_json)) = rad else {
+                return Err(Fel::obehorig("API-nyckeln har återkallats och biljetten gäller inte längre").into());
+            };
+            let nyckel_ratter: Vec<String> = serde_json::from_str(&nyckel_ratter_json).unwrap_or_default();
+            krav_ratt(&nyckel_ratter, kravd_ratt)?;
+            let anv_ratter = webb::ratter(state, company_id, biljett.anvandare_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Användaren är inte längre medlem i företaget"))?;
+            krav_ratt(&anv_ratter, kravd_ratt)?;
+            Ok(ForetagCtx::new(
+                company_id,
+                Actor::new(biljett.anvandare_id, anvandarnamn, format!("plugin:{namn}")),
+            ))
+        }
+        plugin::korning::BiljettKalla::Tjanst { .. } => {
+            if biljett.ar_tjanst_utgangen() {
+                return Err(Fel::obehorig("Biljetten har gått ut").into());
+            }
+            let rad: Option<(String,)> =
+                sqlx::query_as("SELECT anvandarnamn FROM anvandare WHERE id = ? AND aktiv = 1")
+                    .bind(biljett.anvandare_id)
+                    .fetch_optional(state.db.pool())
+                    .await
+                    .map_err(Fel::Databas)?;
+            let Some((anvandarnamn,)) = rad else {
+                return Err(Fel::obehorig("Användaren är inaktiv").into());
+            };
+            let anv_ratter = webb::ratter(state, company_id, biljett.anvandare_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Användaren är inte längre medlem i företaget"))?;
+            krav_ratt(&anv_ratter, kravd_ratt)?;
+            Ok(ForetagCtx::new(
+                company_id,
+                Actor::new(biljett.anvandare_id, anvandarnamn, format!("plugin:{namn}")),
+            ))
+        }
     }
 }
 
@@ -645,7 +793,7 @@ async fn skapa_anvandare_ep(
             krav_ratt(&ratter, "admin")?;
             (actor, Some(foretag_id))
         }
-        Inloggad::Session(_) => {
+        Inloggad::Session(_) | Inloggad::Plugin { .. } => {
             return Err(Fel::obehorig("Fler användare skapas med tjänstetoken eller en API-nyckel").into());
         }
     };
@@ -683,6 +831,9 @@ async fn skapa_foretag_ep(
                 return Err(Fel::obehorig("Bara en administratör kan skapa ett nytt företag, och bara åt sig själv").into());
             }
             actor
+        }
+        Inloggad::Plugin { .. } => {
+            return Err(Fel::obehorig("Ett plugin kan inte skapa nya företag").into());
         }
     };
     let svar = foretag::skapa_foretag_som(
@@ -2426,14 +2577,14 @@ async fn krav_skrivbordsadmin(state: &AppState, headers: &HeaderMap) -> ApiResul
     }
     let anv_id = match inloggad(state, headers).await? {
         Inloggad::Session(actor) | Inloggad::Nyckel { actor, .. } => actor.user_id,
-        Inloggad::Tjanst => {
+        Inloggad::Tjanst | Inloggad::Plugin { .. } => {
             return Err(Fel::obehorig("Plugin i skrivbordsprogrammet kräver en inloggad administratör").into());
         }
     };
     let (saknar_admin,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM foretag f \
                         WHERE NOT EXISTS (SELECT 1 FROM medlemskap m \
-                                          WHERE m.foretag_id = f.id AND m.anvandare_id = ? AND m.roll = 'admin'))",
+                                          WHERE m.foretag_id = f.id AND m.anvandare_id = ? AND m.admin = 1))",
     )
     .bind(anv_id)
     .fetch_one(state.db.pool())
@@ -2496,7 +2647,14 @@ async fn uppdatera_plugin_ep(
 ) -> ApiResult<Json<plugin::manifest::InstalleratPlugin>> {
     let data_dir = krav_skrivbordsadmin(&state, &headers).await?;
     let kalla = plugin::installera::GitHubKalla::default();
-    Ok(Json(plugin::installera::uppdatera(&data_dir, &kalla, &namn).await?))
+    let uppdaterat = plugin::installera::uppdatera(&data_dir, &kalla, &namn).await?;
+    let aktiva = grundbok_core::modul::aktiva_pluginnamn(&state.db).await?;
+    if aktiva.iter().any(|n| n == &namn) {
+        // Startar om nya versionen; återgår automatiskt till den gamla med kopierad data om starten misslyckas.
+        let _ = state.plugins.starta(&data_dir, &namn).await;
+    }
+    let aktuellt = plugin::installera::hamta_installerat(&data_dir, &namn).unwrap_or(uppdaterat);
+    Ok(Json(aktuellt))
 }
 
 async fn ta_bort_plugin_ep(
@@ -2506,8 +2664,200 @@ async fn ta_bort_plugin_ep(
     Query(q): Query<PluginTaBortQuery>,
 ) -> ApiResult<StatusCode> {
     let data_dir = krav_skrivbordsadmin(&state, &headers).await?;
+    state.plugins.stoppa(&namn);
     plugin::installera::ta_bort(&data_dir, &namn, q.ta_bort_data)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct ForetagPluginPost {
+    installerat: plugin::manifest::InstalleratPlugin,
+    aktiv: bool,
+    godkanda_ratter: Vec<String>,
+    kraver_nytt_godkannande: bool,
+    nya_ratter: Vec<String>,
+    process: Option<plugin::korning::PluginTillstand>,
+}
+
+#[derive(Serialize)]
+struct PluginSessionSvar {
+    biljett: String,
+    plugin: String,
+    foretag_id: i64,
+}
+
+async fn lista_foretag_plugins_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<Vec<ForetagPluginPost>>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let data_dir = plugin_data_dir(&state);
+    if grundbok_core::demo::ar_demokatalog(&data_dir) {
+        return Ok(Json(Vec::new()));
+    }
+    let installerade = plugin::installera::lista(&data_dir)?;
+    let mut ut = Vec::with_capacity(installerade.len());
+    for inst in installerade {
+        let aktivt = grundbok_core::modul::hamta_aktivt_plugin(&state.db, ctx.id(), &inst.namn).await?;
+        let (aktiv, godkanda_ratter, kraver_nytt, nya_ratter) = match aktivt {
+            Some(m) => {
+                let godk = m.godkanda_ratter();
+                let nya: Vec<String> = inst
+                    .ratter
+                    .iter()
+                    .filter(|r| !godk.iter().any(|g| g == *r))
+                    .cloned()
+                    .collect();
+                let kraver = !nya.is_empty();
+                (true, godk, kraver, nya)
+            }
+            None => (false, Vec::new(), false, Vec::new()),
+        };
+        let process = state.plugins.tillstand(&inst.namn);
+        ut.push(ForetagPluginPost {
+            installerat: inst,
+            aktiv,
+            godkanda_ratter,
+            kraver_nytt_godkannande: kraver_nytt,
+            nya_ratter,
+            process,
+        });
+    }
+    Ok(Json(ut))
+}
+
+async fn aktivera_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, namn)): Path<(i64, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "admin").await?;
+    let data_dir = plugin_data_dir(&state);
+    if grundbok_core::demo::ar_demokatalog(&data_dir) {
+        return Err(Fel::regel("Plugin är avstängda i demoläget").into());
+    }
+    let inst = plugin::installera::hamta_installerat(&data_dir, &namn)?;
+    if !inst.former.is_empty() {
+        let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+        if !inst.former.iter().any(|f| f == &foretag.form) {
+            return Err(Fel::regel(format!(
+                "Pluginet '{}' stöder inte bolagsformen '{}'",
+                inst.titel, foretag.form
+            ))
+            .into());
+        }
+    }
+    let cmd = Command::AktiveraPlugin {
+        namn: inst.namn.clone(),
+        version: inst.version.clone(),
+        titel: inst.titel.clone(),
+        ratter: inst.ratter.clone(),
+    };
+    let (_, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    let process = match state.plugins.starta(&data_dir, &inst.namn).await {
+        Ok(t) => Some(t),
+        Err(_) => state.plugins.tillstand(&inst.namn),
+    };
+    Ok(Json(serde_json::json!({
+        "modul": resp.result,
+        "process": process,
+    })))
+}
+
+async fn stang_av_plugin_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, namn)): Path<(i64, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let cmd = Command::StangAvPlugin { namn: namn.clone() };
+    let (_, resp) = dispatch_command(&state, &headers, company_id, cmd, false).await?;
+    let aktiva = grundbok_core::modul::aktiva_pluginnamn(&state.db).await?;
+    if !aktiva.iter().any(|n| n == &namn) {
+        state.plugins.stoppa(&namn);
+    }
+    Ok(Json(resp.result))
+}
+
+async fn skapa_plugin_session_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, namn)): Path<(i64, String)>,
+) -> ApiResult<Json<PluginSessionSvar>> {
+    let (user_id, kalla) = match inloggad(&state, &headers).await? {
+        Inloggad::Session(actor) => {
+            let ratter = webb::ratter(&state, company_id, actor.user_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Du har inte tillgång till företaget"))?;
+            krav_ratt(&ratter, "las")?;
+            let sess_hash = webb::sessionsnyckel_hash(&headers)
+                .ok_or_else(|| Fel::obehorig("Saknar giltig webbsession"))?;
+            let (_, losen_hash) = state
+                .sessioner
+                .ar_giltig_hash(&sess_hash)
+                .ok_or_else(|| Fel::obehorig("Sessionen har upphört"))?;
+            (
+                actor.user_id,
+                plugin::korning::BiljettKalla::Session {
+                    sessionsnyckel_hash: sess_hash,
+                    losenord_hash: losen_hash,
+                },
+            )
+        }
+        Inloggad::Nyckel { foretag_id, actor, ratter } => {
+            if foretag_id != company_id {
+                return Err(Fel::obehorig("Nyckeln gäller inte för valt företag").into());
+            }
+            krav_ratt(&ratter, "las")?;
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .ok_or_else(|| Fel::obehorig("Saknar Bearer-token"))?;
+            (
+                actor.user_id,
+                plugin::korning::BiljettKalla::Nyckel {
+                    nyckel_hash: hash_token(auth),
+                },
+            )
+        }
+        Inloggad::Tjanst => {
+            let actor = tjanst_actor(&state, &headers, true).await?;
+            let ratter = webb::ratter(&state, company_id, actor.user_id)
+                .await?
+                .ok_or_else(|| Fel::obehorig("Användaren har inte tillgång till företaget"))?;
+            krav_ratt(&ratter, "las")?;
+            (
+                actor.user_id,
+                plugin::korning::BiljettKalla::Tjanst {
+                    skapad: std::time::Instant::now(),
+                },
+            )
+        }
+        Inloggad::Plugin { .. } => {
+            return Err(Fel::obehorig("Ett plugin kan inte skapa egna sessioner").into());
+        }
+    };
+
+    let aktivt = grundbok_core::modul::hamta_aktivt_plugin(&state.db, company_id, &namn)
+        .await?
+        .ok_or_else(|| Fel::saknas(format!("Pluginet '{namn}' är inte aktiverat för företaget")))?;
+    let data_dir = plugin_data_dir(&state);
+    if let Ok(inst) = plugin::installera::hamta_installerat(&data_dir, &namn) {
+        if grundbok_core::modul::kraver_nytt_godkannande(&aktivt.godkanda_ratter(), &inst.ratter) {
+            return Err(Fel::obehorig(
+                "Pluginet har uppdaterats och begär fler rättigheter som måste godkännas av en administratör",
+            )
+            .into());
+        }
+    }
+
+    let biljett = state.plugins.skapa_biljett(&namn, company_id, user_id, kalla);
+    Ok(Json(PluginSessionSvar {
+        biljett,
+        plugin: namn,
+        foretag_id: company_id,
+    }))
 }
 
 #[utoipa::path(post, path = "/api/v1/companies/{company_id}/webhooks", request_body = SkapaWebhookReq, responses((status = 201)))]
@@ -3155,6 +3505,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/plugins/install", post(installera_plugin_ep))
         .route("/api/v1/plugins/{namn}/update", post(uppdatera_plugin_ep))
         .route("/api/v1/plugins/{namn}", delete(ta_bort_plugin_ep))
+        .route("/api/v1/companies/{company_id}/plugins", get(lista_foretag_plugins_ep))
+        .route("/api/v1/companies/{company_id}/plugins/{namn}/activate", post(aktivera_plugin_ep))
+        .route("/api/v1/companies/{company_id}/plugins/{namn}/deactivate", post(stang_av_plugin_ep))
+        .route("/api/v1/companies/{company_id}/plugins/{namn}/session", post(skapa_plugin_session_ep))
         .route("/api/v1/companies/{company_id}/webhooks", post(skapa_webhook_ep))
         .route(
             "/api/v1/companies/{company_id}/modules",

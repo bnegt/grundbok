@@ -18,7 +18,7 @@ const UNDANTAG: &[(&str, &str)] =
     ];
 
 /// Kommandon som går att ångra men inte att göra om, eftersom loggen inte har deras hemligheter.
-const EJ_GORA_OM: &[&str] = &["registrera_webhook", "registrera_extern_modul"];
+const EJ_GORA_OM: &[&str] = &["registrera_webhook", "registrera_extern_modul", "aktivera_plugin"];
 
 struct Miljo {
     db: Db,
@@ -291,6 +291,9 @@ impl Miljo {
             let modul = json!({ "namn": "prov", "version": version, "bas_url": "https://modul.example.se/HEMLIG5" });
             self.kor(&c, "registrera_extern_modul", modul).await;
         }
+        self.kor(&c, "aktivera_plugin", json!({ "namn": "lon", "version": "0.1.0", "titel": "Lön", "ratter": ["las", "skriv"] })).await;
+        grundbok_core::modul::aktivera_plugin(&self.db, &c, "lon", "0.1.0", "Lön", &["las".into(), "skriv".into()]).await.unwrap();
+        self.kor(&c, "stang_av_plugin", json!({ "namn": "lon" })).await;
         self.kor(&c, "valj_ai_leverantor", json!({ "leverantor": "ollama", "modell": "prov" })).await;
         self.kor(&c, "uppdatera_foretag", json!({ "telefon": "000" })).await;
         self.kor(&c, "spara_kontoval", json!({ "konto": 6110, "namn": "Papper" })).await;

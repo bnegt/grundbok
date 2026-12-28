@@ -46,6 +46,7 @@ async fn test_app() -> (axum::Router, i64, String, tempfile::TempDir) {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     });
     (build_router(state), f.id, token, dir)
 }
@@ -241,6 +242,7 @@ async fn app1_bokfor_och_app2_tar_emot_realtidsevent_via_sse() {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     });
     let app = build_router(state);
 
@@ -501,6 +503,7 @@ async fn samtidiga_anrop_med_samma_idempotency_key_bokfor_bara_en_gang() {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     });
     let app = build_router(state);
 
@@ -1005,6 +1008,7 @@ async fn tjanstetoken_kraver_giltigt_och_aktivt_x_actor_id_vid_skrivning() {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     });
     let app = build_router(state);
 
@@ -2576,6 +2580,7 @@ async fn en_sparad_pdf_visas_som_originalet() {
         sessioner: Default::default(),
         avslut: Default::default(),
         aterstallning: Default::default(),
+        plugins: Default::default(),
     }));
     let hamta = |adress: String| {
         let req = Request::builder()

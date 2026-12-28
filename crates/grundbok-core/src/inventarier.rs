@@ -346,17 +346,22 @@ pub async fn bokford_avskrivning(db: &Db, ar_id: i64) -> Result<Ore> {
     bokford_avskrivning_fran(&mut conn, ar_id).await
 }
 
-/// Finns årets avskrivning bokförd? En avskrivning som rättats bort räknas inte.
-pub(crate) async fn avskrivning_ar_bokford(conn: &mut SqliteConnection, ar_id: i64) -> Result<bool> {
-    let (antal,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM verifikation v \
+/// Verifikationen med årets avskrivning. En avskrivning som rättats bort räknas inte.
+pub async fn arets_avskrivning(conn: &mut SqliteConnection, ar_id: i64) -> Result<Option<i64>> {
+    let rad: Option<(i64,)> = sqlx::query_as(
+        "SELECT v.id FROM verifikation v \
          WHERE v.ar_id = ? AND v.kalla = 'avskrivning' \
-           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id)",
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id) \
+         ORDER BY v.id DESC LIMIT 1",
     )
     .bind(ar_id)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(antal > 0)
+    Ok(rad.map(|(id,)| id))
+}
+
+pub(crate) async fn avskrivning_ar_bokford(conn: &mut SqliteConnection, ar_id: i64) -> Result<bool> {
+    Ok(arets_avskrivning(conn, ar_id).await?.is_some())
 }
 
 async fn bokford_avskrivning_fran(conn: &mut SqliteConnection, ar_id: i64) -> Result<Ore> {

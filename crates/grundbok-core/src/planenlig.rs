@@ -52,7 +52,8 @@ pub struct PlanenligBerakning {
     pub utan_anvandningstid: Vec<i64>,
 }
 
-fn manader_i_ar(ar: &Rakenskapsar) -> Result<i32> {
+/// Räkenskapsårets längd i månader.
+pub fn manader_i_ar(ar: &Rakenskapsar) -> Result<i32> {
     let s = ar.start_date()?;
     let e = ar.slut_date()?;
     Ok((e.year() - s.year()) * 12 + (e.month() as i32 - s.month() as i32) + 1)

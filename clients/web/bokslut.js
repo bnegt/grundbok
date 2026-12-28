@@ -7,17 +7,20 @@ const UPPLYSNINGAR = [["u1", "Upplysning U1"], ["u2", "Upplysning U2"], ["u3", "
 // Skatten räknas ur bokföringen och kan inte ändras här
 const BOKFORD_SKATT = "4.3a";
 
-const DELAR = { skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], arsredovisning: ["Årsredovisning", arsredovisning], genomgang: ["Genomgång före årsavslutet", genomgang] };
+const DELAR_AB = { skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], arsredovisning: ["Årsredovisning", arsredovisning], genomgang: ["Genomgång före årsavslutet", genomgang] };
+const DELAR_HB = { ink4: ["Inkomstdeklaration 4", ink4] };
+const DELAR = { ab: DELAR_AB, hb: DELAR_HB, kb: DELAR_HB };
 
 export async function bokslut(sida) {
   const { foretag, fraga, adress, gaTill } = sida;
   const [foretaget, { ar, valt }] = await Promise.all([hamta(`/companies/${foretag.id}`), hamtaAr(foretag, fraga)]);
   if (!valt) return [el("h1", {}, "Bokslut"), el("p", {}, "Inget är bokfört än.")];
-  const del = foretaget.form === "ab" && Object.hasOwn(DELAR, sida.del ?? "") ? sida.del : "";
+  const delar = DELAR[foretaget.form] ?? {};
+  const del = Object.hasOwn(delar, sida.del ?? "") ? sida.del : "";
   const till = (d = "") => `${adress}${d && `/${d}`}?ar=${valt.id}`;
-  const s = { ...sida, foretaget, ar: valt, till, bolag: foretaget.form === "ab", las: (vad) => hamta(`/companies/${foretag.id}/closing/${vad}?ar_id=${valt.id}`),
+  const s = { ...sida, foretaget, ar: valt, till, bolag: foretaget.form === "ab", handelsbolag: foretaget.form in DELAR && foretaget.form !== "ab", las: (vad) => hamta(`/companies/${foretag.id}/closing/${vad}?ar_id=${valt.id}`),
     farAndra: sida.farSkriva && !valt.stangt, igen: () => gaTill(till(del)) };
-  const [rubrik, bygg] = del ? DELAR[del] : ["Bokslut", oversikt];
+  const [rubrik, bygg] = del ? delar[del] : ["Bokslut", oversikt];
   return [
     del && el("p", {}, el("a", { href: till() }, "Bokslut")),
     el("div", { class: "rubrikrad" }, el("h1", {}, rubrik), arsval(ar, valt, (id) => gaTill(`${adress}${del && `/${del}`}?ar=${id}`))),
@@ -36,14 +39,13 @@ async function oversikt(s) {
 
 /* Före årsavslutet */
 
-async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen }) {
+async function oppet({ foretag, foretaget, ar, till, bolag, handelsbolag, las, farSkriva, igen }) {
   const [{ hinder, kan_stangas, varningar = [] }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
   const lank = (sida, text) => el("a", { href: `#/${foretag.id}/${sida}` }, text);
   const utkastVag = bolag ? "k2" : foretaget.form === "enskild" ? "k1" : "hb-arsbokslut";
   const utkast = pdf(foretag, `${utkastVag}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
   return [
-    varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" },
-      el("h2", {}, "Kontrollera själv"), el("ul", {}, varningar.map((v) => el("li", {}, v)))),
+    attKontrollera(varningar),
     ...(bolag ? [
       el("h2", {}, "Förbered"),
       el("dl", {},
@@ -73,9 +75,10 @@ async function oppet({ foretag, foretaget, ar, till, bolag, las, farSkriva, igen
       el("ul", {}, hinder.map((h) => el("li", {}, h))),
       el("p", { class: "knappar" }, lank(`rapporter/moms?ar=${ar.id}`, "Moms"), lank("bank", "Bankrader"), lank(`bank/avstamning?ar=${ar.id}`, "Avstämning"),
         lank("underlag", "Kvitton"), lank(`inventarier?ar=${ar.id}`, "Inventarier"),
-        ["hb", "kb"].includes(foretaget.form) && lank(`foretag/delagare?ar=${ar.id}`, "Delägare")),
+        handelsbolag && lank(`foretag/delagare?ar=${ar.id}`, "Delägare")),
     ]),
     el("p", {}, utkast),
+    handelsbolag && el("p", {}, el("a", { href: till("ink4") }, "Inkomstdeklaration 4, siffrorna så här långt")),
     bolag && el("p", {}, "När året är avslutat visar den här sidan hur du lämnar in årsredovisningen till Bolagsverket."),
   ];
 }
@@ -129,6 +132,10 @@ async function avslutat(s) {
     ...(bolag ? [
       el("h2", {}, "Inkomstdeklaration 2"),
       el("p", {}, el("a", { href: s.till("ink2") }, "Visa blanketten ruta för ruta")),
+    ] : []),
+    ...(s.handelsbolag ? [
+      el("h2", {}, "Inkomstdeklaration 4"),
+      el("p", {}, el("a", { href: s.till("ink4") }, "Visa blanketten ruta för ruta")),
     ] : []),
   ];
 }
@@ -346,9 +353,28 @@ async function arsredovisning({ foretag, ar, las, farSkriva, igen }) {
 
 /* Inkomstdeklaration 2 ruta för ruta */
 
-async function ink2({ foretag, ar, las, farSkriva, till, igen }) {
-  const b = await las("ink2/form");
+/* Deklarationen */
+
+const DEKLARERA = "Det här är ett underlag. Grundbok lämnar inte in något, så för över siffrorna till din deklaration hos Skatteverket.";
+
+/* En del av en blankett. Kontona bakom varje ruta länkar till huvudboken. */
+function blankettabell({ foretag, ar }, rubrik, rader, cell) {
   const konto = (k) => el("a", { href: `#/${foretag.id}/rapporter/huvudbok?ar=${ar.id}&konto=${k}` }, k);
+  return el("div", { class: "rulla" }, el("table", {},
+    el("caption", {}, rubrik),
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Ruta"), el("th", { scope: "col" }, ""), el("th", { scope: "col", class: "tal" }, "Kronor"))),
+    el("tbody", {}, rader.map((r) => el("tr", {},
+      el("th", { scope: "row" }, r.ruta),
+      el("td", {}, r.namn, r.konton?.length > 0 && el("small", {}, el("br"), "Konto ", r.konton.flatMap((k, i) => [i > 0 && ", ", konto(k)]))),
+      el("td", { class: "tal" }, cell(r)))))));
+}
+
+const attKontrollera = (varningar) => varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" },
+  el("h2", {}, "Kontrollera själv"), el("ul", {}, varningar.map((v) => el("li", {}, v))));
+
+async function ink2(s) {
+  const { foretag, ar, las, farSkriva, till, igen } = s;
+  const b = await las("ink2/form");
   // Ett tryckt tecken på blanketten visas framför beloppet, så att det går att jämföra rakt av
   const belopp = (r) => r.kronor === null ? "" : `${r.tecken && `${r.tecken} `}${r.kronor.toLocaleString("sv-SE")}`;
   const cell = (r) => {
@@ -356,13 +382,7 @@ async function ink2({ foretag, ar, las, farSkriva, till, igen }) {
     if (!farSkriva) return r.kronor === null ? "Kontrollera själv" : belopp(r);
     return el("input", { name: r.ruta, inputmode: "numeric", "aria-label": `${r.ruta} ${r.namn}`, value: r.kronor ?? "", placeholder: "Kontrollera själv" });
   };
-  const tabell = (rubrik, rader) => el("div", { class: "rulla" }, el("table", {},
-    el("caption", {}, rubrik),
-    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Ruta"), el("th", { scope: "col" }, ""), el("th", { scope: "col", class: "tal" }, "Kronor"))),
-    el("tbody", {}, rader.map((r) => el("tr", {},
-      el("th", { scope: "row" }, r.ruta),
-      el("td", {}, r.namn, r.konton.length > 0 && el("small", {}, el("br"), "Konto ", r.konton.flatMap((k, i) => [i > 0 && ", ", konto(k)]))),
-      el("td", { class: "tal" }, cell(r)))))));
+  const tabell = (rubrik, rader) => blankettabell(s, rubrik, rader, cell);
   const val = (text, namn, alternativ, valt) => {
     const falt = lista(text, namn, alternativ);
     falt.querySelector("select").value = valt;
@@ -389,9 +409,9 @@ async function ink2({ foretag, ar, las, farSkriva, till, igen }) {
       : el("dl", {}, b.fragor.map((f) => uppgift(f.text, svar(f)))),
   ];
   return [
-    el("p", {}, "Det här är ett underlag. Grundbok lämnar inte in något, så för över siffrorna till din deklaration hos Skatteverket."),
+    el("p", {}, DEKLARERA),
     !ar.stangt && el("p", { class: "obs" }, "Året är inte avslutat än, så siffrorna kan ändras."),
-    b.varningar.length > 0 && el("section", { "aria-label": "Kontrollera själv" }, el("h2", {}, "Kontrollera själv"), el("ul", {}, b.varningar.map((v) => el("li", {}, v)))),
+    attKontrollera(b.varningar),
     ...(farSkriva ? [formular("Spara uppgifterna", blankett, async (data) => {
       const uppgifter = { ovriga_upplysningar: data.has("ovriga_upplysningar") || null, varuinkop: data.get("varuinkop") };
       for (const f of b.fragor) uppgifter[f.id] = data.get(f.id) || null;
@@ -403,6 +423,39 @@ async function ink2({ foretag, ar, las, farSkriva, till, igen }) {
       await utfor(foretag.id, "ab_spara_ink2_uppgifter", { ar_id: ar.id, uppgifter });
       igen();
     })] : blankett),
+  ];
+}
+
+/* Handels- och kommanditbolag. Bolaget deklarerar, men skatten betalas av delägarna. */
+async function ink4(s) {
+  const { foretag, ar, las } = s;
+  const u = await las("ink4");
+  const tal = (n) => n.toLocaleString("sv-SE");
+  const tabell = (rubrik, rader, cell = (r) => tal(r.kronor)) => rader.length > 0 && blankettabell(s, rubrik, rader, cell);
+  const handelsvaror = u.resultat.some((r) => r.ruta === "3.6");
+  return [
+    el("p", {}, DEKLARERA),
+    !ar.stangt && el("p", { class: "obs" }, "Året är inte avslutat än, så siffrorna kan ändras."),
+    attKontrollera(u.varningar),
+    el("h2", {}, "Räkenskapsschema, INK4R"),
+    tabell("Tillgångar", u.tillgangar),
+    tabell("Eget kapital", u.eget_kapital),
+    tabell("Obeskattade reserver, avsättningar och skulder", u.skulder),
+    // Rutorna 3.2, 3.11–3.13 och 3.17 finns både som plus och minus på blanketten
+    tabell("Resultaträkning", u.resultat),
+    handelsvaror && el("p", {}, "Inköp på konto 4000–4799 står på 3.6. Är de råvaror eller förnödenheter hör de till 3.5."),
+    el("h2", {}, "Skattemässiga justeringar, INK4S"),
+    tabell("Det som syns i bokföringen", u.justeringar, (r) => `${r.tecken > 0 ? "+" : "-"} ${tal(r.kronor)}`),
+    el("p", {}, "Lägg själv till det som inte syns i bokföringen, till exempel för sålda fastigheter och värdepapper, uttag av varor, avskrivning på byggnader och andelar i andra handelsbolag. Då ändras också över- eller underskottet och delägarnas belopp."),
+    el("h2", {}, "Delägaruppgifter, INK4DU"),
+    u.delagare.length === 0 ? el("p", {}, "Inga delägare är inlagda. ", el("a", { href: `#/${foretag.id}/foretag/delagare?ar=${ar.id}` }, "Lägg till delägare"))
+      : el("div", { class: "rulla" }, el("table", {},
+        el("caption", {}, "Så fördelas resultatet"),
+        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Delägare"), ["Andel", "Överskott", "Underskott", "Tillskott", "Uttag"].map((t) => el("th", { scope: "col", class: "tal" }, t)))),
+        el("tbody", {}, u.delagare.map((d) => el("tr", {}, el("th", { scope: "row" }, d.namn),
+          [`${d.andel_t}/${d.andel_n}`, tal(Math.max(d.skattemassigt_resultat_kr, 0)), tal(Math.max(-d.skattemassigt_resultat_kr, 0)), tal(d.tillskott_kr), tal(d.uttag_kr)]
+            .map((t) => el("td", { class: "tal" }, t))))))),
+    el("p", {}, "Överskottet beskattas hos delägarna, inte hos bolaget. Varje delägare tar upp sin del i sin egen deklaration."),
   ];
 }
 

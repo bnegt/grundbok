@@ -307,6 +307,132 @@ async fn rader_inlasta_med_kopdag_kanns_igen_vid_granskning_med_bokforingsdag() 
     assert!(!g4.rader[0].finns && g4.rader[0].liknar.is_none(), "månatlig betalning ska inte flaggas som dubblett");
 }
 
+/// Bygger en minimal, giltig .xlsx-fil i minnet för tester.
+fn bygg_test_xlsx(sheet_xml: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        let filer = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Transaktioner" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+    <xf numFmtId="14" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>
+  </cellXfs>
+</styleSheet>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_xml),
+        ];
+        for (namn, innehall) in filer {
+            zip.start_file(namn, opts).unwrap();
+            zip.write_all(innehall.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+#[tokio::test]
+async fn excel_fil_granskas_och_ger_samma_rader_som_csv() {
+    let m = miljo().await;
+    // Swedbank-liknande Excel med metadata ovanför, tom rad, textdatum + Excel-datum (46084 = 2026-03-03) och flyttal
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Clearingnummer: 12345</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Kontonummer: 1234567890</t></is></c></row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>Bokföringsdag</t></is></c>
+      <c r="B4" t="inlineStr"><is><t>Referens</t></is></c>
+      <c r="C4" t="inlineStr"><is><t>Beskrivning</t></is></c>
+      <c r="D4" t="inlineStr"><is><t>Belopp</t></is></c>
+      <c r="E4" t="inlineStr"><is><t>Bokfört saldo</t></is></c>
+    </row>
+    <row r="5">
+      <c r="A5" t="inlineStr"><is><t>2026-03-02</t></is></c>
+      <c r="B5"><v>12345</v></c>
+      <c r="C5" t="inlineStr"><is><t>Överföring via internet</t></is></c>
+      <c r="D5"><v>-500</v></c>
+      <c r="E5"><v>1000</v></c>
+    </row>
+    <row r="6">
+      <c r="A6" s="1"><v>46084</v></c>
+      <c r="B6" t="inlineStr"><is><t>Kaffe</t></is></c>
+      <c r="C6" t="inlineStr"><is><t>Kaffe</t></is></c>
+      <c r="D6"><v>-45.49999999999999</v></c>
+      <c r="E6"><v>954.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let xlsx = bygg_test_xlsx(sheet);
+
+    let g = bankfil::granska_xlsx(&m.db, &m.ctx, 1930, &xlsx, None, None).await.unwrap();
+    let form = g.fil.unwrap();
+    assert_eq!(form.rubrikrad, 4);
+    assert_eq!(g.rader.len(), 2);
+    assert_eq!(g.rader[0].data.datum.to_string(), "2026-03-02");
+    assert_eq!(g.rader[0].data.text, "12345 – Överföring via internet");
+    assert_eq!(g.rader[0].data.ore.raw(), -50_000);
+    assert_eq!(g.rader[0].data.saldo_ore.map(|o| o.raw()), Some(100_000));
+
+    // Excel-datum (46084 = 2026-03-03) och flyttal (-45.49999999999999 -> -4550 öre)
+    assert_eq!(g.rader[1].data.datum.to_string(), "2026-03-03");
+    assert_eq!(g.rader[1].data.text, "Kaffe");
+    assert_eq!(g.rader[1].data.ore.raw(), -4_550);
+    assert_eq!(g.rader[1].data.saldo_ore.map(|o| o.raw()), Some(95_450));
+    assert!(g.varningar.is_empty(), "{:?}", g.varningar);
+
+    // Importera Excel-filen och verifiera att motsvarande CSV ger 0 nya rader (100% dubbletter)
+    let tolkad = bankfil::las_xlsx(&xlsx, form.kolumner.unwrap(), form.rubrikrad).unwrap().valj(None).unwrap();
+    let (_, nya, _) = bank::spara_valda_bankrader(&m.db, &m.store, &m.ctx, "swedbank.xlsx", 1930, &xlsx, &tolkad, false)
+        .await
+        .unwrap();
+    assert_eq!(nya, 2);
+
+    let csv = "Bokföringsdag,Referens,Beskrivning,Belopp,Bokfört saldo\n\
+               2026-03-02,\"12345\",\"Överföring via internet\",-500.00,1000.00\n\
+               2026-03-03,\"Kaffe\",\"Kaffe\",-45.50,954.50\n";
+    let g_csv = m.granska(csv).await;
+    assert!(g_csv.rader.iter().all(|r| r.finns), "CSV från samma export ska inte ge nya rader");
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
     let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None, referens: None };

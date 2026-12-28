@@ -13,6 +13,8 @@ pub mod webb;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+
+use base64::Engine;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2617,10 +2619,19 @@ async fn importera_bank_ep(
     };
     let valda = req.valda.as_deref();
     let mut avgransare = b';';
+    let mut raw_xlsx: Option<Vec<u8>> = None;
     let (markerade, inklistrad) = match req.format.as_str() {
         "csv" => {
             avgransare = avgransaren(&req.delimiter)?;
             (bankfil::las_csv(&req.innehall, avgransare, kolumner, req.rubrikrad).valj(valda)?, false)
+        }
+        "xlsx" => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(req.innehall.trim())
+                .map_err(|_| Fel::regel("Ogiltig base64-data för Excel-fil"))?;
+            let val = bankfil::las_xlsx(&bytes, kolumner, req.rubrikrad)?.valj(valda)?;
+            raw_xlsx = Some(bytes);
+            (val, false)
         }
         "klistrad" if valda.is_some() => (bankfil::las_klistrad(&req.innehall).valj(valda)?, true),
         "klistrad" => {
@@ -2629,7 +2640,7 @@ async fn importera_bank_ep(
         }
         other => {
             return Err(ApiError(Fel::regel(format!(
-                "Okänt bankformat '{other}'. Använd 'csv' eller 'klistrad'."
+                "Okänt bankformat '{other}'. Använd 'csv', 'xlsx' eller 'klistrad'."
             ))));
         }
     };
@@ -2645,28 +2656,34 @@ async fn importera_bank_ep(
 
     let utan_kommando = ctx.clone();
     let ctx = ctx.for_kommando("importera_bank");
+    let raw_bytes: &[u8] = raw_xlsx.as_deref().unwrap_or(req.innehall.as_bytes());
     let svar = grundbok_core::bank::spara_valda_bankrader(
         &state.db,
         &state.store,
         &ctx,
         &req.filnamn,
         req.konto,
-        req.innehall.as_bytes(),
+        raw_bytes,
         &markerade,
         inklistrad,
     )
     .await;
     let (imp_id, nya, dubbletter) = med_logg(&state, Some(ctx.id()), &ctx.actor, "importera_bank", svar).await?;
     if req.spara_kolumner && !inklistrad {
-        let fil = Granskning {
-            innehall: &req.innehall,
-            konto: req.konto,
-            avgransare: Some(avgransare),
-            rubrikrad: Some(req.rubrikrad),
-            kolumner: None,
-        };
         // Raderna är redan sparade, så importen ska inte se ut att ha misslyckats
-        if let Err(e) = bankfil::spara_kolumnval(&state.db, &utan_kommando, &fil, kolumner).await {
+        let spara_res = if let Some(bytes) = raw_xlsx.as_deref() {
+            bankfil::spara_kolumnval_xlsx(&state.db, &utan_kommando, bytes, Some(req.rubrikrad), kolumner).await
+        } else {
+            let fil = Granskning {
+                innehall: &req.innehall,
+                konto: req.konto,
+                avgransare: Some(avgransare),
+                rubrikrad: Some(req.rubrikrad),
+                kolumner: None,
+            };
+            bankfil::spara_kolumnval(&state.db, &utan_kommando, &fil, kolumner).await
+        };
+        if let Err(e) = spara_res {
             tracing::warn!("Kolumnvalet kunde inte sparas: {e}");
         }
     }
@@ -2710,8 +2727,14 @@ async fn granska_bankimport_ep(
             };
             bankfil::granska_csv(&state.db, &ctx, &fil).await?
         }
+        "xlsx" => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(req.innehall.trim())
+                .map_err(|_| Fel::regel("Ogiltig base64-data för Excel-fil"))?;
+            bankfil::granska_xlsx(&state.db, &ctx, req.konto, &bytes, req.rubrikrad, req.kolumner).await?
+        }
         "klistrad" => bankfil::granska_klistrad(&state.db, &ctx, req.konto, &req.innehall).await?,
-        annat => return Err(Fel::regel(format!("Okänt bankformat '{annat}'. Använd 'csv' eller 'klistrad'.")).into()),
+        annat => return Err(Fel::regel(format!("Okänt bankformat '{annat}'. Använd 'csv', 'xlsx' eller 'klistrad'.")).into()),
     };
     Ok(Json(svar))
 }

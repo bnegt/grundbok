@@ -18,6 +18,7 @@ anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart", "macros"] }
 base64 = "0.22"
+calamine = { version = "0.41", features = ["dates"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"

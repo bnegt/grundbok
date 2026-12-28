@@ -1,13 +1,24 @@
 //! Tolkar bankfiler och inklistrad text, och visar hur de blir innan något importeras.
 
+use std::io::Cursor;
+
+use calamine::{Data, Reader, Xlsx};
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
 
 use crate::bank::{klassificera_rader, DubblettStatus, ImporteradRad};
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::types::{Fel, Ore, Result};
+
+/// Högsta tillåtna komprimerade storlek på en uppladdad Excel-fil (.xlsx).
+const MAX_XLSX_BYTES: usize = 10 * 1024 * 1024;
+/// Högsta tillåtna totala uppackade storlek i ett .xlsx-arkiv (skydd mot zip-bomber).
+const MAX_XLSX_UPPACKAD: u64 = 50 * 1024 * 1024;
+/// Högsta tillåtna antal filer inuti ett .xlsx-arkiv.
+const MAX_XLSX_POSTER: usize = 200;
 
 /// Vilken kolumn i en CSV-fil som innehåller vad, räknat från noll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,8 +122,17 @@ fn sla_ihop_text(referens: &str, text: &str) -> String {
 
 /// Tolkar en CSV-fil. Rader till och med `rubrikrad` hoppas över.
 pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) -> Tolkning {
+    las_poster(poster(innehall, avgransare), char::from(avgransare), k, rubrikrad)
+}
+
+/// Tolkar en Excel-fil (.xlsx). Rader till och med `rubrikrad` hoppas över.
+pub fn las_xlsx(data: &[u8], k: Kolumner, rubrikrad: usize) -> Result<Tolkning> {
+    Ok(las_poster(xlsx_poster(data)?, ';', k, rubrikrad))
+}
+
+fn las_poster(alla: Poster, avgransare: char, k: Kolumner, rubrikrad: usize) -> Tolkning {
     let mut ut = Tolkning::default();
-    for (rad, post) in poster(innehall, avgransare).into_iter().filter(|(rad, _)| *rad > rubrikrad) {
+    for (rad, post) in alla.into_iter().filter(|(rad, _)| *rad > rubrikrad) {
         let post = match post {
             Ok(p) => p,
             Err(e) => {
@@ -144,12 +164,96 @@ pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) ->
         match tolkad() {
             Ok(data) => ut.rader.push(LastRad { rad, data }),
             Err(e) => {
-                let text = post.iter().collect::<Vec<_>>().join(char::from(avgransare).to_string().as_str());
+                let sep = avgransare.to_string();
+                let text = post.iter().collect::<Vec<_>>().join(&sep);
                 ut.olasta.push(OlastRad { rad, text, orsak: e.to_string() });
             }
         }
     }
     ut
+}
+
+/// Formaterar en Excel-cell till text med exakta ören för flyttal och `ÅÅÅÅ-MM-DD` för Excel-datum.
+fn excel_cell(cell: &Data) -> String {
+    match cell {
+        Data::Empty | Data::Error(_) => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Int(i) => i.to_string(),
+        Data::Float(f) => {
+            if !f.is_finite() {
+                return String::new();
+            }
+            // Heltal (t.ex. kontonummer, referens, radnummer eller jämna belopp) utan decimaler
+            if (f - f.round()).abs() < 1e-9 && f.abs() < 1e15 {
+                return (f.round() as i64).to_string();
+            }
+            // Belopp med upp till två decimaler avrundas exakt till ören (undviker flyttalsbrus)
+            let ore_f = f * 100.0;
+            if (ore_f - ore_f.round()).abs() < 1e-6 && ore_f.abs() < 1e15 {
+                let ore = ore_f.round() as i64;
+                let tecken = if ore < 0 { "-" } else { "" };
+                let abs = ore.unsigned_abs();
+                return format!("{tecken}{}.{:02}", abs / 100, abs % 100);
+            }
+            format!("{f}")
+        }
+        Data::DateTime(dt) => dt
+            .as_datetime()
+            .map(|d| d.date().format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
+        Data::DateTimeIso(s) => s.get(..10).unwrap_or(s).trim().to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DurationIso(s) => s.trim().to_string(),
+    }
+}
+
+/// Validerar att en `.xlsx`-fil inte är en zip-bomb och läser ut första bladets icke-tomma rader som [`Poster`].
+fn xlsx_poster(data: &[u8]) -> Result<Poster> {
+    if data.len() > MAX_XLSX_BYTES {
+        return Err(Fel::regel("Excel-filen är för stor (högst 10 MB)"));
+    }
+    let mut arkiv = ZipArchive::new(Cursor::new(data))
+        .map_err(|_| Fel::regel("Filen är inte en giltig Excel-fil (.xlsx)"))?;
+    if arkiv.len() > MAX_XLSX_POSTER {
+        return Err(Fel::regel("Excel-filen innehåller för många delar och kan inte läsas in"));
+    }
+    let mut total_uppackad: u64 = 0;
+    let mut har_workbook = false;
+    for i in 0..arkiv.len() {
+        let fil = arkiv
+            .by_index_raw(i)
+            .map_err(|_| Fel::regel("Filen är inte en giltig Excel-fil (.xlsx)"))?;
+        if fil.name() == "xl/workbook.xml" {
+            har_workbook = true;
+        }
+        total_uppackad = total_uppackad
+            .checked_add(fil.size())
+            .ok_or_else(|| Fel::regel("Excel-filen är för stor när den packas upp"))?;
+        if total_uppackad > MAX_XLSX_UPPACKAD {
+            return Err(Fel::regel("Excel-filen är för stor när den packas upp (högst 50 MB)"));
+        }
+    }
+    if !har_workbook {
+        return Err(Fel::regel("Filen är inte en giltig Excel-fil (.xlsx)"));
+    }
+
+    let mut bok: Xlsx<_> = Xlsx::new(Cursor::new(data))
+        .map_err(|_| Fel::regel("Excel-filen kunde inte öppnas"))?;
+    let blad = bok
+        .worksheet_range_at(0)
+        .ok_or_else(|| Fel::regel("Excel-filen saknar kalkylblad"))?
+        .map_err(|_| Fel::regel("Kalkylbladet i Excel-filen kunde inte läsas"))?;
+
+    let start_rad = blad.start().map_or(0, |(r, _)| r as usize);
+    let mut ut = Vec::new();
+    for (idx, rad) in blad.rows().enumerate() {
+        let celler: Vec<String> = rad.iter().map(excel_cell).collect();
+        if celler.iter().all(|c| c.is_empty()) {
+            continue;
+        }
+        ut.push((start_rad + idx + 1, Ok(csv::StringRecord::from(celler))));
+    }
+    Ok(ut)
 }
 
 /// Känner igen kolumnrubriker som följer med när man kopierar en tabell från internetbanken
@@ -468,11 +572,9 @@ fn mallnyckel(rubriker: &[String]) -> Option<String> {
     (bokstaver && !nyckel.chars().any(|c| c.is_ascii_digit())).then_some(nyckel)
 }
 
-fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
-    let avgransare = g.avgransare.unwrap_or_else(|| gissa_avgransare(g.innehall));
-    let alla = poster(g.innehall, avgransare);
+fn formen_fran_poster(alla: Poster, avgransare: char, vald_rubrikrad: Option<usize>) -> (Filform, Poster) {
     let forsta = alla.iter().position(|(_, p)| p.as_ref().is_ok_and(ar_datarad));
-    let rubrikrad = match (g.rubrikrad, forsta) {
+    let rubrikrad = match (vald_rubrikrad, forsta) {
         (Some(r), _) => r,
         // Det som står direkt före den första affärshändelsen
         (None, Some(i)) if i > 0 => alla[i - 1].0,
@@ -487,15 +589,46 @@ fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
         .map(falt)
         .unwrap_or_default();
     let prov = alla.iter().filter(|(rad, _)| *rad > rubrikrad).filter_map(|(_, p)| p.as_ref().ok()).take(5).map(falt).collect();
-    let form = Filform { avgransare: char::from(avgransare), rubrikrad, rubriker, prov, kolumner: None, kalla: "saknas".into() };
+    let form = Filform { avgransare, rubrikrad, rubriker, prov, kolumner: None, kalla: "saknas".into() };
+    (form, alla)
+}
+
+fn formen(g: &Granskning<'_>) -> Result<(u8, Filform, Poster)> {
+    let avgransare = g.avgransare.unwrap_or_else(|| gissa_avgransare(g.innehall));
+    let (form, alla) = formen_fran_poster(poster(g.innehall, avgransare), char::from(avgransare), g.rubrikrad);
     Ok((avgransare, form, alla))
 }
 
 /// Läser en CSV-fil och visar hur den skulle importeras. Sparar inget.
 pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Result<Forhandsgranskning> {
-    let (avgransare, mut form, alla) = formen(g)?;
+    let (avgransare, form, alla) = formen(g)?;
+    granska_poster(db, ctx, g.konto, form, alla, char::from(avgransare), g.kolumner).await
+}
+
+/// Läser en Excel-fil (.xlsx) och visar hur den skulle importeras. Sparar inget.
+pub async fn granska_xlsx(
+    db: &Db,
+    ctx: &ForetagCtx,
+    konto: u16,
+    data: &[u8],
+    rubrikrad: Option<usize>,
+    kolumner: Option<Kolumner>,
+) -> Result<Forhandsgranskning> {
+    let (form, alla) = formen_fran_poster(xlsx_poster(data)?, ';', rubrikrad);
+    granska_poster(db, ctx, konto, form, alla, ';', kolumner).await
+}
+
+async fn granska_poster(
+    db: &Db,
+    ctx: &ForetagCtx,
+    konto: u16,
+    mut form: Filform,
+    alla: Poster,
+    avgransare: char,
+    valda_kolumner: Option<Kolumner>,
+) -> Result<Forhandsgranskning> {
     let sparade = match mallnyckel(&form.rubriker) {
-        Some(nyckel) if g.kolumner.is_none() => {
+        Some(nyckel) if valda_kolumner.is_none() => {
             let rad: Option<(String,)> = sqlx::query_as("SELECT kolumner FROM bankmall WHERE rubriker = ?")
                 .bind(nyckel)
                 .fetch_optional(db.pool())
@@ -504,8 +637,8 @@ pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Resul
         }
         _ => None,
     };
-    let (kolumner, kalla) = if g.kolumner.is_some() {
-        (g.kolumner, "valda")
+    let (kolumner, kalla) = if valda_kolumner.is_some() {
+        (valda_kolumner, "valda")
     } else if sparade.is_some() {
         (sparade, "sparade")
     } else {
@@ -520,8 +653,8 @@ pub async fn granska_csv(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>) -> Resul
     };
     form.kolumner = kolumner;
     form.kalla = kalla.into();
-    let tolkning = kolumner.map(|k| las_csv(g.innehall, avgransare, k, form.rubrikrad)).unwrap_or_default();
-    granskat(db, ctx, g.konto, Some(form), tolkning).await
+    let tolkning = kolumner.map(|k| las_poster(alla, avgransare, k, form.rubrikrad)).unwrap_or_default();
+    granskat(db, ctx, konto, Some(form), tolkning).await
 }
 
 /// Läser inklistrad text och visar hur den skulle importeras. Sparar inget.
@@ -554,7 +687,23 @@ async fn granskat(db: &Db, ctx: &ForetagCtx, konto: u16, fil: Option<Filform>, t
 /// Sparar kolumnvalet, så att nästa fil med samma rubriker känns igen. Gör inget om filen saknar rubriker.
 pub async fn spara_kolumnval(db: &Db, ctx: &ForetagCtx, g: &Granskning<'_>, kolumner: Kolumner) -> Result<()> {
     let (_, form, _) = formen(g)?;
-    let Some(nyckel) = mallnyckel(&form.rubriker) else { return Ok(()) };
+    spara_kolumnval_rubriker(db, ctx, &form.rubriker, kolumner).await
+}
+
+/// Sparar kolumnvalet för en Excel-fil (.xlsx).
+pub async fn spara_kolumnval_xlsx(
+    db: &Db,
+    ctx: &ForetagCtx,
+    data: &[u8],
+    rubrikrad: Option<usize>,
+    kolumner: Kolumner,
+) -> Result<()> {
+    let (form, _) = formen_fran_poster(xlsx_poster(data)?, ';', rubrikrad);
+    spara_kolumnval_rubriker(db, ctx, &form.rubriker, kolumner).await
+}
+
+async fn spara_kolumnval_rubriker(db: &Db, ctx: &ForetagCtx, rubriker: &[String], kolumner: Kolumner) -> Result<()> {
+    let Some(nyckel) = mallnyckel(rubriker) else { return Ok(()) };
     let json = serde_json::to_string(&kolumner)?;
     let mut tx = db.begin_handelse(ctx, "spara_kolumnval").await?;
     let andrat = sqlx::query(

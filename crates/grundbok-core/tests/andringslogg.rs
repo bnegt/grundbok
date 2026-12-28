@@ -182,6 +182,7 @@ impl Miljo {
         let rad = json!([{ "beskrivning": "Arbete", "antal_tusendelar": 1000, "enhet": "st", "apris_ore": 100_000, "momssats": 25 }]);
         let kund = self.kor(&c, "skapa_kund", json!({ "namn": "Ny kund", "adress": "Vägen 1", "ort": "Orten" })).await["id"].clone();
         self.kor(&c, "uppdatera_kund", json!({ "kund_id": kund, "ort": "Annan ort" })).await;
+        self.kor(&c, "importera_kunder", json!({ "kunder": [{ "namn": "Importerad" }, { "kund_id": kund, "epost": "k@example.se" }] })).await;
         let mut fakturor = Vec::new();
         for _ in 0..4 {
             let f = self.kor(&c, "skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rad })).await["id"].clone();

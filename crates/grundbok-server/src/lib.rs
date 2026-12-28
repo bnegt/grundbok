@@ -54,6 +54,7 @@ use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRappo
 use grundbok_core::reskontra;
 use grundbok_core::sie;
 use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
+use grundbok_core::kundfil;
 use grundbok_core::underlag;
 use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,8 @@ fn default_version() -> String {
         reskontra_avstamning_ep,
         lista_kunder_ep,
         hamta_kund_ep,
+        exportera_kunder_ep,
+        granska_kundimport_ep,
         lista_fakturor_ep,
         hamta_faktura_ep,
         faktura_pdf_ep,
@@ -1711,6 +1714,43 @@ async fn lista_kunder_ep(
     Ok(Json(rows))
 }
 
+/// Kundregistret som CSV-fil.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers/export", responses((status = 200)))]
+async fn exportera_kunder_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let csv = kundfil::exportera(&state.db, ctx.id()).await?;
+    let huvuden = [
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+        (header::CONTENT_DISPOSITION, "attachment; filename=\"kunder.csv\""),
+    ];
+    Ok((huvuden, csv).into_response())
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct KundGranskaReq {
+    /// CSV-filens text. Den första raden ska vara rubriker.
+    pub innehall: String,
+    /// Fältets namn och kolumnens nummer från noll. Gissas från rubrikerna om det utelämnas.
+    #[serde(default)]
+    pub kolumner: Option<std::collections::BTreeMap<String, usize>>,
+}
+
+/// Visar hur en CSV-fil med kunder skulle importeras. Sparar inget. Importera med kommandot `importera_kunder`.
+#[utoipa::path(post, path = "/api/v1/companies/{company_id}/customers/import/preview", request_body = KundGranskaReq, responses((status = 200)))]
+async fn granska_kundimport_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<KundGranskaReq>,
+) -> ApiResult<Json<kundfil::Kundgranskning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    Ok(Json(kundfil::granska(&state.db, ctx.id(), &req.innehall, req.kolumner).await?))
+}
+
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/customers/{customer_id}", responses((status = 200), (status = 404)))]
 async fn hamta_kund_ep(
     State(state): State<Arc<AppState>>,
@@ -2688,6 +2728,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(godkann_forslag_ep),
         )
         .route("/api/v1/companies/{company_id}/customers", get(lista_kunder_ep))
+        .route("/api/v1/companies/{company_id}/customers/export", get(exportera_kunder_ep))
+        .route("/api/v1/companies/{company_id}/customers/import/preview", post(granska_kundimport_ep))
         .route("/api/v1/companies/{company_id}/customers/{customer_id}", get(hamta_kund_ep))
         .route("/api/v1/companies/{company_id}/invoices", get(lista_fakturor_ep))
         .route("/api/v1/companies/{company_id}/invoices/{invoice_id}", get(hamta_faktura_ep))

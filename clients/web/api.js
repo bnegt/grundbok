@@ -43,6 +43,16 @@ export async function forhandsvisaMall(foretagId, slag, andring) {
   return svar.blob();
 }
 
+/** Skickar uppgifter och sparar svaret som en fil på datorn. */
+export async function laddaNer(adress, innehall, filnamn) {
+  const url = URL.createObjectURL(await (await skickaRatt("POST", adress, innehall)).blob());
+  const lank = document.createElement("a");
+  lank.href = url;
+  lank.download = filnamn;
+  lank.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 export const hamta = (adress) => anropa("GET", adress);
 export const skicka = (adress, innehall) => anropa("POST", adress, innehall);
 export const andra = (adress, innehall) => anropa("PUT", adress, innehall);

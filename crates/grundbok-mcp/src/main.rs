@@ -25,51 +25,29 @@ struct Cli {
 async fn call_tool(cli: &Cli, client: &reqwest::Client, name: &str, args: &Value) -> Result<Value> {
     let base = cli.url.trim_end_matches('/');
     let cid = cli.company_id;
-    let resp = match name {
-        "visa_foretag" => {
-            client
-                .get(format!("{base}/api/v1/companies/{cid}"))
-                .bearer_auth(&cli.token)
-                .send()
-                .await?
-                .json::<Value>()
-                .await?
-        }
-        "lista_verifikationer" => {
-            client
-                .get(format!("{base}/api/v1/companies/{cid}/vouchers"))
-                .bearer_auth(&cli.token)
-                .send()
-                .await?
-                .json::<Value>()
-                .await?
-        }
-        "visa_resultatrapport" => {
-            client
-                .get(format!("{base}/api/v1/companies/{cid}/reports/income-statement"))
-                .bearer_auth(&cli.token)
-                .send()
-                .await?
-                .json::<Value>()
-                .await?
-        }
-        "foresla_verifikation" => {
-            let mut anrop = client
-                .post(format!("{base}/api/v1/companies/{cid}/proposals"))
-                .bearer_auth(&cli.token);
-            if let Some(id) = cli.actor_id {
-                anrop = anrop.header("X-Actor-Id", id);
-            }
-            anrop
-                .json(args)
-                .send()
-                .await?
-                .json::<Value>()
-                .await?
-        }
-        other => json!({ "fel": format!("Okänt verktyg: {other}") }),
+    let las = match name {
+        "visa_foretag" => Some(""),
+        "lista_verifikationer" => Some("/vouchers"),
+        "visa_resultatrapport" => Some("/reports/income-statement"),
+        "lista_kvitton" => Some("/receipts"),
+        "visa_bankforslag" => Some("/bank/suggestions"),
+        "visa_forslag" => Some("/proposals?status=vantar"),
+        _ => None,
     };
-    Ok(resp)
+    if let Some(del) = las {
+        let anrop = client.get(format!("{base}/api/v1/companies/{cid}{del}")).bearer_auth(&cli.token);
+        return Ok(anrop.send().await?.json().await?);
+    }
+    let (del, kropp) = match name {
+        "foresla_verifikation" => ("proposals", args.clone()),
+        "foresla_bokforing" | "ta_tillbaka_forslag" => ("commands", json!({ "command": name, "payload": args })),
+        other => return Ok(json!({ "fel": format!("Okänt verktyg: {other}") })),
+    };
+    let mut anrop = client.post(format!("{base}/api/v1/companies/{cid}/{del}")).bearer_auth(&cli.token);
+    if let Some(id) = cli.actor_id {
+        anrop = anrop.header("X-Actor-Id", id);
+    }
+    Ok(anrop.json(&kropp).send().await?.json().await?)
 }
 
 #[tokio::main]
@@ -104,6 +82,32 @@ async fn main() -> Result<()> {
                     { "name": "visa_foretag", "description": "Visa företagsuppgifter", "inputSchema": { "type": "object", "properties": {} } },
                     { "name": "lista_verifikationer", "description": "Lista verifikationer", "inputSchema": { "type": "object", "properties": {} } },
                     { "name": "visa_resultatrapport", "description": "Visa resultaträkning", "inputSchema": { "type": "object", "properties": {} } },
+                    { "name": "lista_kvitton", "description": "Lista kvitton och leverantörsfakturor", "inputSchema": { "type": "object", "properties": {} } },
+                    { "name": "visa_bankforslag", "description": "Obokförda bankrader med förslag på vad de är", "inputSchema": { "type": "object", "properties": {} } },
+                    { "name": "visa_forslag", "description": "Förslag som väntar på en person", "inputSchema": { "type": "object", "properties": {} } },
+                    {
+                        "name": "foresla_bokforing",
+                        "description": "Föreslå hur ett kvitto, en bankrad eller en rättelse ska bokföras. Inget bokförs förrän en person godkänner. \
+kommando är {command, payload}, där command är bokfor_underlag, spara_underlag_uppgifter, komplettera_kvitto, bokfor_bankrad, koppla_bankrad, \
+betala_kundfaktura, betala_leverantorsfaktura, ratta_verifikation eller bokfor_verifikation. Belopp anges i ören.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["motivering", "kommando"],
+                            "properties": {
+                                "motivering": { "type": "string" },
+                                "kommando": {
+                                    "type": "object",
+                                    "required": ["command", "payload"],
+                                    "properties": { "command": { "type": "string" }, "payload": { "type": "object" } }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "ta_tillbaka_forslag",
+                        "description": "Ta tillbaka ett eget förslag som väntar",
+                        "inputSchema": { "type": "object", "required": ["forslag_id"], "properties": { "forslag_id": { "type": "integer" } } }
+                    },
                     {
                         "name": "foresla_verifikation",
                         "description": "Lämna ett bokföringsförslag som en person kan granska och godkänna",

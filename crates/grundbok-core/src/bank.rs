@@ -279,7 +279,22 @@ pub async fn bokfor_bankrad(
 ) -> Result<VerifikationMedRader> {
     let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_handelse(ctx, "bokfor_bankrad").await?;
+    let ut = bokfor_bankrad_tx(&mut tx, &konton, ctx, bankrad_id, motkonto, text, motpart).await?;
+    tx.commit().await?;
+    Ok(ut)
+}
 
+/// Som [`bokfor_bankrad`], i en pågående transaktion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bokfor_bankrad_tx(
+    tx: &mut crate::db::SkrivTx<'_>,
+    konton: &std::collections::BTreeMap<u16, crate::foretag::Konto>,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+    motkonto: u16,
+    text: Option<&str>,
+    motpart: &str,
+) -> Result<VerifikationMedRader> {
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t \
          JOIN bankimport i ON i.id = t.imp_id \
@@ -287,12 +302,12 @@ pub async fn bokfor_bankrad(
     )
     .bind(bankrad_id)
     .bind(ctx.id())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
     let (bankkonto_id,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
         .bind(rad.imp_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     if rad.status != "ny" {
@@ -301,8 +316,8 @@ pub async fn bokfor_bankrad(
     let datum = NaiveDate::parse_from_str(&rad.datum, "%Y-%m-%d")
         .map_err(|_| Fel::regel("Ogiltigt bankdatum"))?;
     let ver = tjanst::bokfor_tx(
-        &mut tx,
-        &konton,
+        tx,
+        konton,
         ctx,
         &NyVerifikation {
             datum,
@@ -329,10 +344,9 @@ pub async fn bokfor_bankrad(
     sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")
         .bind(ver.verifikation.id)
         .bind(rad.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-    tx.commit().await?;
     Ok(ver)
 }
 
@@ -345,12 +359,24 @@ pub async fn koppla_bankrad(
     verifikation_id: i64,
 ) -> Result<Banktransaktion> {
     let mut tx = db.begin_handelse(ctx, "koppla_bankrad").await?;
+    let ut = koppla_bankrad_tx(&mut tx, ctx, bankrad_id, verifikation_id).await?;
+    tx.commit().await?;
+    Ok(ut)
+}
+
+/// Som [`koppla_bankrad`], i en pågående transaktion.
+pub(crate) async fn koppla_bankrad_tx(
+    tx: &mut crate::db::SkrivTx<'_>,
+    ctx: &ForetagCtx,
+    bankrad_id: i64,
+    verifikation_id: i64,
+) -> Result<Banktransaktion> {
     let rad: Banktransaktion = sqlx::query_as(
         "SELECT t.* FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id WHERE t.id = ? AND i.foretag_id = ?",
     )
     .bind(bankrad_id)
     .bind(ctx.id())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| Fel::saknas("Bankraden finns inte"))?;
     if rad.status != "ny" {
@@ -358,7 +384,7 @@ pub async fn koppla_bankrad(
     }
     let (konto,): (i64,) = sqlx::query_as("SELECT konto_id FROM bankimport WHERE id = ?")
         .bind(rad.imp_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let (rattad,): (bool,) = sqlx::query_as(
         "SELECT v.rattar_id IS NOT NULL OR EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id) \
@@ -366,7 +392,7 @@ pub async fn koppla_bankrad(
     )
     .bind(verifikation_id)
     .bind(ctx.id())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
     if rattad {
@@ -376,7 +402,7 @@ pub async fn koppla_bankrad(
         sqlx::query_as("SELECT COALESCE(SUM(ore), 0) FROM verifikationrad WHERE verifikation_id = ? AND konto_id = ?")
             .bind(verifikation_id)
             .bind(konto)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     if pa_kontot != rad.ore {
         return Err(Fel::regel(format!(
@@ -391,7 +417,7 @@ pub async fn koppla_bankrad(
     )
     .bind(verifikation_id)
     .bind(konto)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if upptagen {
         return Err(Fel::konflikt("Verifikationen hör redan till en annan bankrad"));
@@ -400,9 +426,8 @@ pub async fn koppla_bankrad(
         sqlx::query_as("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ? RETURNING *")
             .bind(verifikation_id)
             .bind(rad.id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-    tx.commit().await?;
     Ok(uppd)
 }
 

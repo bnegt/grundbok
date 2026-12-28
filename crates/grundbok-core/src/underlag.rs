@@ -443,7 +443,7 @@ async fn forbered(
     })
 }
 
-async fn hamta_underlag(conn: &mut sqlx::SqliteConnection, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
+pub(crate) async fn hamta_underlag(conn: &mut sqlx::SqliteConnection, ctx: &ForetagCtx, id: i64) -> Result<Underlag> {
     sqlx::query_as("SELECT * FROM underlag WHERE id = ? AND foretag_id = ?")
         .bind(id)
         .bind(ctx.id())
@@ -490,24 +490,37 @@ pub async fn bokfor_kvitto(
     underlag_id: i64,
     k: &KvittoBokforing,
 ) -> Result<VerifikationMedRader> {
-    let konton = alla_konton(db, ctx.id()).await?;
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_handelse(ctx, "bokfor_underlag").await?;
-    let u = hamta_underlag(&mut tx, ctx, underlag_id).await?;
-    let f = forbered(&mut tx, &konton, ctx, &u, k).await?;
-    kontrollera_ej_kopplat(&mut tx, u.id).await?;
-    let ver = tjanst::bokfor_tx(&mut tx, &konton, ctx, &f.ver).await?;
-    koppla_tx(&mut tx, ctx, ver.verifikation.id, u.id).await?;
+    let ut = bokfor_kvitto_tx(&mut tx, &konton, ctx, underlag_id, k).await?;
+    tx.commit().await?;
+    Ok(ut)
+}
+
+/// Som [`bokfor_kvitto`], i en pågående transaktion.
+pub(crate) async fn bokfor_kvitto_tx(
+    tx: &mut crate::db::SkrivTx<'_>,
+    konton: &std::collections::BTreeMap<u16, crate::foretag::Konto>,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    k: &KvittoBokforing,
+) -> Result<VerifikationMedRader> {
+    let u = hamta_underlag(tx, ctx, underlag_id).await?;
+    let f = forbered(tx, konton, ctx, &u, k).await?;
+    kontrollera_ej_kopplat(tx, u.id).await?;
+    let ver = tjanst::bokfor_tx(tx, konton, ctx, &f.ver).await?;
+    koppla_tx(tx, ctx, ver.verifikation.id, u.id).await?;
 
     if let Some(bankrad_id) = k.bankrad_id {
         sqlx::query("UPDATE banktransaktion SET status = 'bokford', verifikation_id = ? WHERE id = ?")
             .bind(ver.verifikation.id)
             .bind(bankrad_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     let datum = k.datum.format("%Y-%m-%d").to_string();
     if let Some(person) = &f.utlagg_av {
-        registrera_utlagg_tx(&mut tx, ctx, ver.verifikation.id, person, -k.total_ore).await?;
+        registrera_utlagg_tx(tx, ctx, ver.verifikation.id, person, -k.total_ore).await?;
     }
     sqlx::query(
         // Kvittots eget datum behålls när det bokförs på bankradens datum
@@ -526,10 +539,9 @@ pub async fn bokfor_kvitto(
     .bind(f.delagare_id)
     .bind(f.utlagg_av.as_ref().map(|p| p.0))
     .bind(u.id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    crate::betalning::uppdatera_betalstatus_tx(&mut tx, ctx.id(), u.id).await?;
-    tx.commit().await?;
+    crate::betalning::uppdatera_betalstatus_tx(tx, ctx.id(), u.id).await?;
     Ok(ver)
 }
 
@@ -708,12 +720,25 @@ pub async fn spara_uppgifter(
     underlag_id: i64,
     nya: &UnderlagUppgifter,
 ) -> Result<Underlag> {
-    let konton = alla_konton(db, ctx.id()).await?;
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
     let mut tx = db.begin_handelse(ctx, "spara_underlag_uppgifter").await?;
-    let gammalt = hamta_obokfort(&mut tx, ctx, underlag_id).await?;
+    let ut = spara_uppgifter_tx(&mut tx, &konton, ctx, underlag_id, nya).await?;
+    tx.commit().await?;
+    Ok(ut)
+}
+
+/// Som [`spara_uppgifter`], i en pågående transaktion.
+pub(crate) async fn spara_uppgifter_tx(
+    tx: &mut crate::db::SkrivTx<'_>,
+    konton: &std::collections::BTreeMap<u16, crate::foretag::Konto>,
+    ctx: &ForetagCtx,
+    underlag_id: i64,
+    nya: &UnderlagUppgifter,
+) -> Result<Underlag> {
+    let gammalt = hamta_obokfort(tx, ctx, underlag_id).await?;
     let foretag: Foretag = sqlx::query_as("SELECT * FROM foretag WHERE id = ?")
         .bind(ctx.id())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     let mut u = gammalt.clone();
@@ -767,7 +792,7 @@ pub async fn spara_uppgifter(
         }
         let total = u.total_ore.ok_or_else(|| Fel::regel("Ange kvittots belopp tillsammans med konteringen"))?;
         let rader: Vec<NyRad> = egna.into_iter().map(|(konto, ore)| NyRad { konto, ore: Ore(ore) }).collect();
-        validera_egna_rader(&konton, foretag.bolagsform(), &rader, Ore(total))?;
+        validera_egna_rader(konton, foretag.bolagsform(), &rader, Ore(total))?;
     }
     if u.moms_ore != 0 && !foretag.momsregistrerad {
         return Err(Fel::regel("Företaget är inte momsregistrerat och kan inte dra av moms"));
@@ -791,7 +816,7 @@ pub async fn spara_uppgifter(
     }
     u.status = if obetald { "obetald" } else { "klar" }.to_string();
 
-    avbryt_avlasning(&mut tx, u.id).await?;
+    avbryt_avlasning(tx, u.id).await?;
     // Varningarna gällde de avlästa uppgifterna, som en person nu har gått igenom
     sqlx::query(
         "UPDATE underlag SET status = ?, leverantor = ?, datum = ?, forfallodatum = ?, total_ore = ?, moms_ore = ?, \
@@ -808,10 +833,9 @@ pub async fn spara_uppgifter(
     .bind(&u.omvand)
     .bind(&u.egna_rader)
     .bind(u.id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     u.varningar = "[]".to_string();
-    tx.commit().await?;
     Ok(u)
 }
 
@@ -895,7 +919,7 @@ pub async fn provkor_komplettera(
         .transpose()
 }
 
-async fn komplettera_tx(
+pub(crate) async fn komplettera_tx(
     tx: &mut SkrivTx<'_>,
     konton: &BTreeMap<u16, crate::foretag::Konto>,
     ctx: &ForetagCtx,

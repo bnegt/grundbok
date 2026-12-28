@@ -768,7 +768,7 @@ impl Command {
             CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avyttringen är redan vänd i bokföringen. Registrera den igen i stället."), beskrivning: "Ångra en registrerad försäljning eller utrangering" },
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
             CommandSpec { command: "bokfor_avskrivning_planenlig", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför planenlig avskrivning + överavskrivning (HB/KB/AB)" },
-            CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett avslutat räkenskapsår kan inte öppnas igen."), beskrivning: "Avsluta och stäng räkenskapsår" },
+            CommandSpec { command: "arsavslut", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Ett avslutat räkenskapsår kan inte öppnas igen."), beskrivning: "Avsluta och stäng räkenskapsår" },
             CommandSpec { command: "uppratta_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Årsbokslutet är räkenskapsinformation och måste bevaras."), beskrivning: "Upprätta och spara årsbokslut/årsredovisning för ett stängt år (med PDF, SHA-256 och ev. U1–U4)" },
             CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett undertecknat årsbokslut är låst."), beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
             CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Systemdokumentationen måste bevaras. Spara en ny version i stället."), beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
@@ -782,15 +782,15 @@ impl Command {
             CommandSpec { command: "ta_tillbaka_forslag", kravd_ratt: "forslag", stoder_dry_run: false, angra: Angra::Nej("Lämna ett nytt förslag i stället."), beskrivning: "Ta tillbaka ett eget väntande förslag" },
             CommandSpec { command: "godkann_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Godkänn och bokför ett väntande förslag" },
             CommandSpec { command: "avsla_forslag", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Avslå ett väntande förslag" },
-            CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
-            CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
+            CommandSpec { command: "ab_bokfor_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför beräknad bolagsskatt (8910/2512)" },
+            CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
             CommandSpec { command: "ab_spara_skattejusteringar", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara skattemässiga justeringar och tidigare underskott (INK2S)" },
             CommandSpec { command: "ab_spara_genomgang", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara att bokslutet är genomgånget, med vem och när" },
-            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2120–2129)" },
-            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110–2129/8819)" },
-            CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
+            CommandSpec { command: "ab_bokfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför avsättning till periodiseringsfond (8811/2120–2129)" },
+            CommandSpec { command: "ab_aterfor_periodiseringsfond", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Återför periodiseringsfond till beskattning (2110–2129/8819)" },
+            CommandSpec { command: "ab_bokfor_vinstdisposition", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför årsstämmans vinstdisposition och utdelning (2098/2091/2898)" },
             CommandSpec { command: "ab_bokfor_agarskuld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför utlägg, ägarlån eller återbetalning på 2893" },
-            CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
+            CommandSpec { command: "ab_avrakna_fskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Avräkna betald F-skatt (2518) mot beräknad skatt (2512) till 1640/2510" },
             CommandSpec { command: "lagg_till_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till delägare i handelsbolag eller kommanditbolag" },
             CommandSpec { command: "uppdatera_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en delägares uppgifter eller andel" },
             CommandSpec { command: "ta_bort_delagare", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en delägare som aldrig har använts" },
@@ -1276,7 +1276,11 @@ async fn kor(
             versvar(db, ctx, ver, dry_run).await?
         }
         Command::Arsavslut { ar_id } => {
-            serde_json::to_value(bokslut::arsavslut(db, ctx, ar_id).await?)?
+            // Utan resultat stängs året utan verifikation
+            match bokslut::arsavslut(db, ctx, ar_id).await? {
+                Some(ver) => versvar(db, ctx, ver, dry_run).await?,
+                None => Value::Null,
+            }
         }
         Command::UpprattaArsbokslut { ar_id, upplysningar } => {
             let store = store.ok_or_else(|| Fel::regel("uppratta_arsbokslut kräver tillgång till fillagringen"))?;
@@ -1368,10 +1372,15 @@ async fn kor(
         }
         Command::AbBokforBolagsskatt { ar_id, skatt } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(ab::bokfor_bolagsskatt(db, ctx, &ar, skatt).await?)?
+            let ver = ab::bokfor_bolagsskatt(db, ctx, &ar, skatt).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::AbTaBortBolagsskatt { ar_id } => {
-            json!({ "vandningar": ab_bokslut::ta_bort_bolagsskatt(db, ctx, ar_id).await? })
+            let mut vandningar = Vec::new();
+            for ver in ab_bokslut::ta_bort_bolagsskatt(db, ctx, ar_id).await? {
+                vandningar.push(versvar(db, ctx, ver, dry_run).await?);
+            }
+            json!({ "vandningar": vandningar })
         }
         Command::AbSparaSkattejusteringar { ar_id, justeringar } => {
             serde_json::to_value(ab_bokslut::spara_justeringar(db, ctx, ar_id, &justeringar).await?)?
@@ -1381,17 +1390,19 @@ async fn kor(
         }
         Command::AbBokforPeriodiseringsfond { ar_id, belopp } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?)?
+            let ver = ab::bokfor_periodiseringsfond(db, ctx, &ar, belopp).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::AbAterforPeriodiseringsfond { ar_id, belopp, konto } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp, konto).await?)?
+            let ver = ab::aterfor_periodiseringsfond(db, ctx, &ar, belopp, konto).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::AbBokforVinstdisposition { stamma_datum, foregaende_resultat, utdelning, ordforande, justerare } => {
-            serde_json::to_value(
+            let ver =
                 ab::bokfor_vinstdisposition(db, ctx, stamma_datum, foregaende_resultat, utdelning, &ordforande, &justerare)
-                    .await?,
-            )?
+                    .await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::AbBokforAgarskuld { datum, person_id, namn, slag, motkonto, belopp, text } => {
             let (ver, post) = ab::bokfor_agarskuld(db, ctx, datum, person_id, &namn, &slag, motkonto, belopp, &text).await?;
@@ -1399,7 +1410,8 @@ async fn kor(
         }
         Command::AbAvraknaFskatt { ar_id } => {
             let ar = hamta_ar(db, ctx.id(), ar_id).await?;
-            serde_json::to_value(ab::avrakna_fskatt(db, ctx, &ar).await?)?
+            let ver = ab::avrakna_fskatt(db, ctx, &ar).await?;
+            versvar(db, ctx, ver, dry_run).await?
         }
         Command::LaggTillDelagare { plats, namn, slag, roll, insats_ore, nr, andel_t, andel_n } => {
             let d = if let Some(r) = roll {

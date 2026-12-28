@@ -33,7 +33,7 @@ Bokföringens regler ska finnas på ett ställe – helt fria från webbramverk 
 | `grundbok-mod-lager` | `crates/grundbok-mod-lager` | Valbar lagermodul (`--features lager`) med egna `mod_lager_*`-tabeller och automatiskt lageruttag vid utfärdad faktura. |
 | Python-klient | `clients/python/grundbok_client.py` | Tunn, beroendefri HTTP-klient för Django eller andra Python-projekt. |
 | Django-app | [`clients/django`](clients/django/README.md) | Färdiga sidor för Django-projekt, med mallar som går att ersätta. Läser bara, än så länge. |
-| Webbklient | `clients/web` | Inbyggd i servern på `http://127.0.0.1:8100/`. Ren HTML och JavaScript. Inloggning, översikt, verifikationer, kvitton och rapporter, än så länge. |
+| Webbklient | `clients/web` | Inbyggd i servern på `http://127.0.0.1:8100/`. Ren HTML och JavaScript. Från kvitto, bank och faktura till moms, inventarier och årsavslut. |
 | Bevis-UI | `examples/enkel-ui/index.html` | Enkel fristående HTML/JS-klient byggd enbart mot OpenAPI-specifikationen. |
 | Paketering | `packaging/` | Härdad Linux `systemd`-tjänst (`packaging/linux/grundbok.service`) och Windows Inno Setup-installerare (`packaging/windows/installer.iss`). |
 

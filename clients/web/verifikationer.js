@@ -1,4 +1,5 @@
 import { hamta, laddaUpp, utfor } from "./api.js";
+import { hamtaBankkonton } from "./bank.js";
 import { el, falt, formular, idag, kr, lista, tidpunkt, tillOre } from "./dom.js";
 import { forhandsvisning, kontotabell, medGranskning } from "./granskning.js";
 import { arsval, hamtaAr } from "./oversikt.js";
@@ -7,14 +8,17 @@ const PER_SIDA = 100;
 
 export function verifikationer(sida) {
   if (sida.del === "ny") return nyVerifikation(sida);
+  if (sida.del === "uttag") return egetUttag(sida);
   if (sida.del) return visaVerifikation(sida);
   return listan(sida);
 }
 
 async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
-  const { ar, valt } = await hamtaAr(foretag, fraga);
-  const ny = farSkriva && el("a", { class: "knapp", href: `${adress}/ny` }, "Ny verifikation");
-  if (!valt) return [el("h1", {}, "Verifikationer"), el("p", {}, "Inget är bokfört än."), ny];
+  const [{ ar, valt }, foretaget] = await Promise.all([hamtaAr(foretag, fraga), hamta(`/companies/${foretag.id}`)]);
+  const knappar = farSkriva && el("div", { class: "knappar" },
+    foretaget.form !== "ab" && el("a", { class: "knapp", href: `${adress}/uttag` }, "Eget uttag"),
+    el("a", { class: "knapp", href: `${adress}/ny` }, "Ny verifikation"));
+  if (!valt) return [el("h1", {}, "Verifikationer"), el("p", {}, "Inget är bokfört än."), knappar];
 
   const sok = fraga.get("q") ?? "";
   const hamtaFler = (offset) => hamta(`/companies/${foretag.id}/vouchers?${new URLSearchParams({
@@ -47,7 +51,7 @@ async function listan({ foretag, fraga, adress, farSkriva, gaTill }) {
     placeholder: "Text, motpart eller nummer" });
 
   return [
-    el("div", { class: "rubrikrad" }, el("h1", {}, "Verifikationer"), ny),
+    el("div", { class: "rubrikrad" }, el("h1", {}, "Verifikationer"), knappar),
     el("form", { class: "filter", role: "search", onsubmit: (e) => {
       e.preventDefault();
       till(valt.id, sokfalt.value.trim());
@@ -198,6 +202,56 @@ function radredigerare(konton, rader) {
     } }, "Lägg till rad"),
     status);
   return { ruta, las };
+}
+
+async function egetUttag({ foretag, adress, farSkriva, gaTill }) {
+  if (!farSkriva) throw new Error("Du får läsa men inte bokföra i det här företaget");
+  const [foretaget, bankkonton] = await Promise.all([
+    hamta(`/companies/${foretag.id}`), hamtaBankkonton(foretag)]);
+  if (foretaget.form === "ab") {
+    return [
+      el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
+      el("h1", {}, "Eget uttag"),
+      el("p", { class: "fel" }, "Aktiebolag gör inte egna uttag. Ta ut lön eller utdelning i stället."),
+    ];
+  }
+  const arHbKb = foretaget.form === "hb" || foretaget.form === "kb";
+  const delagare = arHbKb ? await hamta(`/companies/${foretag.id}/partners`) : [];
+  if (arHbKb && delagare.length === 0) {
+    return [
+      el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
+      el("h1", {}, "Eget uttag"),
+      el("p", {}, "Lägg först till delägare under ", el("a", { href: `#/${foretag.id}/foretag/delagare` }, "Företaget → Delägare"), "."),
+    ];
+  }
+  return [
+    el("p", {}, el("a", { href: adress }, "Alla verifikationer")),
+    el("h1", {}, "Eget uttag"),
+    el("p", {}, arHbKb
+      ? "Bokför ett eget uttag för vald delägare. Rätt uttagskonto väljs automatiskt."
+      : "Bokför ett eget uttag på konto 2013 i din enskilda firma."),
+    ...medGranskning({
+      foretag,
+      kommando: "bokfor_eget_uttag",
+      faltlista: [
+        el("div", { class: "faltrad" },
+          falt("Datum", "datum", { type: "date", required: true, value: idag(), max: idag() }),
+          falt("Belopp (kr)", "belopp", { required: true, inputmode: "decimal", autofocus: true })),
+        lista("Bankkonto", "bankkonto", bankkonton),
+        arHbKb && lista("Delägare", "delagare_id", delagare.map((d) => [d.id, `${d.namn} (plats ${d.plats})`])),
+        falt("Beskrivning (valfri)", "text", { placeholder: "Eget uttag" }),
+      ].filter(Boolean),
+      uppgifter: (data) => ({
+        datum: data.get("datum"),
+        belopp_ore: tillOre(data.get("belopp")),
+        bankkonto: Number(data.get("bankkonto")),
+        ...(arHbKb && { delagare_id: Number(data.get("delagare_id")) }),
+        ...(data.get("text")?.trim() && { text: data.get("text").trim() }),
+      }),
+      visa: (p) => forhandsvisning(null, p),
+      klar: (v) => gaTill(`${adress}/${v.verifikation.id}`),
+    }),
+  ];
 }
 
 async function nyVerifikation({ foretag, adress, farSkriva, gaTill }) {

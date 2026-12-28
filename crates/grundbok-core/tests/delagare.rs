@@ -216,3 +216,149 @@ async fn hb_och_kb_med_fysisk_delagare_kraver_kalenderar() {
     let ok = foretag::satt_forsta_rakenskapsar(&db, &ctx, dag(2024, 5, 1), dag(2025, 4, 30)).await;
     assert!(ok.is_ok());
 }
+
+#[tokio::test]
+async fn eget_uttag_ger_ratt_konto_kopplar_bankrad_och_nekar_ogiltiga() {
+    use grundbok_core::{bank, delagare::EgetUttag, filstore::FileStore, moms};
+    let dag = |y: i32, m: u32, d: u32| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+
+    // 1. Enskild firma: konto 2013 + bankrad kopplas och kan inte bokföras två gånger
+    let db = Db::connect_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileStore::new(dir.path()).unwrap();
+    let uid = foretag::skapa_anvandare(&db, "a", "A", "", "hemligt123").await.unwrap();
+    let ef = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "EF".into(),
+            orgnr: "800101-1234".into(),
+            form: Bolagsform::Enskild,
+            metod: Metod::Kontant,
+            momsregistrerad: true,
+            momsperiod: Some("kvartal".into()),
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ef_ctx = ForetagCtx::new(ef.id, Actor::new(uid, "a", "test"));
+
+    // Importera en bankrad (-500,00 kr)
+    let rad = bank::ImporteradRad {
+        datum: dag(2025, 2, 10),
+        transaktionsdatum: None,
+        text: "Överföring privat".into(),
+        ore: Ore(-50_000),
+        saldo_ore: None,
+    };
+    bank::spara_bankimport(&db, &store, &ef_ctx, "bank.csv", 1930, b"csv", &[rad], false).await.unwrap();
+    let (bankrad_id,): (i64,) = sqlx::query_as("SELECT id FROM banktransaktion LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // Noll och negativt nekas
+    for fel_ore in [0, -100] {
+        assert!(delagare::bokfor_eget_uttag(
+            &db,
+            &ef_ctx,
+            &EgetUttag { datum: dag(2025, 2, 10), belopp_ore: Ore(fel_ore), bankkonto: Some(1930), delagare_id: None, text: String::new(), bankrad_id: None },
+        )
+        .await
+        .is_err());
+    }
+
+    // Provkörning + bokföring med bankrad_id
+    let uttag = EgetUttag {
+        datum: dag(2025, 2, 10),
+        belopp_ore: Ore(50_000),
+        bankkonto: Some(1930),
+        delagare_id: None,
+        text: String::new(),
+        bankrad_id: Some(bankrad_id),
+    };
+    let prov = delagare::provkor_eget_uttag(&db, &ef_ctx, &uttag).await.unwrap();
+    assert_eq!(prov.rader.len(), 2);
+    let ver = delagare::bokfor_eget_uttag(&db, &ef_ctx, &uttag).await.unwrap();
+    assert!(ver.rader.iter().any(|r| r.konto_id == 2013 && r.ore == 50_000));
+    assert!(ver.rader.iter().any(|r| r.konto_id == 1930 && r.ore == -50_000));
+
+    // Samma bankrad kan inte bokföras igen
+    assert!(delagare::bokfor_eget_uttag(&db, &ef_ctx, &uttag).await.is_err());
+
+    // Låst momsperiod nekar
+    moms::bokfor_period(&db, &ef_ctx, dag(2025, 1, 1), dag(2025, 3, 31)).await.unwrap();
+    assert!(delagare::bokfor_eget_uttag(
+        &db,
+        &ef_ctx,
+        &EgetUttag { datum: dag(2025, 2, 15), belopp_ore: Ore(10_000), bankkonto: Some(1930), delagare_id: None, text: String::new(), bankrad_id: None },
+    )
+    .await
+    .is_err());
+
+    // 2. HB: delägare på plats 1–4 får 2013, 2023, 2033, 2043
+    let hb = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "HB".into(),
+            orgnr: "969000-0010".into(),
+            form: Bolagsform::Hb,
+            metod: Metod::Faktura,
+            momsregistrerad: false,
+            momsperiod: None,
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let hb_ctx = ForetagCtx::new(hb.id, Actor::new(uid, "a", "test"));
+    for (plats, vantat_konto) in [(1_u8, 2013_i64), (2, 2023), (3, 2033), (4, 2043)] {
+        let d = foretag::lagg_till_delagare(&db, &hb_ctx, plats, &format!("Delägare {plats}"), "person", "", 1, 4)
+            .await
+            .unwrap();
+        let v = delagare::bokfor_eget_uttag(
+            &db,
+            &hb_ctx,
+            &EgetUttag {
+                datum: dag(2025, 4, u32::from(plats)),
+                belopp_ore: Ore(10_000),
+                bankkonto: Some(1930),
+                delagare_id: Some(d.id),
+                text: String::new(),
+                bankrad_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(v.rader.iter().any(|r| r.konto_id == vantat_konto && r.ore == 10_000));
+    }
+
+    // 3. Aktiebolag nekas med hänvisning till lön
+    let ab = foretag::skapa_foretag(
+        &db,
+        uid,
+        NyttForetag {
+            namn: "AB".into(),
+            orgnr: "559000-0011".into(),
+            form: Bolagsform::Ab,
+            metod: Metod::Faktura,
+            momsregistrerad: false,
+            momsperiod: None,
+            ar_borjar: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let ab_ctx = ForetagCtx::new(ab.id, Actor::new(uid, "a", "test"));
+    let fel = delagare::bokfor_eget_uttag(
+        &db,
+        &ab_ctx,
+        &EgetUttag { datum: dag(2025, 4, 1), belopp_ore: Ore(10_000), bankkonto: Some(1930), delagare_id: None, text: String::new(), bankrad_id: None },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(fel.contains("lön"), "AB ska hänvisa till lön: {fel}");
+}

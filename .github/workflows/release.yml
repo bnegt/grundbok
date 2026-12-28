@@ -92,6 +92,7 @@ jobs:
           sudo apt-get install -y ./dist/grundbok_*.deb desktop-file-utils
           desktop-file-validate /usr/share/applications/grundbok.desktop
           packaging/linux/prov.sh /usr/bin/grundbok
+          packaging/linux/prov-tjanst.sh /usr/bin/grundbok-server
       - uses: actions/upload-artifact@v4
         with:
           name: grundbok-linux-deb

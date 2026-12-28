@@ -6,7 +6,7 @@ use crate::arsbokslut::{ForenklatArsbokslut, HbArsbokslut};
 use crate::dokument::{Dokument, DokumentRad};
 use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
 use crate::foretag::Foretag;
-use crate::k2_ab::K2Arsredovisning;
+use crate::k2_ab::{FlerarsRad, K2Arsredovisning, K2Rad, Slag};
 use crate::mall::{Bild, Utseende};
 use crate::rapporter::GrundbokRapport;
 use crate::types::{Ore, Result};
@@ -877,156 +877,276 @@ pub fn hb_arsbokslut_pdf(hb: &HbArsbokslut) -> Result<Vec<u8>> {
     Ok(build_multi_page_pdf(&sidor))
 }
 
-/// Genererar komplett 4-sidig K2-årsredovisning (BFNAR 2016:10) för aktiebolag som PDF.
-pub fn k2_arsredovisning_pdf(k2: &K2Arsredovisning) -> Result<Vec<u8>> {
-    let sidhuvud = |c: &mut PdfCanvas, sida: usize| {
-        c.text("F2", 10.0, 50.0, 810.0, &k2.foretag_namn);
-        c.text("F1", 9.0, 420.0, 810.0, &format!("Org.nr {}  |  Sida {sida} av 4", k2.orgnr));
-        c.hline(50.0, 545.0, 802.0);
+/// Hela kronor med mellanrum mellan tusentalen.
+fn hela_kronor(kr: i64) -> String {
+    let siffror = kr.unsigned_abs().to_string();
+    let mut ut = String::new();
+    for (i, c) in siffror.chars().enumerate() {
+        if i > 0 && (siffror.len() - i).is_multiple_of(3) {
+            ut.push(' ');
+        }
+        ut.push(c);
+    }
+    if kr < 0 { format!("-{ut}") } else { ut }
+}
+
+/// Löpande text och tabeller över så många sidor som behövs.
+struct Rapport {
+    sidor: Vec<PdfCanvas>,
+    y: f32,
+}
+
+impl Rapport {
+    const TOPP: f32 = 775.0;
+    const BOTTEN: f32 = 60.0;
+
+    fn new() -> Self {
+        Self { sidor: vec![PdfCanvas::new()], y: Self::TOPP }
+    }
+
+    fn c(&mut self) -> &mut PdfCanvas {
+        self.sidor.last_mut().expect("det finns alltid en sida")
+    }
+
+    fn ny_sida(&mut self) {
+        self.sidor.push(PdfCanvas::new());
+        self.y = Self::TOPP;
+    }
+
+    fn plats(&mut self, hojd: f32) {
+        if self.y - hojd < Self::BOTTEN {
+            self.ny_sida();
+        }
+    }
+
+    fn rubrik(&mut self, storlek: f32, text: &str) {
+        // Rubriken ska inte stå ensam längst ner
+        self.plats(storlek + 45.0);
+        self.y -= storlek * 0.6;
+        for rad in bryt_till_bredd("F2", storlek, HOGER - VANSTER, text) {
+            let y = self.y;
+            self.c().text("F2", storlek, VANSTER, y, &rad);
+            self.y -= storlek * 1.3;
+        }
+        self.y -= 2.0;
+    }
+
+    fn stycke(&mut self, text: &str) {
+        for rad in bryt_till_bredd("F1", 10.0, HOGER - VANSTER, text) {
+            self.plats(12.0);
+            let y = self.y;
+            self.c().text("F1", 10.0, VANSTER, y, &rad);
+            self.y -= 13.5;
+        }
+        self.y -= 5.0;
+    }
+
+    /// En rad med text till vänster och högerställda värden som slutar på `x`.
+    fn rad(&mut self, font: &str, storlek: f32, text: &str, bredd: f32, varden: &[(f32, String)]) {
+        let mut rader = bryt_till_bredd(font, storlek, bredd, text);
+        if rader.is_empty() {
+            rader.push(String::new());
+        }
+        self.plats(rader.len() as f32 * (storlek + 3.5));
+        for (i, rad) in rader.iter().enumerate() {
+            let y = self.y;
+            self.c().text(font, storlek, VANSTER, y, rad);
+            // Beloppen står på sista raden
+            if i + 1 == rader.len() {
+                for (x, v) in varden {
+                    self.c().text(font, storlek, x - textbredd(font, storlek, v), y, v);
+                }
+            }
+            self.y -= storlek + 3.5;
+        }
+    }
+
+    fn linje(&mut self) {
+        let y = self.y + 8.0;
+        self.c().hline(VANSTER, HOGER, y);
+        self.y -= 4.0;
+    }
+}
+
+/// Resultat- eller balansräkning med jämförelsetal i en kolumn till höger (3.10).
+fn k2_rakning(r: &mut Rapport, rubrik: &str, k2: &K2Arsredovisning, rader: &[K2Rad], kolumn: [&str; 2]) {
+    let varden = |not: String, nu: String, fore: String| {
+        let mut v = vec![(375.0, not), (460.0, nu)];
+        if k2.foregaende_ar.is_some() {
+            v.push((HOGER, fore));
+        }
+        v
     };
-
-    // Sida 1: Förvaltningsberättelse, flerårsöversikt & eget kapital
-    let mut p1 = PdfCanvas::new();
-    sidhuvud(&mut p1, 1);
-    p1.text("F2", 18.0, 50.0, 765.0, "Årsredovisning (K2)");
-    p1.text("F1", 11.0, 50.0, 745.0, &format!("Räkenskapsår: {} – {}", k2.start, k2.slut));
-    if !k2.sate.is_empty() {
-        p1.text("F1", 10.0, 50.0, 728.0, &format!("Styrelsens säte: {}", k2.sate));
-    }
-    p1.text("F2", 13.0, 50.0, 695.0, "Förvaltningsberättelse");
-    p1.text(
-        "F1",
-        10.0,
-        50.0,
-        678.0,
-        if k2.verksamhet.is_empty() {
-            "Styrelsen avger härmed årsredovisning för räkenskapsåret."
-        } else {
-            &k2.verksamhet
-        },
-    );
-
-    p1.text("F2", 11.0, 50.0, 640.0, "Flerårsöversikt (kr)");
-    p1.text("F2", 9.5, 50.0, 622.0, "År");
-    p1.text("F2", 9.5, 130.0, 622.0, "Nettoomsättning");
-    p1.text("F2", 9.5, 250.0, 622.0, "Res. efter fin. poster");
-    p1.text("F2", 9.5, 385.0, 622.0, "Balansomslutning");
-    p1.text("F2", 9.5, 490.0, 622.0, "Soliditet");
-    p1.hline(50.0, 545.0, 616.0);
-    let mut y = 600.0;
-    for r in &k2.flerarsoversikt {
-        p1.text("F1", 9.5, 50.0, y, &r.ar);
-        p1.text("F1", 9.5, 130.0, y, &format!("{}", r.nettoomsattning_kr));
-        p1.text("F1", 9.5, 250.0, y, &format!("{}", r.resultat_efter_fin_kr));
-        p1.text("F1", 9.5, 385.0, y, &format!("{}", r.balansomslutning_kr));
-        p1.text("F1", 9.5, 490.0, y, &format!("{:.1} %", r.soliditet_procent));
-        y -= 15.0;
-    }
-
-    y -= 20.0;
-    p1.text("F2", 11.0, 50.0, y, "Eget kapital vid räkenskapsårets slut (kr)");
-    y -= 18.0;
-    p1.text("F1", 10.0, 50.0, y, &format!("Bundet eget kapital: {} kr", k2.eget_kapital.bundet_ek_kr));
-    y -= 15.0;
-    p1.text("F1", 10.0, 50.0, y, &format!("Fritt eget kapital (exkl. årets resultat): {} kr", k2.eget_kapital.fritt_ek_kr));
-    y -= 15.0;
-    p1.text("F1", 10.0, 50.0, y, &format!("Årets resultat: {} kr", k2.eget_kapital.arets_resultat_kr));
-    y -= 16.0;
-    p1.text("F2", 10.0, 50.0, y, &format!("Summa eget kapital: {} kr", k2.eget_kapital.summa_ek_kr));
-
-    // Sida 2: Resultaträkning
-    let mut p2 = PdfCanvas::new();
-    sidhuvud(&mut p2, 2);
-    p2.text("F2", 14.0, 50.0, 770.0, "Resultaträkning (kr)");
-    p2.text("F2", 10.0, 390.0, 750.0, &k2.ar);
-    if let Some(ref fa) = k2.foregaende_ar {
-        p2.text("F2", 10.0, 475.0, 750.0, fa);
-    }
-    p2.hline(50.0, 545.0, 744.0);
-    let mut y2 = 726.0;
-    for post in &k2.resultat {
-        p2.text("F1", 9.5, 50.0, y2, &format!("{} {}", post.ruta, post.namn));
-        p2.text("F1", 9.5, 390.0, y2, &format!("{}", post.kronor));
-        if let Some(prev) = k2.resultat_foregaende.iter().find(|p| p.ruta == post.ruta) {
-            p2.text("F1", 9.5, 475.0, y2, &format!("{}", prev.kronor));
+    r.rubrik(14.0, rubrik);
+    r.rad("F2", 9.0, "Belopp i hela kronor", 250.0, &varden("Not".into(), kolumn[0].into(), kolumn[1].into()));
+    r.linje();
+    let belopp = |kr: Option<i64>| kr.map(hela_kronor).unwrap_or_default();
+    for rad in rader {
+        match rad.slag {
+            Slag::Rubrik => r.rubrik(11.5, &rad.namn),
+            Slag::Underrubrik => {
+                r.plats(40.0);
+                r.y -= 4.0;
+                r.rad("F2", 10.0, &rad.namn, 300.0, &[]);
+            }
+            Slag::Post => {
+                let not = rad.not.map(|n| n.to_string()).unwrap_or_default();
+                r.rad("F1", 9.5, &rad.namn, 290.0, &varden(not, belopp(rad.kronor), belopp(rad.foregaende_kr)));
+            }
+            Slag::Summa => {
+                r.rad("F2", 9.5, &rad.namn, 290.0, &varden(String::new(), belopp(rad.kronor), belopp(rad.foregaende_kr)));
+                r.y -= 5.0;
+            }
         }
-        y2 -= 15.0;
     }
-    p2.hline(50.0, 545.0, y2 - 2.0);
-    p2.text("F2", 10.5, 50.0, y2 - 18.0, "Årets resultat");
-    p2.text("F2", 10.5, 390.0, y2 - 18.0, &format!("{} kr", k2.arets_resultat_kr));
+}
 
-    // Sida 3: Balansräkning
-    let mut p3 = PdfCanvas::new();
-    sidhuvud(&mut p3, 3);
-    p3.text("F2", 14.0, 50.0, 770.0, "Balansräkning (kr)");
-    p3.text("F2", 10.0, 390.0, 750.0, &k2.slut);
-    p3.hline(50.0, 545.0, 744.0);
-    let mut y3 = 726.0;
-    p3.text("F2", 10.5, 50.0, y3, "TILLGÅNGAR");
-    y3 -= 16.0;
-    for post in &k2.tillgangar {
-        p3.text("F1", 9.5, 50.0, y3, &format!("{} {}", post.ruta, post.namn));
-        p3.text("F1", 9.5, 390.0, y3, &format!("{}", post.kronor));
-        y3 -= 14.0;
+/// Årsredovisningen enligt K2 (BFNAR 2016:10) i ordningen förvaltningsberättelse, resultaträkning, balansräkning och
+/// noter (3.2), med underskrifter och sist fastställelseintyget. Innan året är avslutat och allt är ifyllt står det "UTKAST" på varje sida.
+pub fn k2_arsredovisning_pdf(k2: &K2Arsredovisning) -> Result<Vec<u8>> {
+    const LINJE: &str = "____________________";
+    let u = &k2.uppgifter;
+    let falt = |v: &str| if v.trim().is_empty() { LINJE.to_string() } else { v.trim().to_string() };
+    let mut r = Rapport::new();
+    r.rubrik(20.0, "Årsredovisning");
+    r.stycke(&format!("{}, org.nr {}", k2.foretag_namn, k2.orgnr));
+    r.stycke(&format!("Räkenskapsåret {} – {}. Beloppen är i hela svenska kronor.", k2.start, k2.slut));
+
+    r.rubrik(15.0, "Förvaltningsberättelse");
+    r.rubrik(12.0, "Verksamheten");
+    r.rubrik(10.5, "Allmänt om verksamheten");
+    r.stycke(&u.verksamhet);
+    r.stycke(&format!("Bolaget har sitt säte i {}.", falt(&k2.sate)));
+    for (rubrik, text) in [("Väsentliga händelser under räkenskapsåret", &u.handelser), ("Egna aktier", &u.egna_aktier)] {
+        if !text.trim().is_empty() {
+            r.rubrik(10.5, rubrik);
+            r.stycke(text);
+        }
     }
-    p3.text("F2", 10.0, 50.0, y3 - 4.0, "Summa tillgångar");
-    p3.text("F2", 10.0, 390.0, y3 - 4.0, &format!("{} kr", k2.summa_tillgangar_kr));
 
-    y3 -= 28.0;
-    p3.text("F2", 10.5, 50.0, y3, "EGET KAPITAL OCH SKULDER");
-    y3 -= 16.0;
-    for post in &k2.ek_och_skulder {
-        p3.text("F1", 9.5, 50.0, y3, &format!("{} {}", post.ruta, post.namn));
-        p3.text("F1", 9.5, 390.0, y3, &format!("{}", post.kronor));
-        y3 -= 14.0;
+    r.rubrik(12.0, "Flerårsöversikt");
+    let kolumn = |i: usize| 300.0 + 81.0 * i as f32;
+    let fleras = |v: &dyn Fn(&FlerarsRad) -> String| k2.flerarsoversikt.iter().enumerate().map(|(i, a)| (kolumn(i), v(a))).collect::<Vec<_>>();
+    r.rad("F2", 9.5, "", 160.0, &fleras(&|a| a.ar.clone()));
+    r.linje();
+    r.rad("F1", 9.5, "Nettoomsättning", 160.0, &fleras(&|a| hela_kronor(a.nettoomsattning_kr)));
+    r.rad("F1", 9.5, "Resultat efter finansiella poster", 160.0, &fleras(&|a| hela_kronor(a.resultat_efter_fin_kr)));
+    r.rad("F1", 9.5, "Soliditet", 160.0, &fleras(&|a| format!("{:.1} %", a.soliditet_procent).replace('.', ",")));
+    r.y -= 6.0;
+    if !u.omsattning_kommentar.trim().is_empty() {
+        r.stycke(&u.omsattning_kommentar);
     }
-    p3.text("F2", 10.0, 50.0, y3 - 4.0, "Summa eget kapital och skulder");
-    p3.text("F2", 10.0, 390.0, y3 - 4.0, &format!("{} kr", k2.summa_ek_skulder_kr));
 
-    // Sida 4: Noter, underskrifter & fastställelseintyg
-    let mut p4 = PdfCanvas::new();
-    sidhuvud(&mut p4, 4);
-    p4.text("F2", 14.0, 50.0, 770.0, "Noter");
-    let mut y4 = 746.0;
+    let ek = &k2.eget_kapital;
+    r.rubrik(12.0, "Förändringar i eget kapital");
+    // Kolumnerna delas på flera tabeller om de inte får plats
+    let sist = ek.kolumner.len().saturating_sub(1);
+    let grupper: Vec<Vec<usize>> = if ek.kolumner.len() <= 5 {
+        vec![(0..ek.kolumner.len()).collect()]
+    } else {
+        let alla: Vec<usize> = (0..sist).collect();
+        let antal = alla.chunks(4).len();
+        alla.chunks(4).enumerate().map(|(i, g)| g.iter().copied().chain((i + 1 == antal).then_some(sist)).collect()).collect()
+    };
+    for grupp in grupper {
+        let hoger = |i: usize| HOGER - 76.0 * (grupp.len() - 1 - i) as f32;
+        let rubriker: Vec<Vec<String>> = grupp.iter().map(|k| bryt_till_bredd("F2", 8.5, 72.0, &ek.kolumner[*k])).collect();
+        let hojd = rubriker.iter().map(Vec::len).max().unwrap_or(0);
+        r.plats(hojd as f32 * 12.0 + 45.0);
+        for rad in 0..hojd {
+            let varden: Vec<_> = rubriker.iter().enumerate().filter_map(|(i, t)| Some((hoger(i), t.get(rad)?.clone()))).collect();
+            r.rad("F2", 8.5, "", 100.0, &varden);
+        }
+        r.linje();
+        for (i, (namn, belopp)) in ek.rader.iter().enumerate() {
+            let font = if i == 0 || i + 1 == ek.rader.len() { "F2" } else { "F1" };
+            let varden: Vec<_> = grupp.iter().enumerate().map(|(i, k)| (hoger(i), hela_kronor(belopp[*k]))).collect();
+            r.rad(font, 9.0, namn, 112.0, &varden);
+        }
+        r.y -= 10.0;
+    }
+
+    let d = &k2.disposition;
+    let belopp = |r: &mut Rapport, font: &str, namn: &str, kr: i64| r.rad(font, 10.0, namn, 330.0, &[(460.0, hela_kronor(kr))]);
+    r.rubrik(12.0, "Resultatdisposition");
+    r.stycke("Till årsstämmans förfogande står:");
+    for (namn, kr) in &d.medel {
+        belopp(&mut r, "F1", namn, *kr);
+    }
+    belopp(&mut r, "F2", "Summa", d.till_forfogande_kr);
+    r.y -= 6.0;
+    r.stycke("Styrelsen föreslår att medlen disponeras så här:");
+    if d.utdelning_kr > 0 {
+        belopp(&mut r, "F1", "Utdelning till aktieägarna", d.utdelning_kr);
+    }
+    belopp(&mut r, "F1", "Balanseras i ny räkning", d.balanseras_kr);
+    belopp(&mut r, "F2", "Summa", d.till_forfogande_kr);
+    if d.utdelning_kr > 0 && !u.yttrande_utdelning.trim().is_empty() {
+        r.rubrik(10.5, "Styrelsens yttrande om utdelningen");
+        r.stycke(&u.yttrande_utdelning);
+    }
+
+    let fore = k2.foregaende_ar.as_deref().unwrap_or_default();
+    r.ny_sida();
+    k2_rakning(&mut r, "Resultaträkning", k2, &k2.resultat, [&k2.ar, fore]);
+    let forra_balansdagen = chrono::NaiveDate::parse_from_str(&k2.start, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let dagar = [k2.slut.as_str(), forra_balansdagen.as_str()];
+    r.ny_sida();
+    k2_rakning(&mut r, "Balansräkning, tillgångar", k2, &k2.tillgangar, dagar);
+    r.ny_sida();
+    k2_rakning(&mut r, "Balansräkning, eget kapital och skulder", k2, &k2.ek_och_skulder, dagar);
+
+    r.ny_sida();
+    r.rubrik(15.0, "Noter");
     for not in &k2.noter {
-        let mut rad = String::new();
-        for ord in not.split_whitespace() {
-            if rad.len() + ord.len() + 1 > 85 {
-                p4.text("F1", 9.5, 50.0, y4, &rad);
-                y4 -= 13.0;
-                rad.clear();
-            }
-            if !rad.is_empty() {
-                rad.push(' ');
-            }
-            rad.push_str(ord);
+        r.rubrik(10.5, &format!("Not {} {}", not.nr, not.rubrik));
+        not.text.iter().for_each(|t| r.stycke(t));
+        for (namn, kr) in &not.belopp {
+            let font = if namn.starts_with("Utgående") || namn == "Redovisat värde" { "F2" } else { "F1" };
+            r.rad(font, 9.5, namn, 330.0, &[(460.0, hela_kronor(*kr))]);
         }
-        if !rad.is_empty() {
-            p4.text("F1", 9.5, 50.0, y4, &rad);
-            y4 -= 20.0;
-        }
+        r.y -= 4.0;
     }
 
-    y4 -= 25.0;
-    p4.text("F2", 12.0, 50.0, y4, "Underskrifter");
-    p4.text("F1", 10.0, 50.0, y4 - 22.0, &format!("Ort och datum: {} ____________________", k2.sate));
-    p4.text("F1", 10.0, 50.0, y4 - 62.0, "____________________________________      ____________________________________");
-    p4.text("F1", 9.0, 50.0, y4 - 76.0, "Styrelseledamot                                             Styrelseledamot / VD");
+    r.rubrik(13.0, "Underskrifter");
+    r.stycke(&format!("Styrelsen har beslutat om årsredovisningen den {}. Ort: {}", falt(&u.datum), falt(&u.ort)));
+    let tomma = [crate::k2_ab::Underskrift::default(), crate::k2_ab::Underskrift::default()];
+    for p in if u.underskrifter.is_empty() { &tomma[..] } else { &u.underskrifter[..] } {
+        r.plats(65.0);
+        r.y -= 34.0;
+        let y = r.y;
+        r.c().hline(VANSTER, 300.0, y);
+        r.y -= 13.0;
+        let namn = [p.namn.trim(), p.roll.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(", ");
+        r.rad("F1", 10.0, if namn.is_empty() { "Namn och roll" } else { &namn }, 260.0, &[(HOGER, format!("Datum: {}", falt(&p.datum)))]);
+    }
 
-    y4 -= 120.0;
-    p4.hline(50.0, 545.0, y4 + 12.0);
-    p4.text("F2", 11.0, 50.0, y4 - 4.0, "Fastställelseintyg");
-    p4.text(
-        "F1",
-        9.5,
-        50.0,
-        y4 - 22.0,
-        "Undertecknad styrelseledamot intygar att resultat- och balansräkningen fastställts på årsstämma.",
-    );
-    p4.text("F1", 9.5, 50.0, y4 - 42.0, "Årsstämma datum: ____________________    Namnteckning: __________________________");
+    r.ny_sida();
+    r.rubrik(15.0, "Fastställelseintyg");
+    r.stycke(&format!(
+        "Undertecknad styrelseledamot eller verkställande direktör i {} intygar att resultaträkningen och balansräkningen har fastställts på årsstämma den {LINJE}. Stämman beslutade också att godkänna styrelsens förslag till hur resultatet ska disponeras.",
+        k2.foretag_namn
+    ));
+    r.stycke("Jag intygar också att innehållet i dessa handlingar överensstämmer med originalen och att originalen undertecknats av samtliga personer som enligt lag ska göra det.");
+    r.y -= 30.0;
+    r.stycke(&format!("Ort och datum: {LINJE}{LINJE}"));
+    r.y -= 25.0;
+    r.stycke(&format!("Namnteckning: {LINJE}{LINJE}"));
+    r.stycke(&format!("Namnförtydligande: {LINJE}{LINJE}"));
 
-    Ok(build_multi_page_pdf(&[p1.buf, p2.buf, p3.buf, p4.buf]))
+    let antal = r.sidor.len();
+    let utkast = if k2.avslutat && k2.fel.is_empty() { "" } else { "UTKAST  |  " };
+    for (i, c) in r.sidor.iter_mut().enumerate() {
+        c.text("F2", 9.0, VANSTER, 810.0, &k2.foretag_namn);
+        let hoger = format!("{utkast}{}  |  Sida {} av {antal}", k2.orgnr, i + 1);
+        c.text("F1", 9.0, HOGER - textbredd("F1", 9.0, &hoger), 810.0, &hoger);
+        c.hline(VANSTER, HOGER, 802.0);
+    }
+    Ok(build_multi_page_pdf(&r.sidor.into_iter().map(|c| c.buf).collect::<Vec<_>>()))
 }
 
 /// Underlag till årsstämmans protokoll. Det som saknas blir linjer att fylla i för hand.

@@ -190,7 +190,7 @@ pub struct Genomgang {
     pub av: String,
 }
 
-fn uppgift(ar: &Rakenskapsar, nyckel: &str) -> Option<Value> {
+pub(crate) fn uppgift(ar: &Rakenskapsar, nyckel: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&ar.uppgifter).ok()?.get(nyckel).cloned()
 }
 
@@ -261,14 +261,11 @@ pub async fn stammoprotokoll(db: &Db, ar: &Rakenskapsar) -> Result<Stammoprotoko
             stamma = Value::Null;
         }
     }
-    let mut fritt: Ore = tjanst::utgaende(db, ar).await?.range(2090..=2099).map(|(_, &o)| -o).sum();
-    if !ar.stangt {
-        fritt -= tjanst::resultat(db, ar.id).await?;
-    }
     let ifyllt = |nyckel: &str| stamma[nyckel].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     let kr = |ore: i64| avrunda_kvot(i128::from(ore), 100);
     // Före stämman gäller styrelsens förslag, om det finns ett
-    let foreslagen = uppgift(ar, "disposition").and_then(|d| d["utdelning_kr"].as_i64()).unwrap_or(0);
+    let foreslagen = crate::k2_ab::foreslagen_utdelning(ar);
+    let till_forfogande_kr = crate::k2_ab::fritt_eget_kapital_kr(db, ar).await?;
     Ok(Stammoprotokoll {
         foretag: if f.i_likvidation { format!("{} i likvidation", f.namn) } else { f.namn },
         orgnr: f.orgnr,
@@ -278,7 +275,7 @@ pub async fn stammoprotokoll(db: &Db, ar: &Rakenskapsar) -> Result<Stammoprotoko
         datum: ifyllt("datum"),
         ordforande: ifyllt("ordforande"),
         justerare: ifyllt("justerare"),
-        till_forfogande_kr: kr(fritt.raw()),
+        till_forfogande_kr,
         utdelning_kr: stamma["utdelning_ore"].as_i64().map_or(foreslagen, kr),
     })
 }
@@ -302,7 +299,7 @@ pub async fn spara_justeringar(
 ) -> Result<crate::ink2::Ink2Underlag> {
     krav_ab(db, ctx.id()).await?;
     for (punkt, kr) in belopp {
-        let kand = crate::ink2::JUSTERINGAR.iter().any(|(p, _, _)| p == punkt);
+        let kand = crate::ink2::JUSTERINGAR.iter().any(|(p, ..)| p == punkt);
         if !kand || punkt == crate::ink2::SKATT {
             return Err(Fel::regel(format!("Punkten {punkt} finns inte eller räknas ur bokföringen")));
         }

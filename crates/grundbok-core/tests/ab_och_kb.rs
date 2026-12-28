@@ -146,13 +146,12 @@ async fn ab_bolagsskatt_pfond_utdelning_agarskuld_och_ink2() {
     let avrak = ab::avrakna_fskatt(&db, &ctx, &ar).await.unwrap();
     assert!(avrak.rader.iter().any(|r| r.konto_id == 1640 && r.ore == 352_000));
 
-    // K2-årsredovisning (JSON + 4-sidig PDF)
+    // K2-årsredovisning (JSON och PDF)
     let k2 = k2_ab::berakna(&db, &ar).await.unwrap();
     assert_eq!(k2.flerarsoversikt.len(), 1);
     assert_eq!(k2.flerarsoversikt[0].nettoomsattning_kr, 100_000);
     let pdf_bytes = pdf::k2_arsredovisning_pdf(&k2).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
-    assert!(String::from_utf8_lossy(&pdf_bytes).contains("/Count 4"));
 }
 
 #[tokio::test]

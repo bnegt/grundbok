@@ -294,6 +294,29 @@ impl Miljo {
         self.kor(&c, "aktivera_plugin", json!({ "namn": "lon", "version": "0.1.0", "titel": "Lön", "ratter": ["las", "skriv"] })).await;
         grundbok_core::modul::aktivera_plugin(&self.db, &c, "lon", "0.1.0", "Lön", &["las".into(), "skriv".into()]).await.unwrap();
         self.kor(&c, "stang_av_plugin", json!({ "namn": "lon" })).await;
+        let mall_id = self.kor(&c, "skapa_konteringsmall", json!({
+            "namn": "Hyra",
+            "text": "Lokalhyra",
+            "motpart": "Hyresvärd",
+            "rader": [
+                { "slag": "moms", "konto": 5010, "sats": 25, "netto": true, "avrundningsrad": true },
+                { "slag": "moms", "konto": 2641, "sats": 25 },
+                { "slag": "andel", "konto": 1930, "procent": 100.0, "kredit": true }
+            ]
+        })).await["id"].clone();
+        self.kor(&c, "uppdatera_konteringsmall", json!({
+            "mall_id": mall_id,
+            "namn": "Hyra 2",
+            "text": "Lokalhyra",
+            "motpart": "Hyresvärd",
+            "rader": [
+                { "slag": "andel", "konto": 5010, "procent": 100.0, "avrundningsrad": true },
+                { "slag": "andel", "konto": 1930, "procent": 100.0, "kredit": true }
+            ]
+        })).await;
+        self.kor(&c, "ta_bort_konteringsmall", json!({ "mall_id": mall_id })).await;
+        let v_mall = self.bokfor(&c, "2025-06-11", &[(6110, 10000), (1930, -10000)]).await;
+        self.kor(&c, "spara_verifikation_som_mall", json!({ "verifikation_id": v_mall["verifikation"]["id"], "namn": "Från ver" })).await;
         self.kor(&c, "valj_ai_leverantor", json!({ "leverantor": "ollama", "modell": "prov" })).await;
         self.kor(&c, "uppdatera_foretag", json!({ "telefon": "000" })).await;
         self.kor(&c, "spara_kontoval", json!({ "konto": 6110, "namn": "Papper" })).await;
@@ -360,6 +383,8 @@ impl Miljo {
         self.kor(&c, "ab_spara_skattejusteringar", json!({ "ar_id": ar, "justeringar": { "4.5b": 1_000, "4.14a": 500 } })).await;
         let klara: Vec<&str> = grundbok_core::ab_bokslut::GENOMGANG.iter().map(|(id, _)| *id).collect();
         self.kor(&c, "ab_spara_genomgang", json!({ "ar_id": ar, "klara": klara })).await;
+        self.kor(&c, "ab_spara_ink2_uppgifter", json!({ "ar_id": ar, "uppgifter": { "1.8": 100, "revision": "nej" } })).await;
+        self.kor(&c, "ab_spara_k2_uppgifter", json!({ "ar_id": ar, "uppgifter": { "verksamhet": "Prov", "utdelning_kr": 5 } })).await;
         self.kor(&c, "ab_bokfor_bolagsskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_avrakna_fskatt", json!({ "ar_id": ar })).await;
         self.kor(&c, "ab_bokfor_agarskuld", json!({ "datum": "2024-05-01", "namn": "Ägaren", "slag": "lan", "motkonto": 1910, "belopp": 1_000, "text": "Lån" })).await;

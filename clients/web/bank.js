@@ -82,7 +82,7 @@ async function importera({ foretag, adress, farSkriva }) {
       const valda = rutor.filter((r) => r.checked).map((r) => Number(r.value));
       const { nya, dubbletter } = await skicka(`/companies/${foretag.id}/bank/import`, { ...kalla, valda, ...(fil && {
         delimiter: fil.avgransare, rubrikrad: fil.rubrikrad, datum_col: fil.kolumner.datum, text_col: fil.kolumner.text,
-        belopp_col: fil.kolumner.belopp, saldo_col: fil.kolumner.saldo, spara_kolumner: true }) });
+        belopp_col: fil.kolumner.belopp, saldo_col: fil.kolumner.saldo, referens_col: fil.kolumner.referens, spara_kolumner: true }) });
       granskning.replaceChildren(el("p", { role: "status" },
         `${nya === 1 ? "1 ny rad" : `${nya} nya rader`} lades in.${dubbletter ? ` ${dubbletter} fanns redan och hoppades över.` : ""}`),
       el("a", { class: "knapp", href: adress }, "Visa bankraderna"));
@@ -125,7 +125,7 @@ function kolumnval(fil, nar) {
   };
   const fel = el("p", { class: "fel", role: "alert" });
   const falten = el("div", { class: "faltrad" }, val("Datum", "datum", "Välj"), val("Text", "text", "Välj"),
-    val("Belopp", "belopp", "Välj"), val("Saldo", "saldo", "Finns inte"));
+    val("Referens", "referens", "Ingen"), val("Belopp", "belopp", "Välj"), val("Saldo", "saldo", "Finns inte"));
   falten.addEventListener("change", async () => {
     const valt = Object.fromEntries([...falten.querySelectorAll("select")].map((s) => [s.name, s.value === "" ? null : Number(s.value)]));
     fel.textContent = "";

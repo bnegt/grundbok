@@ -19,6 +19,9 @@ pub struct Kolumner {
     pub belopp: usize,
     #[serde(default)]
     pub saldo: Option<usize>,
+    /// Valfri extra textkolumn (t.ex. Swedbanks `Referens`) som läggs före texten när de skiljer sig åt.
+    #[serde(default)]
+    pub referens: Option<usize>,
 }
 
 /// En rad som kunde läsas, med sitt radnummer i filen (från ett).
@@ -94,6 +97,20 @@ pub(crate) fn poster(innehall: &str, avgransare: u8) -> Poster {
     }
 }
 
+/// Slår ihop eventuell referenskolumn och textkolumn (`"12345 – Överföring via internet"`).
+/// Är de lika (skiftlägesokänsligt) eller en av dem tom skrivs texten bara en gång.
+fn sla_ihop_text(referens: &str, text: &str) -> String {
+    let r = referens.trim();
+    let t = text.trim();
+    if r.is_empty() {
+        t.to_string()
+    } else if t.is_empty() || r.to_lowercase() == t.to_lowercase() {
+        r.to_string()
+    } else {
+        format!("{r} – {t}")
+    }
+}
+
 /// Tolkar en CSV-fil. Rader till och med `rubrikrad` hoppas över.
 pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) -> Tolkning {
     let mut ut = Tolkning::default();
@@ -111,9 +128,13 @@ pub fn las_csv(innehall: &str, avgransare: u8, k: Kolumner, rubrikrad: usize) ->
             continue;
         }
         let tolkad = || -> Result<ImporteradRad> {
+            let text = match k.referens {
+                Some(ref_col) if ref_col != k.text => sla_ihop_text(falt(ref_col), falt(k.text)),
+                _ => falt(k.text).to_string(),
+            };
             Ok(ImporteradRad {
                 datum: tolka_datum(datum).ok_or_else(|| Fel::regel(format!("ogiltigt datum '{datum}'")))?,
-                text: falt(k.text).to_string(),
+                text,
                 ore: Ore::parse_kr(belopp)?,
                 saldo_ore: match k.saldo.map(falt) {
                     Some(s) if !s.is_empty() => Some(Ore::parse_kr(s)?),
@@ -222,7 +243,10 @@ fn gissa_kolumner(rubriker: &[String], data: &[&csv::StringRecord]) -> Option<Ko
         let bokstaver = |i: usize| data.iter().filter_map(|p| p.get(i)).flat_map(str::chars).filter(|c| c.is_alphabetic()).count();
         (0..antal).filter(|&i| ledig(i)).max_by_key(|&i| (bokstaver(i), std::cmp::Reverse(i)))
     })?;
-    Some(Kolumner { datum, text, belopp, saldo })
+    let referens = med_rubrik(rubriker, &["referens", "ref", "reference"], |i| {
+        ledig(i) && i != text && !datumkolumn(i)
+    });
+    Some(Kolumner { datum, text, belopp, saldo, referens })
 }
 
 /// Vad som ska förhandsgranskas. Det som utelämnas gissas.

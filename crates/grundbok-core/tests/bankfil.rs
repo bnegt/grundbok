@@ -49,7 +49,7 @@ impl Miljo {
 }
 
 fn kol(datum: usize, text: usize, belopp: usize, saldo: Option<usize>) -> Option<Kolumner> {
-    Some(Kolumner { datum, text, belopp, saldo })
+    Some(Kolumner { datum, text, belopp, saldo, referens: None })
 }
 
 #[tokio::test]
@@ -137,7 +137,7 @@ async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
         n
     };
     let forsta = "Datum;Text;Meddelande;Belopp\n2025-03-01;Kortköp;Kaffe;-45,00\n";
-    let valda = Kolumner { datum: 0, text: 2, belopp: 3, saldo: None };
+    let valda = Kolumner { datum: 0, text: 2, belopp: 3, saldo: None, referens: None };
     assert_ne!(m.granska(forsta).await.fil.unwrap().kolumner, Some(valda));
     bankfil::spara_kolumnval(&m.db, &m.ctx, &fil(forsta), valda).await.unwrap();
     let nasta = m.granska("Datum;Text;Meddelande;Belopp\n2025-04-01;Kortköp;Bensin;-450,00\n").await;
@@ -160,9 +160,34 @@ async fn kolumnvalet_sparas_till_nasta_fil_med_samma_rubriker() {
     assert_eq!(mallar().await, 1);
 }
 
+#[tokio::test]
+async fn swedbank_referens_slas_ihop_med_beskrivning_och_gar_att_stanga_av() {
+    let m = miljo().await;
+    let csv = "Bokföringsdag,Referens,Beskrivning,Belopp,Bokfört saldo\n\
+               2026-03-02,\"12345\",\"Överföring via internet\",-500.00,1000.00\n\
+               2026-03-03,\"ICA Nära\",\"ICA Nära\",-120.00,880.00\n\
+               2026-03-04,\"\",\"Bankavgift\",-25.00,855.00\n";
+    let g = m.granska(csv).await;
+    let form = g.fil.unwrap();
+    assert_eq!(
+        form.kolumner,
+        Some(Kolumner { datum: 0, text: 2, belopp: 3, saldo: Some(4), referens: Some(1) })
+    );
+    assert_eq!(g.rader[0].data.text, "12345 – Överföring via internet");
+    assert_eq!(g.rader[1].data.text, "ICA Nära");
+    assert_eq!(g.rader[2].data.text, "Bankavgift");
+
+    // Stäng av referenskolumnen och spara valet
+    let utan_ref = Kolumner { datum: 0, text: 2, belopp: 3, saldo: Some(4), referens: None };
+    bankfil::spara_kolumnval(&m.db, &m.ctx, &fil(csv), utan_ref).await.unwrap();
+    let g2 = m.granska(csv).await;
+    assert_eq!(g2.fil.unwrap().kolumner, Some(utan_ref));
+    assert_eq!(g2.rader[0].data.text, "Överföring via internet");
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
-    let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None };
+    let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None, referens: None };
     let fil = "Datum;Text;Belopp\n2025-01-02;Hyra;-100,00\n2025-01-03;Fel;abc\n";
     for fil in [fil.to_string(), fil.replace('\n', "\r\n")] {
         let t = grundbok_core::bankfil::las_csv(&fil, b';', kolumner, 1);

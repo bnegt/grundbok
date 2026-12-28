@@ -2506,6 +2506,8 @@ pub struct BankImportReq {
     #[serde(default = "default_belopp_col")]
     pub belopp_col: usize,
     pub saldo_col: Option<usize>,
+    #[serde(default)]
+    pub referens_col: Option<usize>,
     /// Raden med rubrikerna i en CSV-fil. Rader till och med den hoppas över.
     #[serde(default = "default_rubrikrad")]
     pub rubrikrad: usize,
@@ -2572,8 +2574,13 @@ async fn importera_bank_ep(
     let min_ratt = if q.dry_run { "las" } else { "skriv" };
     let ctx = authenticate(&state, &headers, company_id, min_ratt).await?;
 
-    let kolumner =
-        Kolumner { datum: req.datum_col, text: req.text_col, belopp: req.belopp_col, saldo: req.saldo_col };
+    let kolumner = Kolumner {
+        datum: req.datum_col,
+        text: req.text_col,
+        belopp: req.belopp_col,
+        saldo: req.saldo_col,
+        referens: req.referens_col,
+    };
     let valda = req.valda.as_deref();
     let mut avgransare = b';';
     let (markerade, inklistrad) = match req.format.as_str() {

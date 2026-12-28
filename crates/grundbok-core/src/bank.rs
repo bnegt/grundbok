@@ -92,7 +92,7 @@ pub fn tolka_csv(
     saldo_col: Option<usize>,
 ) -> Result<Vec<ImporteradRad>> {
     let text = std::str::from_utf8(data).map_err(|_| Fel::regel("Filen är inte i UTF-8"))?;
-    let kolumner = Kolumner { datum: datum_col, text: text_col, belopp: belopp_col, saldo: saldo_col };
+    let kolumner = Kolumner { datum: datum_col, text: text_col, belopp: belopp_col, saldo: saldo_col, referens: None };
     let rader = bankfil::las_csv(text, delimiter, kolumner, 1).valj(None)?;
     Ok(rader.into_iter().map(|(r, _)| r).collect())
 }

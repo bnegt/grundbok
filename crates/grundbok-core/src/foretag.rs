@@ -43,6 +43,8 @@ pub struct Foretag {
     pub avlasare: String,
     pub claude_modell: String,
     pub lokal_modell: String,
+    /// Så länge gamla värden utanför bokföringen sparas i händelseloggen. 0 = för alltid.
+    pub logg_manader: i64,
 }
 
 impl Foretag {
@@ -731,6 +733,7 @@ pub struct UppdateraForetag {
     pub verksamhet: Option<String>,
     pub arkivplats: Option<String>,
     pub ovriga_bokforingar: Option<String>,
+    pub logg_manader: Option<i64>,
 }
 
 /// Uppdaterar företagets uppgifter (adress, betalningsuppgifter m.m.) och loggar ändringen.
@@ -743,6 +746,9 @@ pub async fn uppdatera_foretag(
         if v < 0 {
             return Err(Fel::regel("Betalningsvillkor kan inte vara negativt"));
         }
+    }
+    if andring.logg_manader.is_some_and(|m| !(0..=1200).contains(&m)) {
+        return Err(Fel::regel("Loggens lagringstid ska vara 0–1200 månader. 0 är för alltid."));
     }
     if let Some(ref n) = andring.namn {
         if n.trim().is_empty() {
@@ -806,7 +812,7 @@ pub async fn uppdatera_foretag(
          namn = ?, orgnr = ?, momsregnr = ?, adress = ?, postnr = ?, ort = ?, sate = ?, \
          i_likvidation = ?, epost = ?, telefon = ?, bankgiro = ?, plusgiro = ?, swish = ?, \
          iban = ?, f_skatt = ?, momsregistrerad = ?, betalningsvillkor = ?, verksamhet = ?, \
-         arkivplats = ?, ovriga_bokforingar = ? \
+         arkivplats = ?, ovriga_bokforingar = ?, logg_manader = ? \
          WHERE id = ?",
     )
     .bind(namn)
@@ -829,6 +835,7 @@ pub async fn uppdatera_foretag(
     .bind(verksamhet)
     .bind(arkivplats)
     .bind(ovriga_bokforingar)
+    .bind(andring.logg_manader.unwrap_or(fore.logg_manader))
     .bind(ctx.id())
     .execute(&mut *tx)
     .await?;

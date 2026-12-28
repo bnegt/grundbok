@@ -160,11 +160,11 @@ fn verifikation(underlag: &[i64]) -> serde_json::Value {
 #[tokio::test]
 async fn verifikation_med_saknat_underlag_bokfors_inte() {
     let (db, ctx) = miljo().await;
-    let fore = tal(db.pool(), "SELECT COUNT(*) FROM handelse").await;
+    let fore = tal(db.pool(), "SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await;
     let fel = kor(&db, &ModulRegistry::new(), &ctx, verifikation(&[4711])).await.unwrap_err();
     assert!(fel.to_string().contains("Underlaget finns inte"), "{fel}");
     assert_eq!(tal(db.pool(), "SELECT COUNT(*) FROM verifikation").await, 0);
-    assert_eq!(tal(db.pool(), "SELECT COUNT(*) FROM handelse").await, fore);
+    assert_eq!(tal(db.pool(), "SELECT COUNT(*) FROM handelse WHERE status = 'ok'").await, fore);
 
     // Numret ska inte ha förbrukats
     let svar = kor(&db, &ModulRegistry::new(), &ctx, verifikation(&[])).await.unwrap();

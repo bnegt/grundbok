@@ -335,38 +335,20 @@ fn kan_rattas_statiskt(ver: &Verifikation) -> Option<String> {
     None
 }
 
-async fn kan_rattas_tx(
-    tx: &mut SkrivTx<'_>,
-    ver: &Verifikation,
-) -> Result<Option<String>> {
+pub(crate) async fn kan_rattas_i(conn: &mut SqliteConnection, ver: &Verifikation) -> Result<Option<String>> {
     if let Some(hinder) = kan_rattas_statiskt(ver) {
         return Ok(Some(hinder));
     }
-    let redan: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
-            .bind(ver.id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if redan.is_some() {
-        return Ok(Some("Verifikationen är redan rättad.".to_string()));
-    }
-    Ok(None)
+    let redan: Option<(i64,)> = sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
+        .bind(ver.id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(redan.map(|_| "Verifikationen är redan rättad.".to_string()))
 }
 
 /// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
 pub async fn kan_rattas(db: &Db, ver: &Verifikation) -> Result<Option<String>> {
-    if let Some(hinder) = kan_rattas_statiskt(ver) {
-        return Ok(Some(hinder));
-    }
-    let redan: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
-            .bind(ver.id)
-            .fetch_optional(db.pool())
-            .await?;
-    if redan.is_some() {
-        return Ok(Some("Verifikationen är redan rättad.".to_string()));
-    }
-    Ok(None)
+    kan_rattas_i(&mut *db.pool().acquire().await?, ver).await
 }
 
 /// Rättar en verifikation genom att skapa en vändande verifikation (och valfritt en ny ersättande)
@@ -429,7 +411,7 @@ pub(crate) async fn ratta_tx(
     .await?
     .ok_or_else(|| Fel::saknas("Verifikationen finns inte"))?;
 
-    if let Some(hinder) = kan_rattas_tx(tx, &ver).await? {
+    if let Some(hinder) = kan_rattas_i(tx, &ver).await? {
         return Err(Fel::regel(hinder));
     }
 

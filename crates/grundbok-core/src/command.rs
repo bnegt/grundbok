@@ -462,6 +462,11 @@ pub enum Command {
         ar_id: i64,
         uppgifter: std::collections::BTreeMap<String, Option<serde_json::Value>>,
     },
+    /// Det i årsredovisningen (K2) som inte går att räkna ur bokföringen. Ersätter det som är sparat.
+    AbSparaK2Uppgifter {
+        ar_id: i64,
+        uppgifter: Box<crate::k2_ab::K2Uppgifter>,
+    },
     AbSparaGenomgang {
         ar_id: i64,
         /// Alla punkter i `closing/review`
@@ -762,6 +767,7 @@ impl Command {
             Self::AbTaBortBolagsskatt { .. } => "ab_ta_bort_bolagsskatt",
             Self::AbSparaSkattejusteringar { .. } => "ab_spara_skattejusteringar",
             Self::AbSparaInk2Uppgifter { .. } => "ab_spara_ink2_uppgifter",
+            Self::AbSparaK2Uppgifter { .. } => "ab_spara_k2_uppgifter",
             Self::AbSparaGenomgang { .. } => "ab_spara_genomgang",
             Self::SparaEgenAnstalld { .. } => "spara_egen_anstalld",
             Self::BokforEgenLon { .. } => "bokfor_egen_lon",
@@ -897,6 +903,7 @@ impl Command {
             CommandSpec { command: "ab_ta_bort_bolagsskatt", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför bolagsskatten igen."), beskrivning: "Vänd årets bolagsskatt, så att den kan räknas om" },
             CommandSpec { command: "ab_spara_skattejusteringar", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara skattemässiga justeringar och tidigare underskott (INK2S)" },
             CommandSpec { command: "ab_spara_ink2_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara uppgifter i INK2 som inte går att räkna ur bokföringen, till exempel fastighetsavgift. Går även när året är avslutat" },
+            CommandSpec { command: "ab_spara_k2_uppgifter", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara texter, noter, resultatdisposition och underskrifter till årsredovisningen (K2). Ersätter det som är sparat" },
             CommandSpec { command: "ab_spara_genomgang", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara att bokslutet är genomgånget, med vem och när" },
             CommandSpec { command: "spara_egen_anstalld", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Lön och födelsedatum döljs i loggen. Ändra uppgifterna direkt under Lön."), beskrivning: "Spara uppgifter för den enda anställda i ett aktiebolag" },
             CommandSpec { command: "bokfor_egen_lon", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför månadens egen lön och arbetsgivaravgifter i ett aktiebolag" },
@@ -1562,6 +1569,9 @@ async fn kor(
         }
         Command::AbSparaInk2Uppgifter { ar_id, uppgifter } => {
             serde_json::to_value(Box::pin(crate::ink2_blankett::spara(db, ctx, ar_id, &uppgifter)).await?)?
+        }
+        Command::AbSparaK2Uppgifter { ar_id, uppgifter } => {
+            serde_json::to_value(Box::pin(crate::k2_ab::spara(db, ctx, ar_id, &uppgifter)).await?)?
         }
         Command::AbSparaGenomgang { ar_id, klara } => {
             serde_json::to_value(Box::pin(ab_bokslut::spara_genomgang(db, ctx, ar_id, &klara)).await?)?

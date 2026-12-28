@@ -226,6 +226,14 @@ pub struct ArQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SieQuery {
+    pub ar_id: Option<i64>,
+    /// Bara saldon, utan verifikationer (SIE typ 1)
+    #[serde(default)]
+    pub bara_saldon: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AvskrivningQuery {
     pub ar_id: Option<i64>,
     /// Månader som en enskild firma har drivits under sitt första år. Räkenskapsårets längd om inget anges.
@@ -1496,11 +1504,15 @@ async fn sie4_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(company_id): Path<i64>,
-    Query(q): Query<ArQuery>,
+    Query(q): Query<SieQuery>,
 ) -> ApiResult<Response> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
-    let bytes = sie::exportera_pc8(&state.db, &ctx, &ar).await?;
+    let bytes = if q.bara_saldon {
+        sie::exportera_saldon_pc8(&state.db, &ctx, &ar).await?
+    } else {
+        sie::exportera_pc8(&state.db, &ctx, &ar).await?
+    };
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=IBM437")], bytes).into_response())
 }
 

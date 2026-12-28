@@ -756,3 +756,23 @@ mod k2 {
         assert_eq!((k2.uppgifter.verksamhet, k2.uppgifter.underskrifter[0].datum.as_str()), (u.verksamhet, ""));
     }
 }
+
+#[tokio::test]
+async fn sie_med_bara_saldon_har_inga_verifikationer() {
+    let m = miljo().await;
+    let ar24 = m.bokfor(2024, &[(1910, 25_000), (2081, -25_000), (1910, 1_000), (3004, -1_000)]).await;
+    bokslut::arsavslut(&m.db, &m.ctx, ar24.id).await.unwrap();
+    let ar = m.bokfor(2025, &[(1910, 2_000), (3004, -2_000)]).await;
+    let fil = grundbok_core::sie::exportera_saldon_pc8(&m.db, &m.ctx, &ar).await.unwrap();
+    let text = String::from_utf8_lossy(&fil).into_owned();
+    // Varken verifikationer, texter eller användarnamn följer med
+    let inte_konton: String = text.lines().filter(|r| !r.starts_with("#KONTO")).collect();
+    for ord in ["#VER", "#TRANS", "eva", "Prov"] {
+        assert!(!inte_konton.contains(ord), "{ord}");
+    }
+    for rad in ["#SIETYP 1", "#ORGNR 559222-3344", "#RAR -1 20240101 20241231", "#UB 0 1910 28000.00", "#UB -1 2099 -1000.00", "#IB 0 2098 -1000.00", "#RES 0 3004 -2000.00", "#RES -1 8999 1000.00"] {
+        assert!(text.lines().any(|r| r == rad), "{rad} saknas i\n{text}");
+    }
+    // Förra årets balans ska läsas ur #UB -1, där årets resultat ligger på 2099
+    assert!(text.find("#UB -1").unwrap() < text.find("#IB 0").unwrap());
+}

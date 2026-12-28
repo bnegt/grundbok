@@ -348,6 +348,28 @@ impl Miljo {
 
     async fn bolag(&mut self) {
         let c = self.foretag(Bolagsform::Ab, Metod::Faktura, false).await;
+        // Ett eget bolag, så att periodiseringen inte rör det andra bolagets skatt
+        let p = self.foretag(Bolagsform::Ab, Metod::Faktura, false).await;
+        let ver = self
+            .kor(&p, "bokfor_verifikation", json!({ "datum": "2024-10-01", "text": "Försäkring", "motpart": "Bolaget",
+                "rader": [{ "konto": 6310, "ore": 1_200_000 }, { "konto": 1910, "ore": -1_200_000 }] }))
+            .await;
+        let (rad, ar) = (ver["rader"][0]["id"].clone(), ver["verifikation"]["ar_id"].clone());
+        let satt = self.kor(&p, "satt_periodisering", json!({ "rad_id": rad, "fran": "2024-10-01", "tom": "2025-09-30" })).await;
+        self.kor(&p, "ta_bort_periodisering", json!({ "periodisering_id": satt["id"] })).await;
+        let satt = self.kor(&p, "satt_periodisering", json!({ "rad_id": rad, "fran": "2024-10-01", "tom": "2025-09-30" })).await;
+        let post = json!({ "ar_id": ar, "poster": [{ "periodisering_id": satt["id"] }] });
+        self.kor(&p, "bokfor_periodisering", post.clone()).await;
+        let bokning = self.tal("SELECT MAX(id) FROM periodiseringsbokning").await;
+        self.kor(&p, "angra_periodisering", json!({ "bokning_id": bokning })).await;
+        self.kor(&p, "bokfor_periodisering", post).await;
+        let nasta = self
+            .kor(&p, "bokfor_verifikation", json!({ "datum": "2025-02-01", "text": "Porto", "motpart": "Posten",
+                "rader": [{ "konto": 6250, "ore": 1_000 }, { "konto": 1910, "ore": -1_000 }] }))
+            .await["verifikation"]["ar_id"]
+            .clone();
+        self.kor(&p, "aterfor_periodisering", json!({ "ar_id": nasta })).await;
+
         self.bokfor(&c, "2024-01-02", &[(1910, 20_000_000), (3004, -20_000_000)]).await;
         self.bokfor(&c, "2024-01-03", &[(1250, 2_000_000), (1910, -2_000_000)]).await;
         let ar = self.ar(&c, 2024).await;

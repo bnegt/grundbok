@@ -126,6 +126,15 @@ pub async fn arsavslut_varningar(db: &Db, foretag_id: i64, ar_id: i64) -> Result
             ));
         }
     }
+    let period = crate::periodisering::oversikt(db, foretag_id, ar_id).await?;
+    let kvar = period.forslag.iter().filter(|f| f.vald).count();
+    if kvar > 0 {
+        varningar.push(format!(
+            "{kvar} post(er) på minst {} kr gäller delvis ett annat år och är inte periodiserade ({}).",
+            period.grans.ore.kr(),
+            period.grans.kalla
+        ));
+    }
     Ok(varningar)
 }
 
@@ -172,6 +181,13 @@ async fn arsavslut_hinder_fran(
         hinder.push(format!(
             "Tidigare räkenskapsår {} måste avslutas först.",
             tid.etikett()
+        ));
+    }
+
+    let ej_aterforda = crate::periodisering::att_aterfora(&mut *conn, ar).await?.len();
+    if ej_aterforda > 0 {
+        hinder.push(format!(
+            "{ej_aterforda} periodisering(ar) från förra året är inte återförda. Gör det under Bokslut → Periodisering."
         ));
     }
 

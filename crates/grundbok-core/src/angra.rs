@@ -253,6 +253,22 @@ async fn rattelse(conn: &mut SqliteConnection, kommando: &str, rader: &[Rad]) ->
             .await?;
             ar.map(|(id,)| kommandot("angra_avskrivning", json!({ "ar_id": id })))
         }
+        "bokfor_periodisering" => {
+            let mut forslag = Vec::new();
+            for r in rader.iter().filter(|r| r.slag == "Periodiseringsbokning" && r.handling == "ny") {
+                let (kan,): (bool,) = sqlx::query_as(
+                    "SELECT EXISTS (SELECT 1 FROM periodiseringsbokning b JOIN rakenskapsar a ON a.id = b.ar_id \
+                     WHERE b.id = ? AND b.angrad = 0 AND a.stangt = 0)",
+                )
+                .bind(r.objekt)
+                .fetch_one(&mut *conn)
+                .await?;
+                if kan {
+                    forslag.extend(kommandot("angra_periodisering", json!({ "bokning_id": r.objekt })));
+                }
+            }
+            (!forslag.is_empty()).then_some(forslag)
+        }
         "ab_bokfor_bolagsskatt" => {
             let ar: Option<(i64,)> = sqlx::query_as(
                 "SELECT v.ar_id FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id WHERE v.id = ? AND a.stangt = 0 \

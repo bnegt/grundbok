@@ -195,6 +195,11 @@ pub(crate) async fn bokfor_tx(
     indata: &NyVerifikation,
 ) -> Result<VerifikationMedRader> {
     let rader = validera_indata(indata, konton)?;
+    // Periodiseringar räknas inte med i momsen och får bokföras i en låst period, så källan är inte fri att välja
+    let periodisering = indata.kalla == crate::periodisering::KALLA;
+    if periodisering && !indata.i_last_period {
+        return Err(Fel::regel("En periodisering bokförs med kommandot bokfor_periodisering"));
+    }
 
     let ar = ar_for_tx(tx, ctx.id(), indata.datum).await?;
     if ar.stangt {
@@ -212,7 +217,7 @@ pub(crate) async fn bokfor_tx(
     if let Some(ref last_str) = ar.last_till {
         let last = NaiveDate::parse_from_str(last_str, "%Y-%m-%d")
             .map_err(|_| Fel::regel("Ogiltigt låsdatum"))?;
-        if indata.datum <= last && !(indata.kalla == "avskrivning" || bokslut_ok) {
+        if indata.datum <= last && !(indata.kalla == "avskrivning" || periodisering || bokslut_ok) {
             return Err(Fel::regel(format!(
                 "Perioden till och med {last_str} är låst. Välj ett senare datum."
             )));
@@ -320,6 +325,9 @@ fn kan_rattas_statiskt(ver: &Verifikation) -> Option<String> {
             )
         }
         "arsavslut" => return Some("Årsavslutet kan inte rättas.".to_string()),
+        crate::periodisering::KALLA => {
+            return Some("Ångra periodiseringen i stället, under Bokslut → Periodisering.".to_string())
+        }
         "utfardad" => {
             return Some(
                 "En utfärdad faktura rättas med en kreditfaktura.".to_string(),
@@ -341,9 +349,12 @@ pub(crate) async fn kan_rattas_i(conn: &mut SqliteConnection, ver: &Verifikation
     }
     let redan: Option<(i64,)> = sqlx::query_as("SELECT id FROM verifikation WHERE rattar_id = ? LIMIT 1")
         .bind(ver.id)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?;
-    Ok(redan.map(|_| "Verifikationen är redan rättad.".to_string()))
+    if redan.is_some() {
+        return Ok(Some("Verifikationen är redan rättad.".to_string()));
+    }
+    crate::periodisering::rattelsehinder(conn, ver.id).await
 }
 
 /// Kontrollerar om en verifikation kan rättas. Returnerar `None` om OK, annars orsaken.
@@ -559,8 +570,9 @@ pub(crate) async fn ratta_tx(
         .execute(&mut **tx)
         .await?;
 
-    // Underlagen följer med till den ersättande verifikationen
+    // Underlagen och perioderna följer med till den ersättande verifikationen
     if let Some(ref ersatt) = ny {
+        crate::periodisering::flytta_till(tx, ctx, ver.id, ersatt).await?;
         for (faktura_id, underlag_id) in &aktiva_kopplingar {
             sqlx::query(
                 "INSERT INTO koppling (verifikation_id, faktura_id, underlag_id, skapad_av_id) \
@@ -822,7 +834,7 @@ pub(crate) async fn momsrutor_fran(
          FROM verifikationrad r \
          JOIN verifikation v ON v.id = r.verifikation_id \
          JOIN rakenskapsar a ON a.id = v.ar_id \
-         WHERE a.foretag_id = ? AND v.datum >= ? AND v.datum <= ? AND v.kalla <> 'moms' \
+         WHERE a.foretag_id = ? AND v.datum >= ? AND v.datum <= ? AND v.kalla NOT IN ('moms', 'periodisering') \
          GROUP BY r.konto_id",
     )
     .bind(foretag_id)
@@ -923,6 +935,12 @@ pub struct VerifikationDetalj {
     pub kopplingar: Vec<crate::underlag::KopplingInfo>,
     pub rattar: Option<VerifikationRef>,
     pub rattas_av: Vec<VerifikationRef>,
+    /// Perioderna som är satta på raderna.
+    #[serde(default)]
+    pub perioder: Vec<crate::periodisering::Periodisering>,
+    /// Om raderna får märkas med en period.
+    #[serde(default)]
+    pub kan_periodiseras: bool,
 }
 
 /// En verifikation i en lista.
@@ -1049,7 +1067,7 @@ pub async fn hamta_verifikation(
     .fetch_all(db.pool())
     .await?;
 
-    let rattas_av = rattas_av_rows
+    let rattas_av: Vec<VerifikationRef> = rattas_av_rows
         .into_iter()
         .map(|(id, serie, nummer, datum, text, start, slut)| {
             let etikett = ar_etikett_fran_str(&start, &slut);
@@ -1062,7 +1080,11 @@ pub async fn hamta_verifikation(
         })
         .collect();
 
+    let perioder = crate::periodisering::for_verifikation(db, ver.id).await?;
+    let kan_periodiseras = crate::periodisering::far_markas(&ver, !rattas_av.is_empty());
     Ok(VerifikationDetalj {
+        perioder,
+        kan_periodiseras,
         verifikation: ver,
         ar_etikett,
         nr,

@@ -14,6 +14,8 @@ const BARA_GRUNDBOK: &[&str] = &[
     "pagaende_handelse",
     "egen_anstalld",
     "egen_loneutbetalning",
+    "periodisering",
+    "periodiseringsbokning",
 ];
 /// Kolumner som bara finns i Grundbok och får sitt standardvärde.
 const NYA_KOLUMNER: &[(&str, &str)] = &[
@@ -252,7 +254,7 @@ async fn alla_tabeller_falt_och_filer_flyttas() {
         let sokvag = format!("bokforing/{tabell}/{kol}.pdf");
         assert_eq!(std::fs::read_to_string(k.target.join("filer").join(&sokvag)).unwrap(), sokvag);
     }
-    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 25);
+    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 27);
     k.verifiera().await.unwrap();
 }
 
@@ -341,7 +343,7 @@ async fn avbruten_migrering_lamnar_malet_skyddat_och_tomt() {
     assert!(fel.to_string().contains("SHA-256"), "{fel}");
 
     let mal = k.mal().await;
-    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 25);
+    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 27);
     assert_eq!(antal(&mal, "SELECT COUNT(*) FROM verifikation").await, 0);
 }
 
@@ -357,7 +359,7 @@ async fn ny_korning_aterstaller_triggers_som_saknas_i_malet() {
 
     k.kor().await.unwrap();
 
-    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 25);
+    assert_eq!(antal(&mal, ANTAL_TRIGGERS).await, 27);
     let andring = sqlx::query("UPDATE verifikation SET text = 'x'").execute(mal.pool()).await;
     assert!(andring.unwrap_err().to_string().contains("kan inte ändras"));
     k.verifiera().await.unwrap();

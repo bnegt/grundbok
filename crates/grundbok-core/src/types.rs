@@ -54,8 +54,9 @@ impl Fel {
 pub type Result<T> = std::result::Result<T, Fel>;
 
 /// Belopp i ören (heltal). Debet är plus, kredit är minus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, sqlx::Type)]
 #[serde(transparent)]
+#[sqlx(transparent)]
 pub struct Ore(pub i64);
 
 impl Ore {

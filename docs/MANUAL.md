@@ -86,7 +86,7 @@ Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dat
 - Under **Offerter** skriver du offerter och följesedlar, utfärdar dem, laddar ner PDF, registrerar kundens svar, kopierar och gör en följesedel eller faktura av en offert.
 - Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Inventarier** lägger du in inventarier, ändrar eller tar bort dem, registrerar försäljning eller skrotning och bokför årets avskrivning (för enskild firma med huvudregel, alternativregel, full avskrivning eller utan avskrivning; för HB, KB och AB planenlig med eller utan överavskrivning). En bokförd avskrivning kan ångras och bokföras om.
-- Under **Bokslut** ser du vad som återstår innan året kan avslutas, tar upp obetalda fakturor vid årsskiftet om du har kontantmetoden och avslutar året. För aktiebolag sköter du också periodiseringsfonder, skattemässiga justeringar (INK2S), bolagsskatt, F-skattavräkning, genomgång före årsavslutet samt årsstämma med vinstdisposition och stämmoprotokoll som PDF. När året är avslutat sparar du årsbokslut (K1) eller årsredovisning (K2) som PDF och laddar upp det undertecknade exemplaret.
+- Under **Bokslut** ser du vad som återstår innan året kan avslutas, delar upp kostnader och intäkter som gäller flera år (perioden anger du på verifikationen), tar upp obetalda fakturor vid årsskiftet om du har kontantmetoden och avslutar året. För aktiebolag sköter du också periodiseringsfonder, skattemässiga justeringar (INK2S), bolagsskatt, F-skattavräkning, genomgång före årsavslutet samt årsstämma med vinstdisposition och stämmoprotokoll som PDF. När året är avslutat sparar du årsbokslut (K1) eller årsredovisning (K2) som PDF och laddar upp det undertecknade exemplaret.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas. Innan något är bokfört kan du även byta företagsform och första räkenskapsår, och innan den första fakturan är utfärdad sätta startnummer. Där finns också **Fakturamall** (logotyp, brevpapper, färg och förhandsvisning som PDF) samt **Delägare** för handels- och kommanditbolag (delägare, kapital och bekräftelse av resultatfördelning).
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Där finns även **Avstämning** mot kontoutdraget, **Köp utan kvitto** (för att komplettera bokförda bankköp med kvitto och moms), **Regler** (egna bankregler och förslag på återkommande rader) samt **Importer** (där du kan ångra en import där inget är bokfört).
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
@@ -270,6 +270,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
 | `GET /api/v1/companies/{id}/closing/k1/pdf` | Utkast till förenklat årsbokslut som PDF |
+| `GET /api/v1/companies/{id}/closing/accruals?ar_id=...` | Periodisering: gränsen och dess källa, förslag, bokförda och de som ska återföras |
 | `GET /api/v1/companies/{id}/closing/statements` | Sparade årsbokslut. Lägg till `/{sid}` eller `/{sid}/pdf` för ett av dem |
 | `GET /api/v1/companies/{id}/closing/k2` | K2-årsredovisning för AB som JSON (inkl. flerårsöversikt & jämförelseår) |
 | `GET /api/v1/companies/{id}/closing/k2/pdf` | Komplett 4-sidig K2-årsredovisning (PDF inkl. fastställelseintyg) |
@@ -352,6 +353,33 @@ En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fon
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
 `bokfor_bokslutsfordringar` tar upp obetalda fakturor på 1510 och 2440 per bokslutsdagen. Har fakturan redan betalats på det nya året rättas den betalningen, så att den går mot 1510 eller 2440 och beloppet inte räknas två gånger. Kreditfakturor från det nya året bokförs mot 1510. Har ett kvitto kompletterats efter bankraden vänds även den verifikationen, eftersom hela momsen då ligger på det gamla året. Rättelsen får betalningens datum, eller den första öppna dagen om perioden är låst. Provkörningen (`?dry_run=true`) visar även rättelserna.
+
+### Periodisering över årsskiftet
+
+En kostnad eller intäkt som gäller flera år, till exempel en försäkring, kan delas upp mellan åren. Det är aldrig tvingande.
+
+| Kommando | Gör |
+|---|---|
+| `satt_periodisering` | Anger perioden (`fran`, `tom`) för en verifikationsrad (`rad_id`) på konto 3000–8799. Inget bokförs |
+| `ta_bort_periodisering` | Tar bort perioden |
+| `bokfor_periodisering` | Bokför valda `poster`: `[{ "periodisering_id": 1, "interimskonto": 1790 }]` på årets sista dag. Finns nästa räkenskapsår bokförs återföringen direkt. Kan provköras |
+| `aterfor_periodisering` | Återför förra årets periodiseringar på årets första dag. Kan provköras |
+| `angra_periodisering` | Tar ut en periodisering och dess återföring, så länge året är öppet. Kan provköras |
+
+- **Beloppet** delas lika mellan månaderna. Börjar eller slutar perioden mitt i en månad räknas dagar. Räcker perioden över flera år räknas resten ut vid varje bokslut.
+- **Kontot** är 1790 för tillgångar och 2990 för skulder. Använder företaget ett särskilt konto, till exempel 1730 för försäkringar, föreslås det. Du kan byta konto inom 17xx eller 29xx.
+- **Det omvända** fungerar också: en kostnad som bokförs i januari men gäller december tas upp det gamla året.
+- **Momsen** påverkas inte. Därför går det att periodisera även när momsperioden är redovisad och låst.
+- **Rättas** verifikationen följer perioden med till den nya, om samma konto finns kvar. Är den periodiserad i ett öppet bokslut ångras periodiseringen först.
+- `arsavslut` nekas om förra årets periodiseringar inte är återförda.
+
+När det behövs beror på företagsformen:
+
+| Form | Regel |
+|---|---|
+| Aktiebolag (K2) | Under 7 000 kr behövs det inte, för år som börjar efter 2025-12-31. Tidigare år: 5 000 kr (BFNAR 2016:10 punkt 2.4) |
+| Handels- och kommanditbolag | Under 5 000 kr behövs det inte. 7 000 kr för år som börjar efter 2026-12-31, och frivilligt för år som slutar 2026-12-31 eller senare (BFNAR 2017:3 punkt 2.4) |
+| Enskild firma med förenklat årsbokslut | Bara förskott på mer än 5 000 kr där leveransen eller arbetet inte har börjat (BFNAR 2006:1 punkt 6.59 och 6.72) |
 
 ### Sälja, skrota och skriva av inventarier
 

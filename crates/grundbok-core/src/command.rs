@@ -31,6 +31,7 @@ use crate::kundfil;
 use crate::inventarier;
 use crate::modul::{self, DomanHandelse, HandelseArtikelRad, ModulRegistry};
 use crate::moms;
+use crate::periodisering;
 use crate::planenlig;
 use crate::sie;
 use crate::tjanst::{self, NyRad, NyVerifikation, ProvkorResultat, VerifikationMedRader};
@@ -398,6 +399,24 @@ pub enum Command {
     BokforBokslutsfordringar {
         ar_id: i64,
     },
+    SattPeriodisering {
+        rad_id: i64,
+        fran: NaiveDate,
+        tom: NaiveDate,
+    },
+    TaBortPeriodisering {
+        periodisering_id: i64,
+    },
+    BokforPeriodisering {
+        ar_id: i64,
+        poster: Vec<periodisering::Val>,
+    },
+    AterforPeriodisering {
+        ar_id: i64,
+    },
+    AngraPeriodisering {
+        bokning_id: i64,
+    },
     BokforMomsperiod {
         start: NaiveDate,
         slut: NaiveDate,
@@ -718,6 +737,11 @@ impl Command {
             Self::UndertecknaArsbokslut { .. } => "underteckna_arsbokslut",
             Self::SparaSystemdokumentation { .. } => "spara_systemdokumentation",
             Self::BokforBokslutsfordringar { .. } => "bokfor_bokslutsfordringar",
+            Self::SattPeriodisering { .. } => "satt_periodisering",
+            Self::TaBortPeriodisering { .. } => "ta_bort_periodisering",
+            Self::BokforPeriodisering { .. } => "bokfor_periodisering",
+            Self::AterforPeriodisering { .. } => "aterfor_periodisering",
+            Self::AngraPeriodisering { .. } => "angra_periodisering",
             Self::BokforMomsperiod { .. } => "bokfor_momsperiod",
             Self::AterkallaMomsperiod { .. } => "aterkalla_momsperiod",
             Self::SattIngaendeBalans { .. } => "satt_ingaende_balans",
@@ -848,6 +872,11 @@ impl Command {
             CommandSpec { command: "underteckna_arsbokslut", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Ett undertecknat årsbokslut är låst."), beskrivning: "Koppla undertecknat exemplar (underlag) till ett upprättat årsbokslut och lås det" },
             CommandSpec { command: "spara_systemdokumentation", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Systemdokumentationen måste bevaras. Spara en ny version i stället."), beskrivning: "Spara en ny låst version av systemdokumentationen (5 kap. 11 § BFL)" },
             CommandSpec { command: "bokfor_bokslutsfordringar", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför obetalda kund- och leverantörsfakturor mot 1510/2440 på bokslutsdagen (kontantmetoden)" },
+            CommandSpec { command: "satt_periodisering", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ange vilken period en verifikationsrad gäller. Inget bokförs" },
+            CommandSpec { command: "ta_bort_periodisering", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort perioden från en verifikationsrad" },
+            CommandSpec { command: "bokfor_periodisering", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför valda periodiseringar på bokslutsdagen, och återföringen om nästa år finns" },
+            CommandSpec { command: "aterfor_periodisering", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Återför förra årets periodiseringar på årets första dag" },
+            CommandSpec { command: "angra_periodisering", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Bokför periodiseringen igen."), beskrivning: "Ta ut en bokförd periodisering och dess återföring" },
             CommandSpec { command: "bokfor_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför momsredovisning för period och lås perioden till slutdatum" },
             CommandSpec { command: "aterkalla_momsperiod", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Nej("Momsperioden är redan vänd i bokföringen. Bokför den igen i stället."), beskrivning: "Återkalla senaste momsperioden med vändande verifikation och lås upp perioden" },
             CommandSpec { command: "satt_ingaende_balans", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Kommando, beskrivning: "Ange ingående balans för företagets första räkenskapsår" },
@@ -1426,6 +1455,34 @@ async fn kor(
         }
         Command::SparaSystemdokumentation { text } => {
             serde_json::to_value(Box::pin(bokslut::spara_dokumentation(db, ctx, &text)).await?)?
+        }
+        Command::SattPeriodisering { rad_id, fran, tom } => {
+            serde_json::to_value(Box::pin(periodisering::satt(db, ctx, rad_id, fran, tom)).await?)?
+        }
+        Command::TaBortPeriodisering { periodisering_id } => {
+            Box::pin(periodisering::ta_bort(db, ctx, periodisering_id)).await?;
+            serde_json::json!({ "periodisering_id": periodisering_id })
+        }
+        Command::BokforPeriodisering { ar_id, poster } => {
+            if dry_run {
+                serde_json::to_value(Box::pin(periodisering::provkor_bokfor(db, ctx, ar_id, &poster)).await?)?
+            } else {
+                serde_json::to_value(Box::pin(periodisering::bokfor(db, ctx, ar_id, &poster)).await?)?
+            }
+        }
+        Command::AterforPeriodisering { ar_id } => {
+            if dry_run {
+                serde_json::to_value(Box::pin(periodisering::provkor_aterfor(db, ctx, ar_id)).await?)?
+            } else {
+                serde_json::to_value(Box::pin(periodisering::aterfor(db, ctx, ar_id)).await?)?
+            }
+        }
+        Command::AngraPeriodisering { bokning_id } => {
+            if dry_run {
+                serde_json::to_value(Box::pin(periodisering::provkor_angra(db, ctx, bokning_id)).await?)?
+            } else {
+                serde_json::to_value(Box::pin(periodisering::angra(db, ctx, bokning_id)).await?)?
+            }
         }
         Command::BokforBokslutsfordringar { ar_id } => {
             if dry_run {

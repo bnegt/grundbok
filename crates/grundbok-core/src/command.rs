@@ -602,7 +602,7 @@ impl Command {
             CommandSpec { command: "bokfor_kundforlust", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför konstaterad kundförlust (6351 + momsjustering mot 1510)" },
             CommandSpec { command: "betala_leverantorsfaktura", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera hel- eller delbetalning av leverantörsfaktura (2440 eller kontantmetoden, valfri bankrad och växelkurs)" },
             CommandSpec { command: "skapa_dokument", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa och numrera offert eller följesedel" },
-            CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
+            CommandSpec { command: "bokfor_bankrad", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Bokför en importerad bankrad mot valt motkonto" },
             CommandSpec { command: "koppla_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Koppla en bankrad till en verifikation som redan är bokförd" },
             CommandSpec { command: "ignorera_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Hoppa över en ohantrad bankrad (sätt status till ignorerad)" },
             CommandSpec { command: "aterstall_bankrad", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta tillbaka en överhoppad bankrad till status ny" },
@@ -1007,9 +1007,10 @@ async fn kor(
             serde_json::to_value(dok)?
         }
         Command::BokforBankrad { bankrad_id, motkonto, text, motpart } => {
-            serde_json::to_value(
-                bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?,
-            )?
+            let ver = bank::bokfor_bankrad(db, ctx, bankrad_id, motkonto, text.as_deref(), &motpart).await?;
+            let datum = NaiveDate::parse_from_str(&ver.verifikation.datum, "%Y-%m-%d")
+                .map_err(|_| Fel::regel("Ogiltigt verifikationsdatum"))?;
+            verifikationssvar(db, ctx, ver, datum, dry_run).await?
         }
         Command::KopplaBankrad { bankrad_id, verifikation_id } => {
             serde_json::to_value(bank::koppla_bankrad(db, ctx, bankrad_id, verifikation_id).await?)?

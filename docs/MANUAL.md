@@ -270,6 +270,19 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 - `uppdatera_kund` ändrar en kund. `uppdatera_faktura_utkast` och `ta_bort_faktura_utkast` gäller bara fakturor som inte är utfärdade.
 - Företagets och kundens uppgifter sparas när en faktura, offert eller följesedel får sitt nummer. PDF-filen ändras därför inte om någon av dem senare byter adress eller bankgiro. För äldre fakturor utan sparat postnummer används dagens adress.
 
+### Offerter och följesedlar
+
+| Kommando | Gör |
+|---|---|
+| `skapa_dokument_utkast` | Utkast till `offert` eller `foljesedel`. Kan ha `datum`, `giltig_till`, `er_referens`, `markning`, `leveransadress`, `fraktsatt`, `kolli`, `vikt` och `meddelande` |
+| `uppdatera_dokument_utkast`, `ta_bort_dokument_utkast` | Gäller bara tills dokumentet har fått sitt nummer |
+| `utfarda_dokument` | Ger utkastet nästa nummer. En offert utan `giltig_till` gäller i 30 dagar |
+| `skapa_dokument` | Skapar och numrerar i ett steg |
+| `svara_pa_offert` | `ja`, `nej` eller `oppen` |
+| `kopiera_dokument` | Nytt utkast med samma innehåll |
+| `gor_foljesedel` | Utkast till följesedel av en offert (`dokument_id`) eller faktura (`faktura_id`) |
+| `gor_faktura_av_dokument` | Fakturautkast av en offert eller följesedel. Följesedelns datum blir leveransdatum. Utan `betalningsvillkor` gäller kundens eller företagets. Nekas om dokumentet redan hör till en faktura |
+
 ### Händelseloggen
 Allt som händer blir en händelse: vem, när, vilket kommando och hur det gick.
 

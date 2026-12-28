@@ -33,7 +33,6 @@ pub enum Angra {
 const OVRIGA: &[(&str, &str, Angra)] = &[
     ("importera_bank", "skriv", Angra::Aterstall),
     ("spara_kolumnval", "skriv", Angra::Aterstall),
-    ("gor_faktura_av_dokument", "skriv", Angra::Aterstall),
     ("ladda_upp_underlag", "skriv", Angra::Nej("En uppladdad fil tas inte bort. Markera den som bilaga i stället.")),
     ("skapa_foretag", "admin", Angra::Nej("Ett företag kan inte tas bort.")),
     ("skapa_anvandare", "admin", Angra::Nej("En användare kan inte tas bort.")),

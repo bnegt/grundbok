@@ -255,6 +255,10 @@ fn tokenize_sie_line(line: &str) -> Vec<String> {
 /// Importerar verifikationer från en SIE 4-fil i en enda transaktion (allt eller inget).
 /// Returnerar antal importerade verifikationer.
 pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<usize> {
+    importera_eller_prova(db, ctx, sie_innehall, false).await
+}
+
+async fn importera_eller_prova(db: &Db, ctx: &ForetagCtx, sie_innehall: &str, prov: bool) -> Result<usize> {
     let mut verifikationer: Vec<NyVerifikation> = Vec::new();
     let mut aktuell_ver: Option<(NaiveDate, String, Vec<NyRad>)> = None;
 
@@ -324,7 +328,11 @@ pub async fn importera(db: &Db, ctx: &ForetagCtx, sie_innehall: &str) -> Result<
     for ver in &verifikationer {
         tjanst::bokfor_tx(&mut tx, &konton, ctx, ver).await?;
     }
-    tx.commit().await?;
+    if prov {
+        tx.rollback().await?;
+    } else {
+        tx.commit().await?;
+    }
 
     Ok(verifikationer.len())
 }
@@ -380,6 +388,8 @@ pub struct SieImportGranskning {
     pub saknade_konton: Vec<u16>,
     pub ingaende_balans: Vec<SieIbRad>,
     pub varningar: Vec<String>,
+    /// Varför filen inte går att importera. `None` om provkörningen lyckades.
+    pub hinder: Option<String>,
 }
 
 fn siffror(s: &str) -> String {
@@ -512,7 +522,7 @@ pub async fn granska_import(
         .count();
     if utanfor_ar > 0 {
         varningar.push(format!(
-            "{utanfor_ar} verifikation(er) har datum som inte ligger i något öppet räkenskapsår."
+            "{utanfor_ar} verifikation(er) har datum som inte ligger i något öppet räkenskapsår. Kontrollera att filen gäller rätt år."
         ));
     }
 
@@ -537,7 +547,15 @@ pub async fn granska_import(
         ));
     }
 
+    // Samma väg som importen, men allt rullas tillbaka
+    let hinder = match importera_eller_prova(db, ctx, sie_innehall, true).await {
+        Ok(_) => None,
+        Err(e @ (Fel::Regel(_) | Fel::Saknas(_) | Fel::Konflikt(_))) => Some(e.to_string()),
+        Err(e) => return Err(e),
+    };
+
     Ok(SieImportGranskning {
+        hinder,
         foretag_namn,
         orgnr,
         rakenskapsar,

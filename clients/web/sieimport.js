@@ -40,10 +40,12 @@ export async function sieImport({ foretag, adress, farSkriva, gaTill }) {
       const base64 = tillBase64(await fil.arrayBuffer());
       const { innehall, granskning: g } = await skicka(`/companies/${foretag.id}/reports/sie4/preview`, { base64 });
 
+      // Samma nyckel vid ett nytt försök, så att filen inte bokförs två gånger om svaret försvann
+      const nyckel = crypto.randomUUID();
       const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
-      const kanImportera = g.antal_verifikationer > 0 && g.saknade_konton.length === 0;
+      const kanImportera = g.antal_verifikationer > 0 && !g.hinder;
 
-      granskning.replaceChildren(
+      granskning.replaceChildren(el("div", {},
         el("h2", {}, "Granskning av SIE-filen"),
         el("dl", {},
           uppgift("Företag i filen", g.foretag_namn),
@@ -51,10 +53,11 @@ export async function sieImport({ foretag, adress, farSkriva, gaTill }) {
           uppgift("Räkenskapsår i filen", g.rakenskapsar.map(([s, e]) => `${s} – ${e}`).join(", ")),
           uppgift("Antal verifikationer", String(g.antal_verifikationer)),
           uppgift("Ingående balans i filen", g.ingaende_balans.length > 0
-            ? `${g.ingaende_balans.length} konton (importeras separat under Ingående balans)`
+            ? `${g.ingaende_balans.length} konton (importeras inte, ange dem under Företaget → Ingående balans)`
             : "Ingen")),
         g.saknade_konton.length > 0 && el("p", { class: "fel", role: "alert" },
           `Följande konton saknas eller är inaktiva i kontoplanen: ${g.saknade_konton.join(", ")}. Aktivera eller lägg till dem före import.`),
+        g.hinder && g.saknade_konton.length === 0 && el("p", { class: "fel", role: "alert" }, `Filen går inte att importera: ${g.hinder}`),
         ...g.varningar.map((v) => el("p", { class: "fel", role: "alert" }, v)),
         g.ingaende_balans.length > 0 && el("details", {},
           el("summary", {}, `Visa ingående balans ur filen (${g.ingaende_balans.length} konton)`),
@@ -62,14 +65,14 @@ export async function sieImport({ foretag, adress, farSkriva, gaTill }) {
             el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Konto"), el("th", { scope: "col", class: "tal" }, "Belopp"))),
             el("tbody", {}, g.ingaende_balans.map((r) => el("tr", {}, el("td", {}, r.konto), el("td", { class: "tal" }, `${kr(r.ore)} kr`)))))),
         el("p", { class: "fel" },
-          "Viktigt: Importen går inte att ångra. De importerade verifikationerna bokförs direkt och kan därefter bara rättas en och en."),
+          "Importen går inte att ångra. De importerade verifikationerna bokförs direkt och kan därefter bara rättas en och en."),
         kanImportera && el("p", {}, el("button", {
           type: "button",
           onclick: async (e) => {
             e.target.disabled = true;
             fel.textContent = "";
             try {
-              const res = await utfor(foretag.id, "importera_sie4", { innehall }, crypto.randomUUID());
+              const res = await utfor(foretag.id, "importera_sie4", { innehall }, nyckel);
               status.textContent = `${res.importerade} verifikationer importerades.`;
               granskning.replaceChildren(
                 el("p", { role: "status" }, `${res.importerade} verifikationer har bokförts.`),
@@ -80,7 +83,7 @@ export async function sieImport({ foretag, adress, farSkriva, gaTill }) {
             }
           },
         }, `Importera ${g.antal_verifikationer} verifikationer`)),
-      );
+      ));
     }),
     fel,
     status,

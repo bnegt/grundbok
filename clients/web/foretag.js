@@ -3,6 +3,7 @@ import { aiInstallningar } from "./ai.js";
 import { bankkonton } from "./bankkonton.js";
 import { delagare } from "./delagare.js";
 import { exportera } from "./export.js";
+import { ingaendeBalans } from "./ingaendebalans.js";
 import { sieImport } from "./sieimport.js";
 import { medlemmar } from "./medlemmar.js";
 import { nycklar } from "./nycklar.js";
@@ -65,6 +66,7 @@ export function foretaget(sida) {
   if (sida.del === "delagare") return delagare(sida);
   if (sida.del === "bankkonton") return bankkonton(sida);
   if (sida.del === "export") return exportera(sida);
+  if (sida.del === "ingaende-balans") return ingaendeBalans(sida);
   if (sida.del === "sie") return sieImport(sida);
   if (sida.del === "nycklar") return nycklar(sida);
   if (sida.del === "anvandare") return medlemmar(sida);
@@ -72,12 +74,13 @@ export function foretaget(sida) {
   return sida.del === "mall" ? fakturamall(sida) : uppgifterna(sida);
 }
 
-async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }) {
+async function uppgifterna({ foretag, farSkriva, farAdministrera, bytNamn, adress, gaTill }) {
   const [f, fakturor, ar] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`),
     hamta(`/companies/${foretag.id}/fiscal-years`)]);
   const rubrik = [el("h1", {}, "Företaget"), (f.form === "hb" || f.form === "kb")
     && el("p", {}, el("a", { href: `${adress}/delagare` }, "Delägare och fördelning av resultatet")),
     el("p", {}, el("a", { href: `${adress}/export` }, "Exportera bokföringen med kvitton och filer")),
+    el("p", {}, el("a", { href: `${adress}/ingaende-balans` }, "Ingående balans (första räkenskapsåret)")),
     farSkriva && el("p", {}, el("a", { href: `${adress}/sie` }, "Importera SIE 4-fil")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/bankkonton` }, "Bankkonton")),
     farAdministrera && el("p", {}, el("a", { href: `${adress}/ai` }, "AI och kvittoavläsning")),

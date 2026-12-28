@@ -2865,6 +2865,60 @@ async fn skapa_plugin_session_ep(
 }
 
 #[derive(Deserialize)]
+struct KonteringsmallPreviewReq {
+    #[serde(default)]
+    mall_id: Option<i64>,
+    #[serde(default)]
+    fardig_kod: Option<String>,
+    #[serde(default)]
+    rader: Vec<grundbok_core::konteringsmall::MallRad>,
+    #[serde(default)]
+    total_ore: Option<i64>,
+}
+
+async fn lista_konteringsmallar_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let form = Bolagsform::parse(&foretag.form)?;
+    let egna = grundbok_core::konteringsmall::lista(&state.db, ctx.id()).await?;
+    let fardiga = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad);
+    Ok(Json(serde_json::json!({ "egna": egna, "fardiga": fardiga })))
+}
+
+async fn forhandsvisa_konteringsmall_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Json(req): Json<KonteringsmallPreviewReq>,
+) -> ApiResult<Json<grundbok_core::konteringsmall::MallForhandsvisning>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let (text, motpart, rader) = if let Some(id) = req.mall_id {
+        let m = grundbok_core::konteringsmall::hamta(&state.db, ctx.id(), id).await?;
+        (m.text, m.motpart, m.rader)
+    } else if let Some(kod) = req.fardig_kod.as_deref() {
+        let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+        let form = Bolagsform::parse(&foretag.form)?;
+        let m = grundbok_core::konteringsmall::fardiga_mallar(form, foretag.momsregistrerad)
+            .into_iter()
+            .find(|f| f.kod == kod)
+            .ok_or_else(|| Fel::saknas("Den färdiga konteringsmallen finns inte"))?;
+        (m.text, m.motpart, m.rader)
+    } else {
+        (String::new(), String::new(), req.rader)
+    };
+    let beraknade = grundbok_core::konteringsmall::berakna_rader(&state.db, ctx.id(), &rader, req.total_ore).await?;
+    Ok(Json(grundbok_core::konteringsmall::MallForhandsvisning {
+        text,
+        motpart,
+        rader: beraknade,
+    }))
+}
+
+#[derive(Deserialize)]
 struct SieAvkodaReq {
     #[serde(default)]
     base64: String,
@@ -2876,7 +2930,7 @@ async fn granska_sie4_ep(
     Path(company_id): Path<i64>,
     Json(req): Json<SieAvkodaReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ctx = authenticate(&state, &headers, company_id, "skriv").await?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.base64.trim())
         .map_err(|_| Fel::regel("Ogiltig base64-kodad SIE-fil"))?;
@@ -3040,6 +3094,37 @@ async fn lista_momsperioder_ep(
 ) -> ApiResult<Json<Vec<grundbok_core::moms::Momsperiod>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     Ok(Json(grundbok_core::moms::lista(&state.db, ctx.id()).await?))
+}
+
+async fn momsperiod_eskd_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((company_id, period_id)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let period: grundbok_core::moms::Momsperiod = sqlx::query_as(
+        "SELECT * FROM momsperiod WHERE id = ? AND foretag_id = ? AND aterkallad = 0",
+    )
+    .bind(period_id)
+    .bind(ctx.id())
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(Fel::Databas)?
+    .ok_or_else(|| Fel::saknas("Redovisad momsperiod finns inte"))?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let xml = grundbok_core::moms::skapa_eskd_xml(&foretag.orgnr, &period)?;
+    let filnamn = format!("momsdeklaration-{}-{}.xml", period.start, period.slut);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=ISO-8859-1".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filnamn}\""),
+            ),
+        ],
+        xml,
+    )
+        .into_response())
 }
 
 async fn giltiga_momsperioder_ep(
@@ -3412,6 +3497,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/companies/{company_id}/vouchers",
             get(lista_verifikationer_ep).post(bokfor_ep),
         )
+        .route("/api/v1/companies/{company_id}/voucher-templates", get(lista_konteringsmallar_ep))
+        .route("/api/v1/companies/{company_id}/voucher-templates/preview", post(forhandsvisa_konteringsmall_ep))
         .route(
             "/api/v1/companies/{company_id}/vouchers/{voucher_id}",
             get(hamta_verifikation_ep),
@@ -3439,6 +3526,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))
         .route("/api/v1/companies/{company_id}/vat-periods", get(lista_momsperioder_ep))
+        .route("/api/v1/companies/{company_id}/vat-periods/{period_id}/eskd", get(momsperiod_eskd_ep))
         .route("/api/v1/companies/{company_id}/vat-periods/available", get(giltiga_momsperioder_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4", get(sie4_ep))
         .route("/api/v1/companies/{company_id}/reports/sie4/preview", post(granska_sie4_ep))

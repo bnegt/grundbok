@@ -631,6 +631,32 @@ pub enum Command {
     StangAvPlugin {
         namn: String,
     },
+    SkapaKonteringsmall {
+        namn: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        motpart: String,
+        rader: Vec<crate::konteringsmall::MallRad>,
+    },
+    UppdateraKonteringsmall {
+        mall_id: i64,
+        namn: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        motpart: String,
+        rader: Vec<crate::konteringsmall::MallRad>,
+    },
+    TaBortKonteringsmall {
+        mall_id: i64,
+    },
+    SparaVerifikationSomMall {
+        verifikation_id: i64,
+        namn: String,
+        #[serde(default)]
+        som_andelar: bool,
+    },
 }
 
 fn default_manuell() -> String {
@@ -747,6 +773,10 @@ impl Command {
             Self::RegistreraExternModul { .. } => "registrera_extern_modul",
             Self::AktiveraPlugin { .. } => "aktivera_plugin",
             Self::StangAvPlugin { .. } => "stang_av_plugin",
+            Self::SkapaKonteringsmall { .. } => "skapa_konteringsmall",
+            Self::UppdateraKonteringsmall { .. } => "uppdatera_konteringsmall",
+            Self::TaBortKonteringsmall { .. } => "ta_bort_konteringsmall",
+            Self::SparaVerifikationSomMall { .. } => "spara_verifikation_som_mall",
             Self::ValjAiLeverantor { .. } => "valj_ai_leverantor",
             Self::AngraHandelse { .. } => "angra_handelse",
             Self::UppdateraForetag { .. } => "uppdatera_foretag",
@@ -877,6 +907,10 @@ impl Command {
             CommandSpec { command: "registrera_extern_modul", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Registrera extern modul för UI-upptäckt" },
             CommandSpec { command: "aktivera_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Aktivera ett installerat plugin för företaget med godkända rättigheter" },
             CommandSpec { command: "stang_av_plugin", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Stäng av ett aktiverat plugin för företaget" },
+            CommandSpec { command: "skapa_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Skapa en konteringsmall för återkommande verifikationer" },
+            CommandSpec { command: "uppdatera_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra en sparad konteringsmall" },
+            CommandSpec { command: "ta_bort_konteringsmall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en sparad konteringsmall" },
+            CommandSpec { command: "spara_verifikation_som_mall", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Spara en befintlig verifikation som konteringsmall" },
             CommandSpec { command: "valj_ai_leverantor", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj AI-leverantör (ollama, strata, claude, codex, agy) och modell för företaget" },
             CommandSpec { command: "uppdatera_foretag", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Ändra företagets adress, betalningsuppgifter och övriga grunduppgifter" },
             CommandSpec { command: "byt_bokforingsmetod", kravd_ratt: "admin", stoder_dry_run: false, angra: Angra::Kommando, beskrivning: "Byt bokföringsmetod (kontant/faktura) om inget öppet räkenskapsår har verifikationer" },
@@ -1664,6 +1698,25 @@ async fn kor(
         }
         Command::StangAvPlugin { namn } => {
             serde_json::to_value(Box::pin(modul::stang_av_plugin(db, ctx, &namn)).await?)?
+        }
+        Command::SkapaKonteringsmall { namn, text, motpart, rader } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::skapa(db, ctx, &namn, &text, &motpart, &rader)).await?,
+            )?
+        }
+        Command::UppdateraKonteringsmall { mall_id, namn, text, motpart, rader } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::uppdatera(db, ctx, mall_id, &namn, &text, &motpart, &rader)).await?,
+            )?
+        }
+        Command::TaBortKonteringsmall { mall_id } => {
+            Box::pin(crate::konteringsmall::ta_bort(db, ctx, mall_id)).await?;
+            json!({ "borttagen": mall_id })
+        }
+        Command::SparaVerifikationSomMall { verifikation_id, namn, som_andelar } => {
+            serde_json::to_value(
+                Box::pin(crate::konteringsmall::spara_verifikation_som_mall(db, ctx, verifikation_id, &namn, som_andelar)).await?,
+            )?
         }
     };
 

@@ -2051,3 +2051,48 @@ async fn sie4_verifikation_har_registreringsdatum_och_ursprunglig_signatur() {
         "#GEN ska fortfarande ange vem som skapade exporten"
     );
 }
+
+#[tokio::test]
+async fn sie_granskning_visar_fel_och_bokfor_inget() {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "sie", "Sie", "sie@example.se", "hemligt123").await.unwrap();
+    let nytt = foretag::NyttForetag {
+        namn: "Importen AB".into(),
+        orgnr: "559111-2233".into(),
+        form: Bolagsform::Ab,
+        metod: Metod::Faktura,
+        momsregistrerad: false,
+        momsperiod: None,
+        ar_borjar: Some(1),
+    };
+    let f = foretag::skapa_foretag(&db, uid, nytt).await.unwrap();
+    let ctx = ForetagCtx::new(f.id, Actor::new(uid, "sie", "test"));
+    let fil = |orgnr: &str, kredit: &str, konto: u16| {
+        format!(
+            "#FNAMN \"Importen AB\"\r\n#ORGNR {orgnr}\r\n#RAR 0 20250101 20251231\r\n#IB 0 1930 100.00\r\n\
+             #VER A 1 20250310 \"Porto\"\r\n{{\r\n#TRANS {konto} {{}} 50.00\r\n#TRANS 1930 {{}} -{kredit}\r\n}}\r\n"
+        )
+    };
+    let antal = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM verifikation").fetch_one(db.pool()).await.unwrap();
+        n
+    };
+
+    let ratt = fil("559111-2233", "50.00", 6250);
+    let g = sie::granska_import(&db, &ctx, &ratt).await.unwrap();
+    assert_eq!((g.antal_verifikationer, g.hinder, g.ingaende_balans.len()), (1, None, 1));
+    assert_eq!(antal().await, 0, "granskningen bokför inget");
+
+    let g = sie::granska_import(&db, &ctx, &fil("556000-0175", "50.00", 6250)).await.unwrap();
+    assert!(g.varningar.iter().any(|v| v.contains("Organisationsnumret")), "{:?}", g.varningar);
+    let g = sie::granska_import(&db, &ctx, &fil("559111-2233", "40.00", 6250)).await.unwrap();
+    assert!(g.hinder.unwrap().contains("Debet och kredit"));
+    let g = sie::granska_import(&db, &ctx, &fil("559111-2233", "50.00", 6999)).await.unwrap();
+    assert_eq!(g.saknade_konton, [6999]);
+    assert!(g.hinder.is_some());
+
+    sie::importera(&db, &ctx, &ratt).await.unwrap();
+    let g = sie::granska_import(&db, &ctx, &ratt).await.unwrap();
+    assert!(g.varningar.iter().any(|v| v.contains("redan")), "{:?}", g.varningar);
+    assert_eq!(antal().await, 1);
+}

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+use chrono::Datelike;
 use grundbok_core::ai_providers::{Anslutning, Protokoll};
 use grundbok_core::avlasning::{self, las_av_med};
 use grundbok_core::foretag::{self, NyttForetag};
@@ -1039,4 +1040,29 @@ async fn aammdd_datum_och_forfallodag_kontrolleras_mot_dokumenttext() {
         "rätt tolkat 251023/251122 ska inte varna: {:?}",
         varningar_for(&u_ratt)
     );
+}
+
+#[tokio::test]
+async fn orderdatum_i_stallet_for_fakturadatum_ger_varning() {
+    let m = miljo(true).await;
+    let ar = grundbok_core::types::idag().year();
+    let dag = |md: &str| format!("{ar}-{md}");
+    let fall = [
+        // Svensk faktura med rubrik och datum på olika rader
+        (format!("BT /F1 12 Tf 20 350 Td (Faktura 8801 Exempel AB) Tj 0 -20 Td (Orderdatum Fakturadatum) Tj 0 -20 Td ({ar}-01-02 {ar}-01-03) Tj ET"), "faktura", "01-02", true),
+        (format!("BT /F1 12 Tf 20 350 Td (Faktura 8802 Exempel AB) Tj 0 -20 Td (Orderdatum Fakturadatum) Tj 0 -20 Td ({ar}-01-02 {ar}-01-03) Tj ET"), "faktura", "01-03", false),
+        // Engelsk faktura med datumet bredvid
+        (format!("BT /F1 12 Tf 20 350 Td (Invoice 8803 Example Ltd) Tj 0 -20 Td (Order date: 2 Jan {ar}) Tj 0 -20 Td (Invoice date: 3 Jan {ar}) Tj ET"), "faktura", "01-02", true),
+        // Kvitto utan fakturadatum
+        (format!("BT /F1 12 Tf 20 350 Td (Kvitto Exempelbutiken) Tj 0 -20 Td ({ar}-01-02 14:35 Kassa 3) Tj ET"), "kvitto", "01-02", false),
+    ];
+    for (strom, typ, last, varnar) in fall {
+        let (url, _) = server(200, ollama(&kvitto(json!({ "typ": typ, "datum": dag(last), "forfallodatum": "" }))), DIREKT);
+        let id = m.ladda_upp(&bygg_test_pdf(&strom)).await;
+        let u = m.las(id, &anslutning(Protokoll::Ollama, url)).await.unwrap().underlag;
+        assert_eq!(u.datum.as_deref(), Some(dag(last).as_str()));
+        let v: Vec<(String, String)> = serde_json::from_str(&u.varningar).unwrap();
+        let traff = v.iter().any(|(f, t)| f == "datum" && t.contains(&format!("ser ut att vara {}", dag("01-03"))));
+        assert_eq!(traff, varnar, "{strom}: {v:?}");
+    }
 }

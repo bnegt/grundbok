@@ -38,7 +38,7 @@ pub(crate) const SPARR_MINUTER: i64 = 15;
 pub const PROMPT_BAS: &str = r#"Du läser av svenska och utländska kvitton och fakturor för bokföring. Svara med JSON med fälten:
 - leverantor: butikens eller säljarens namn — den som skickat fakturan eller kvittot, aldrig mottagaren eller "fakturaadress". Använd avsändarens organisationsnummer, bankgiro eller webbadress som stöd. Lämna tomt ("") om säljaren inte går att läsa.
 - typ: "faktura" om det är en faktura, annars "kvitto".
-- datum: köpdatum eller fakturadatum (ÅÅÅÅ-MM-DD). Sex siffror i svenska dokument är ÅÅMMDD, t.ex. 251023 betyder 2025-10-23.
+- datum: fakturadatum, eller köpdatum om det är ett kvitto (ÅÅÅÅ-MM-DD). Ta aldrig orderdatum, beställningsdatum eller leveransdatum när fakturadatum finns. Sex siffror i svenska dokument är ÅÅMMDD, t.ex. 251023 betyder 2025-10-23.
 - forfallodatum: fakturans förfallodatum (ÅÅÅÅ-MM-DD), tomt för kvitto.
 - valuta: tre bokstäver, t.ex. SEK eller EUR.
 - total: slutsumman att betala inklusive moms (tal i kronor, eller null).
@@ -652,6 +652,159 @@ fn innehaller_siffermonster(text: &str, needle: &str) -> bool {
     false
 }
 
+/// Månadsnamn på svenska och engelska.
+const MANADER: [&[&str]; 12] = [
+    &["jan", "januari", "january"],
+    &["feb", "februari", "february"],
+    &["mar", "mars", "march"],
+    &["apr", "april"],
+    &["maj", "may"],
+    &["jun", "juni", "june"],
+    &["jul", "juli", "july"],
+    &["aug", "augusti", "august"],
+    &["sep", "sept", "september"],
+    &["okt", "oktober", "oct", "october"],
+    &["nov", "november"],
+    &["dec", "december"],
+];
+
+/// Ett ord i dokumentets text och var det står.
+struct Ordplats<'a> {
+    ord: &'a str,
+    start: usize,
+    slut: usize,
+}
+
+fn ordplatser(text: &str) -> Vec<Ordplats<'_>> {
+    let mut ut = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (c.is_alphanumeric(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                ut.push(Ordplats { ord: &text[s..i], start: s, slut: i });
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    ut
+}
+
+/// Datumet som börjar vid första ordet, och hur många ord det består av. `03/04/2026` kan vara både
+/// 3 april och 4 mars, så alla rimliga tolkningar följer med.
+fn datum_vid(text: &str, ord: &[Ordplats<'_>]) -> Option<(Vec<NaiveDate>, usize)> {
+    let i_ar = crate::types::idag().year();
+    let bygg = |y: &str, m: u32, d: &str| -> Option<NaiveDate> {
+        let ar: i32 = match y.len() {
+            4 => y.parse().ok()?,
+            2 => 2000 + y.parse::<i32>().ok()?,
+            _ => return None,
+        };
+        // Ett kundnummer kan se ut som ett datum. Bara nyliga år räknas.
+        (i_ar - 10..=i_ar + 1).contains(&ar).then(|| NaiveDate::from_ymd_opt(ar, m, d.parse().ok()?))?
+    };
+    let siffror = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let forsta = ord.first()?.ord;
+    if siffror(forsta) && matches!(forsta.len(), 6 | 8) {
+        let (y, md) = forsta.split_at(forsta.len() - 4);
+        return bygg(y, md[..2].parse().ok()?, &md[2..]).map(|d| (vec![d], 1));
+    }
+    let [a, b, c, ..] = ord else { return None };
+    let (mellan1, mellan2) = (&text[a.slut..b.start], &text[b.slut..c.start]);
+    let mut traffar: Vec<NaiveDate> = Vec::new();
+    if [a, b, c].iter().all(|o| siffror(o.ord) && o.ord.len() <= 4) {
+        if mellan1 != mellan2 || !matches!(mellan1, "-" | "/" | ".") {
+            return None;
+        }
+        let manad = |s: &str| s.parse::<u32>().unwrap_or(0);
+        traffar.extend(bygg(a.ord, manad(b.ord), c.ord));
+        traffar.extend(bygg(c.ord, manad(b.ord), a.ord));
+        if mellan1 == "/" {
+            traffar.extend(bygg(c.ord, manad(a.ord), b.ord));
+        }
+    } else if mellan1.chars().count() <= 3 && mellan2.chars().count() <= 3 {
+        let manad = |s: &str| {
+            let s = s.to_lowercase();
+            MANADER.iter().position(|namn| namn.contains(&s.as_str())).map(|i| i as u32 + 1)
+        };
+        if let Some(m) = manad(b.ord) {
+            traffar.extend(bygg(c.ord, m, a.ord));
+        } else if let Some(m) = manad(a.ord) {
+            traffar.extend(bygg(c.ord, m, b.ord));
+        }
+    }
+    (!traffar.is_empty()).then_some((traffar, 3))
+}
+
+/// Datum som dokumentet självt kallar fakturadatum. Varje träff har de tolkningar som är möjliga.
+///
+/// Rubriken kan stå före datumet eller i en rad ovanför, där flera rubriker följs av lika många datum:
+/// `Orderdatum Fakturadatum` och sedan `2026-10-08 2026-10-09`.
+fn markta_fakturadatum(text: &str) -> Vec<Vec<NaiveDate>> {
+    enum Del {
+        /// `true` för fakturadatum, `false` för andra datumrubriker
+        Rubrik(bool),
+        Datum(Vec<NaiveDate>),
+    }
+    /// Så långt från rubrikerna får datumet stå, i byte.
+    const MAX_AVSTAND: usize = 250;
+
+    let ord = ordplatser(text);
+    let mut delar: Vec<(Del, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < ord.len() {
+        if let Some((datum, antal)) = datum_vid(text, &ord[i..]) {
+            delar.push((Del::Datum(datum), ord[i].start, ord[i + antal - 1].slut));
+            i += antal;
+            continue;
+        }
+        let nu = ord[i].ord.to_lowercase();
+        let fore = i.checked_sub(1).map(|j| ord[j].ord.to_lowercase()).unwrap_or_default();
+        let efter = |n: usize| ord.get(i + n).map(|o| o.ord.to_lowercase()).unwrap_or_default();
+        let datumord = nu.ends_with("datum") || nu == "date";
+        let faktura = matches!(nu.as_str(), "fakturadatum" | "rechnungsdatum")
+            || (nu == "datum" && matches!(fore.as_str(), "faktura" | "fakturans" | "fakt"))
+            || (nu == "date" && matches!(fore.as_str(), "invoice" | "issue" | "bill" | "billing"))
+            || (nu == "date" && efter(1) == "of" && matches!(efter(2).as_str(), "issue" | "invoice"));
+        if datumord || nu.starts_with("förfall") || nu.starts_with("forfall") || nu == "tillhanda" {
+            // "Fakturadatum/Leveransdatum" är en rubrik för ett datum
+            match delar.last_mut() {
+                Some((Del::Rubrik(f), _, slut)) if text[*slut..ord[i].start].trim() == "/" => {
+                    *f |= faktura;
+                    *slut = ord[i].slut;
+                }
+                _ => delar.push((Del::Rubrik(faktura), ord[i].start, ord[i].slut)),
+            }
+        }
+        i += 1;
+    }
+
+    let mut ut = Vec::new();
+    let mut i = 0;
+    while i < delar.len() {
+        let rubriker = delar[i..].iter().take_while(|d| matches!(d.0, Del::Rubrik(_))).count();
+        if rubriker == 0 {
+            i += 1;
+            continue;
+        }
+        let datum = &delar[i + rubriker..];
+        let antal = datum.iter().take_while(|d| matches!(d.0, Del::Datum(_))).count();
+        for (n, (del, _, _)) in delar[i..i + rubriker].iter().enumerate() {
+            if !matches!(del, Del::Rubrik(true)) || antal < rubriker {
+                continue;
+            }
+            if let (Del::Datum(d), start, _) = &datum[n] {
+                if start - delar[i + rubriker - 1].2 <= MAX_AVSTAND {
+                    ut.push(d.clone());
+                }
+            }
+        }
+        i += rubriker + antal;
+    }
+    ut
+}
+
 /// Kontrollerar om ett datum förekommer i dokumentets text i något känt format.
 /// Sex siffror utan skiljetecken tolkas bara som svenskt `ÅÅMMDD` (aldrig `DDMMÅÅ`).
 fn datum_finns_i_text(d: NaiveDate, text: &str) -> bool {
@@ -692,21 +845,7 @@ fn datum_finns_i_text(d: NaiveDate, text: &str) -> bool {
         return true;
     }
 
-    // Skrivna månadsnamn på svenska och engelska, t.ex. "23 okt 2025" eller "Oct 23, 2025".
-    const MANADER: [&[&str]; 12] = [
-        &["jan", "januari", "january"],
-        &["feb", "februari", "february"],
-        &["mar", "mars", "march"],
-        &["apr", "april"],
-        &["maj", "may"],
-        &["jun", "juni", "june"],
-        &["jul", "juli", "july"],
-        &["aug", "augusti", "august"],
-        &["sep", "sept", "september"],
-        &["okt", "oktober", "oct", "october"],
-        &["nov", "november"],
-        &["dec", "december"],
-    ];
+    // Skrivna månadsnamn, t.ex. "23 okt 2025" eller "Oct 23, 2025".
     let manad_namn = MANADER[(m - 1) as usize];
     let dag_s = day.to_string();
     let dag_pad = format!("{day:02}");
@@ -763,7 +902,13 @@ fn granska(
         Some(_) => {}
     }
     if let (Some(d), Some(text)) = (kopdag, dokumenttext) {
-        if !datum_finns_i_text(d, text) {
+        let markta = markta_fakturadatum(text);
+        if let (Some(m), false) = (markta.first(), markta.iter().flatten().any(|m| *m == d)) {
+            varningar.push((
+                "datum",
+                format!("Fakturadatum i dokumentet ser ut att vara {}, men {d} lästes av. Kontrollera datumet.", m[0]),
+            ));
+        } else if !datum_finns_i_text(d, text) {
             varningar.push((
                 "datum",
                 format!("Datumet ({d}) finns inte i dokumentets text. Kontrollera att datumet lästs rätt."),
@@ -1176,4 +1321,47 @@ async fn paborja(db: &Db, ctx: &ForetagCtx, underlag_id: i64, a: &Anslutning) ->
     .last_insert_rowid();
     tx.commit().await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hittar_markt_fakturadatum() {
+        let ar = crate::types::idag().year();
+        let d = |m, dag| NaiveDate::from_ymd_opt(ar, m, dag).unwrap();
+        let hittar = |text: &str, ratt: NaiveDate| {
+            let text = text.replace("ÅR", &ar.to_string());
+            let m = markta_fakturadatum(&text);
+            assert!(m.iter().flatten().any(|x| *x == ratt), "{text:?} gav {m:?}");
+            assert!(!m.iter().flatten().any(|x| *x == d(10, 8)), "orderdatumet togs i {text:?}: {m:?}");
+        };
+        // Bredvid rubriken
+        hittar("Fakturadatum/Leveransdatum 09.10.ÅR\nBeställningsdatum 08.10.ÅR", d(10, 9));
+        hittar("Orderdatum: ÅR-10-08 Fakturadatum: ÅR-10-09 Förfallodatum: ÅR-11-08", d(10, 9));
+        hittar("Order date: October 8, ÅR\nInvoice date: October 9, ÅR", d(10, 9));
+        hittar("Date of issue 9 okt ÅR\nOrder date 8 okt ÅR", d(10, 9));
+        // Under rubriken
+        hittar("Fakturadatum\nÅR-10-09\nOrderdatum\nÅR-10-08", d(10, 9));
+        hittar("Orderdatum Fakturanr Fakturadatum\nÅR-10-08 8801 ÅR-10-09", d(10, 9));
+        hittar("Order date\nInvoice date\nDue date\n8 Oct ÅR\n9 Oct ÅR\n8 Nov ÅR", d(10, 9));
+        // Dag och månad kan vara omkastade, och då räknas båda
+        hittar("Invoice date 03/04/ÅR", d(3, 4));
+        hittar("Invoice date 03/04/ÅR", d(4, 3));
+    }
+
+    #[test]
+    fn gissar_inget_fakturadatum_utan_tydlig_rubrik() {
+        for text in [
+            "Kvitto\nDatum 2026-10-09 Kassa 3",
+            "Orderdatum 2026-10-08\nLeveransdatum 2026-10-09",
+            // Ett av datumen saknas, så det går inte att veta vilket som är vilket
+            "Orderdatum Fakturadatum Förfallodatum\n2026-10-08 2026-11-08",
+            "Fakturadatum\nKundnr 100123",
+            "Betala före fakturans förfallodatum 2026-11-08",
+        ] {
+            assert!(markta_fakturadatum(text).is_empty(), "{text:?}: {:?}", markta_fakturadatum(text));
+        }
+    }
 }

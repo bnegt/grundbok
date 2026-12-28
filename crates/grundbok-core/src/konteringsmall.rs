@@ -12,7 +12,7 @@ use sqlx::FromRow;
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::foretag;
-use crate::types::{Bolagsform, Fel, Result};
+use crate::types::{avrunda_kvot, Bolagsform, Fel, Ore, Result};
 
 /// En rad i en konteringsmall.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -114,14 +114,6 @@ pub struct MallForhandsvisning {
     pub rader: Vec<BeraknadMallRad>,
 }
 
-fn avrunda_kvot(taljare: i128, namnare: i128) -> i64 {
-    if taljare >= 0 {
-        ((taljare + namnare / 2) / namnare) as i64
-    } else {
-        -(((-taljare) + namnare / 2) / namnare) as i64
-    }
-}
-
 fn validera_rader(rader: &[MallRad]) -> Result<()> {
     if rader.len() < 2 {
         return Err(Fel::regel("En konteringsmall måste ha minst två rader"));
@@ -150,7 +142,59 @@ fn validera_rader(rader: &[MallRad]) -> Result<()> {
             }
         }
     }
+    // Med bara fasta eller bara beräknade rader syns det redan nu om de inte går ihop.
+    let fasta = rader.iter().filter(|r| matches!(r, MallRad::Fast { .. })).count();
+    if fasta == 0 || fasta == rader.len() {
+        rakna(rader, PROVBELOPP)?;
+    }
     Ok(())
+}
+
+/// Belopp i ören som en ny mall provas med.
+const PROVBELOPP: i64 = 10_000_000;
+
+/// Räknar ut raderna och lägger avrundningen på den bestämda raden, så att summan alltid blir noll.
+///
+/// Bara avrundning jämnas ut: ett öre per rad, och det som saknas när en procentsats har två decimaler
+/// (33,33 × 3). Skiljer det mer är mallen fel, och då ska inget belopp flyttas i det tysta.
+fn rakna(rader: &[MallRad], total: i64) -> Result<Vec<i64>> {
+    let mut belopp: Vec<i64> = rader
+        .iter()
+        .map(|rad| {
+            let (ore, kredit) = match rad {
+                MallRad::Fast { ore, .. } => (*ore, false),
+                MallRad::Andel { procent, kredit, .. } => ((total as f64 * procent / 100.0).round() as i64, *kredit),
+                MallRad::Moms { sats, kredit, netto, .. } => {
+                    let sats = i128::from(*sats);
+                    let moms = avrunda_kvot(i128::from(total) * sats, 100 + sats);
+                    (if *netto { total - moms } else { moms }, *kredit)
+                }
+            };
+            if kredit { -ore } else { ore }
+        })
+        .collect();
+    let diff: i64 = belopp.iter().sum();
+    if diff == 0 {
+        return Ok(belopp);
+    }
+    let antal = rader.len() as i64;
+    let andelar = rader.iter().any(|r| matches!(r, MallRad::Andel { .. }));
+    let tillatet = antal + if andelar { total / 10_000 * antal } else { 0 };
+    if diff.abs() > tillatet {
+        return Err(Fel::regel(format!(
+            "Mallens rader går inte ihop: för {} kr skiljer debet och kredit {} kr. Ändra raderna i mallen.",
+            Ore(total).kr(),
+            Ore(diff.abs()).kr()
+        )));
+    }
+    let rad = rader
+        .iter()
+        .position(MallRad::ar_avrundningsrad)
+        .or_else(|| rader.iter().position(|r| matches!(r, MallRad::Moms { netto: true, .. })))
+        .or_else(|| rader.iter().position(|r| matches!(r, MallRad::Andel { .. })))
+        .unwrap_or(0);
+    belopp[rad] -= diff;
+    Ok(belopp)
 }
 
 async fn kontrollera_aktiva_konton(
@@ -422,42 +466,15 @@ pub async fn berakna_rader(
         _ => 0,
     };
 
-    let mut beraknade: Vec<BeraknadMallRad> = Vec::with_capacity(rader.len());
-    for rad in rader {
-        let ore = match rad {
-            MallRad::Fast { ore, .. } => *ore,
-            MallRad::Andel { procent, kredit, .. } => {
-                let belopp = ((total as f64) * (*procent) / 100.0).round() as i64;
-                if *kredit { -belopp } else { belopp }
-            }
-            MallRad::Moms { sats, kredit, netto, .. } => {
-                let s = *sats as i128;
-                let moms = avrunda_kvot((total as i128) * s, 100 + s);
-                let belopp = if *netto { total - moms } else { moms };
-                if *kredit { -belopp } else { belopp }
-            }
-        };
-        let nr = rad.konto();
-        beraknade.push(BeraknadMallRad {
-            konto: nr,
-            kontonamn: kontonamn.get(&nr).cloned().unwrap_or_default(),
+    Ok(rader
+        .iter()
+        .zip(rakna(rader, total)?)
+        .map(|(rad, ore)| BeraknadMallRad {
+            konto: rad.konto(),
+            kontonamn: kontonamn.get(&rad.konto()).cloned().unwrap_or_default(),
             ore,
-        });
-    }
-
-    // Placera eventuell avrundningsdifferens på den bestämda avrundningsraden.
-    let diff: i64 = beraknade.iter().map(|r| r.ore).sum();
-    if diff != 0 {
-        let avrund_idx = rader
-            .iter()
-            .position(MallRad::ar_avrundningsrad)
-            .or_else(|| rader.iter().position(|r| matches!(r, MallRad::Moms { netto: true, .. })))
-            .or_else(|| rader.iter().position(|r| matches!(r, MallRad::Andel { .. })))
-            .unwrap_or(0);
-        beraknade[avrund_idx].ore -= diff;
-    }
-
-    Ok(beraknade)
+        })
+        .collect())
 }
 
 /// Färdiga mallar för vanliga händelser i svensk enskild firma och aktiebolag, med kontrollerad moms.
@@ -477,7 +494,7 @@ pub fn fardiga_mallar(form: Bolagsform, momsregistrerad: bool) -> Vec<FardigMall
         };
         FardigMall {
             kod: kod.to_string(),
-            namn: namn.to_string(),
+            namn: if momsregistrerad { format!("{namn} ({sats} % moms)") } else { namn.to_string() },
             text: text.to_string(),
             motpart: String::new(),
             rader,
@@ -485,10 +502,11 @@ pub fn fardiga_mallar(form: Bolagsform, momsregistrerad: bool) -> Vec<FardigMall
     };
 
     let mut ut = vec![
-        kop("kontorsmaterial_25", "Kontorsmaterial (25 % moms)", "Kontorsmaterial", 6110, 25),
-        kop("lokalhyra_25", "Lokalhyra (25 % moms)", "Lokalhyra", 5010, 25),
-        kop("fika_12", "Representation / mat (12 % moms)", "Representation", 6071, 12),
-        kop("facklitteratur_6", "Facklitteratur / resor (6 % moms)", "Facklitteratur", 6970, 6),
+        kop("kontorsmaterial_25", "Kontorsmaterial", "Kontorsmaterial", 6110, 25),
+        kop("lokalhyra_25", "Lokalhyra", "Lokalhyra", 5010, 25),
+        // Representation saknas med flit: avdraget beror på antalet personer och beloppet per person
+        kop("hotell_12", "Hotell", "Hotell", 5831, 12),
+        kop("facklitteratur_6", "Facklitteratur", "Facklitteratur", 6970, 6),
         FardigMall {
             kod: "forsaljning_25".to_string(),
             namn: if momsregistrerad {

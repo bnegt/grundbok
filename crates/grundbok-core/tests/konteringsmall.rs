@@ -173,3 +173,41 @@ async fn foretagsskydd_inaktivt_konto_och_spara_verifikation_som_mall() {
     assert!(konteringsmall::fardiga_mallar(Bolagsform::Enskild, true).iter().any(|m| m.kod == "eget_uttag"));
     assert!(konteringsmall::fardiga_mallar(Bolagsform::Ab, true).iter().any(|m| m.kod == "fskatt_ab"));
 }
+
+#[tokio::test]
+async fn mall_som_inte_gar_ihop_nekas_i_stallet_for_att_flytta_beloppet() {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna", "a@example.se", "Hemligt123!").await.unwrap();
+    let ctx = skapa_testforetag(&db, uid, "Test AB", "556000-0001", Bolagsform::Ab).await;
+    let andel = |konto, procent, kredit| MallRad::Andel { konto, procent, kredit, avrundningsrad: !kredit };
+    // 100 % debet mot 50 % kredit är ett skrivfel, inte avrundning
+    let fel = konteringsmall::skapa(&db, &ctx, "Fel", "", "", &[andel(6110, 100.0, false), andel(1930, 50.0, true)]).await;
+    assert!(fel.unwrap_err().to_string().contains("går inte ihop"));
+    let fast = |konto, ore| MallRad::Fast { konto, ore, avrundningsrad: false };
+    assert!(konteringsmall::skapa(&db, &ctx, "Fel", "", "", &[fast(6110, 10_000), fast(1930, -9_000)]).await.is_err());
+    // Tredjedelar med två decimaler är avrundning, även för stora belopp
+    let tredjedelar = [andel(6110, 33.33, false), andel(5010, 33.33, false), andel(6570, 33.33, false), andel(1930, 100.0, true)];
+    konteringsmall::skapa(&db, &ctx, "Delad", "", "", &tredjedelar).await.unwrap();
+    for total in [1, 99, 12_345_678] {
+        let rader = konteringsmall::berakna_rader(&db, ctx.id(), &tredjedelar, Some(total)).await.unwrap();
+        assert_eq!(rader.iter().map(|r| r.ore).sum::<i64>(), 0);
+        assert_eq!(rader[3].ore, -total);
+    }
+}
+
+#[tokio::test]
+async fn fardiga_mallar_gar_att_anvanda_i_alla_bolagsformer() {
+    let db = Db::connect_memory().await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "anna", "Anna", "a@example.se", "Hemligt123!").await.unwrap();
+    for (i, form) in [Bolagsform::Enskild, Bolagsform::Hb, Bolagsform::Kb, Bolagsform::Ab].into_iter().enumerate() {
+        let ctx = skapa_testforetag(&db, uid, &format!("Prov {i}"), &format!("556000-000{i}"), form).await;
+        for momsregistrerad in [true, false] {
+            for m in konteringsmall::fardiga_mallar(form, momsregistrerad) {
+                let rader = konteringsmall::berakna_rader(&db, ctx.id(), &m.rader, Some(12_345)).await;
+                let rader = rader.unwrap_or_else(|e| panic!("{form:?} {}: {e}", m.kod));
+                assert_eq!(rader.iter().map(|r| r.ore).sum::<i64>(), 0, "{}", m.kod);
+                assert!(momsregistrerad || !m.namn.contains("% moms"), "{}", m.namn);
+            }
+        }
+    }
+}

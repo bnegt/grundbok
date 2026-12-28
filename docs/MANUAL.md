@@ -192,6 +192,9 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/vouchers?q=...&fran=...&tom=...&limit=...&offset=...` | Sök och bläddra bland årets verifikationer. `q` söker i text, motpart, hänvisning, nummer och belopp (`1 250,50`). Varje rad har `nr`, `omslutning` och `antal_underlag` |
 | `GET /api/v1/companies/{id}/vouchers/{vid}` | En verifikation med rader, underlag och rättelser |
 | `POST /api/v1/companies/{id}/vouchers/{vid}/correct` | Skapa rättelseverifikation (och valfri ny verifikation) |
+| `GET /api/v1/companies/{id}/template` | Mallen för fakturor, offerter och följesedlar |
+| `POST /api/v1/companies/{id}/template/images?falt=…` | Ladda upp logotyp eller brevpapper till mallen (kräver `admin`) |
+| `POST /api/v1/companies/{id}/template/preview/pdf?slag=…` | Visa mallen som PDF med osparade ändringar och påhittade uppgifter |
 | `GET/POST /api/v1/companies/{id}/receipts` | Lista och ladda upp kvitton/underlag (sparas av Grundbok med SHA-256) |
 | `GET /api/v1/companies/{id}/receipts/{rid}/download` | Ladda ner SHA-256-verifierat underlag direkt från Grundbok |
 | `GET /api/v1/companies/{id}/vouchers/{vid}/attachments` | Lista alla kopplade underlag/bilagor för en verifikation |
@@ -386,7 +389,21 @@ Alla kräver `admin` och loggas med gammalt och nytt värde.
 | `byt_momsperiod` | `ar`, `kvartal` eller `manad`. Går inte när ett öppet år har låsta momsperioder |
 | `spara_kontoval` | Lägger till ett eget konto eller ändrar namn, momskod, kategori och om det är aktivt. Gäller bara det egna företaget |
 | `lagg_till_bankkonto`, `ta_bort_bankkonto` | Företagets bankkonton. Listas med `GET …/bank/accounts` |
-| `uppdatera_mall` | Mall för faktura, offert och följesedel. Läses med `GET …/template`. PDF-filerna använder den inte ännu |
+| `uppdatera_mall` | Mall för faktura, offert och följesedel. Se [Mallen för fakturor](#mallen-för-fakturor) |
+
+### Mallen för fakturor
+
+Mallen styr hur fakturor, offerter och följesedlar ser ut. Den läses med `GET …/template` och ändras med `uppdatera_mall` (kräver `admin`).
+
+1. Ladda upp en bild med `POST …/template/images?falt=logotyp`. `falt` är `logotyp`, `faktura_logotyp`, `offert_logotyp`, `foljesedel_logotyp` eller `brevpapper`. Svaret innehåller `fil`. Bilden används inte än.
+2. Se hur det blir med `POST …/template/preview/pdf?slag=faktura` (eller `offert`, `foljesedel`). Skicka samma fält som till `uppdatera_mall`, till exempel `{"logotyp": "<fil>", "farg": "#1a5fb4"}`. Inget sparas, och kunden och raderna är påhittade.
+3. Spara: `{"command": "uppdatera_mall", "payload": {"logotyp": "<fil>", "farg": "#1a5fb4"}}`. Ett tomt namn tar bort bilden ur mallen.
+
+- Bilder ska vara PNG, JPEG eller WebP, högst 25 MB. Ett brevpapper ska vara stående A4 och får inte vara en PDF.
+- `logotyp_bredd` är 10–95 mm. `topp` är 10–120 mm och anger var texten börjar på ett brevpapper.
+- Med `visa_fot: false` på ett brevpapper skrivs företagets uppgifter på några små rader längst ner i stället för i sidfoten.
+- En faktura, offert eller följesedel behåller mallen den hade när den fick sitt nummer. Utbytta bilder ligger därför kvar på disken.
+- `typsnitt` sparas men används inte. PDF-filerna skrivs alltid med Helvetica.
 
 ### Läsa av kvitton med AI
 

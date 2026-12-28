@@ -1342,6 +1342,7 @@ pub async fn ta_bort_bankkonto(db: &Db, ctx: &ForetagCtx, konto: u16) -> Result<
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, FromRow)]
+#[serde(default)]
 pub struct Mall {
     pub id: i64,
     pub foretag_id: i64,
@@ -1382,6 +1383,14 @@ pub struct Mall {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UppdateraMall {
+    /// Namnet från uppladdningen av bilden. Tomt tar bort den ur mallen.
+    pub logotyp: Option<String>,
+    /// Logotypens bredd, 10–95 mm
+    pub logotyp_bredd: Option<i64>,
+    pub faktura_logotyp: Option<String>,
+    pub offert_logotyp: Option<String>,
+    pub foljesedel_logotyp: Option<String>,
+    pub brevpapper: Option<String>,
     pub farg: Option<String>,
     pub typsnitt: Option<String>,
     pub fylld_tabell: Option<bool>,
@@ -1405,7 +1414,7 @@ pub struct UppdateraMall {
 
 impl Mall {
     /// Det som gäller innan företaget har sparat något. Samma värden som schemats standardvärden.
-    fn standard(foretag_id: i64) -> Self {
+    pub(crate) fn standard(foretag_id: i64) -> Self {
         Self {
             foretag_id,
             logotyp_bredd: 45,
@@ -1437,6 +1446,46 @@ pub async fn hamta_mall(db: &Db, foretag_id: i64) -> Result<Mall> {
     Ok(mall.unwrap_or_else(|| Mall::standard(foretag_id)))
 }
 
+impl UppdateraMall {
+    /// Mallen som den blir med ändringen. Inget sparas.
+    pub(crate) fn tillampa(&self, fore: &Mall) -> Result<Mall> {
+        let mut m = fore.clone();
+        macro_rules! satt {
+            ($($falt:ident),*) => { $(if let Some(v) = &self.$falt { m.$falt = v.clone(); })* };
+        }
+        satt!(
+            logotyp, faktura_logotyp, offert_logotyp, foljesedel_logotyp, brevpapper, logotyp_bredd,
+            farg, typsnitt, fylld_tabell, topp, visa_fot, var_referens, fot_text, faktura_inledning,
+            faktura_avslut, offert_rubrik, offert_inledning, offert_avslut, offert_dagar,
+            offert_underskrift, foljesedel_rubrik, foljesedel_inledning, foljesedel_avslut,
+            foljesedel_underskrift, visa_qr
+        );
+        let bilder = [
+            (&m.logotyp, &fore.logotyp),
+            (&m.faktura_logotyp, &fore.faktura_logotyp),
+            (&m.offert_logotyp, &fore.offert_logotyp),
+            (&m.foljesedel_logotyp, &fore.foljesedel_logotyp),
+            (&m.brevpapper, &fore.brevpapper),
+        ];
+        for (i, (ny, gammal)) in bilder.into_iter().enumerate() {
+            if !ny.is_empty() && ny != gammal {
+                crate::mall::kontrollera_bildnamn(fore.foretag_id, ny, i == 4)?;
+            }
+        }
+        let hex = m.farg.strip_prefix('#').is_some_and(|f| f.len() == 6 && f.bytes().all(|b| b.is_ascii_hexdigit()));
+        if m.farg != fore.farg && !hex {
+            return Err(Fel::regel("Färgen ska skrivas som #rrggbb, till exempel #1a5fb4"));
+        }
+        if m.logotyp_bredd != fore.logotyp_bredd && !(10..=95).contains(&m.logotyp_bredd) {
+            return Err(Fel::regel("Logotypens bredd ska vara 10–95 mm"));
+        }
+        if m.topp != fore.topp && !(10..=120).contains(&m.topp) {
+            return Err(Fel::regel("Avståndet från toppen ska vara 10–120 mm"));
+        }
+        Ok(m)
+    }
+}
+
 /// Uppdaterar företagets faktura- och dokumentmall och loggar ändringen.
 pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) -> Result<Mall> {
     let mut tx = db.begin_handelse(ctx, "uppdatera_mall").await?;
@@ -1448,77 +1497,45 @@ pub async fn uppdatera_mall(db: &Db, ctx: &ForetagCtx, andring: &UppdateraMall) 
         .bind(ctx.id())
         .fetch_one(&mut *tx)
         .await?;
-
-    let farg = andring.farg.as_deref().unwrap_or(&fore.farg);
-    let typsnitt = andring.typsnitt.as_deref().unwrap_or(&fore.typsnitt);
-    let fylld_tabell = andring.fylld_tabell.unwrap_or(fore.fylld_tabell);
-    let topp = andring.topp.unwrap_or(fore.topp);
-    let visa_fot = andring.visa_fot.unwrap_or(fore.visa_fot);
-    let var_referens = andring.var_referens.as_deref().unwrap_or(&fore.var_referens);
-    let fot_text = andring.fot_text.as_deref().unwrap_or(&fore.fot_text);
-    let faktura_inledning = andring
-        .faktura_inledning
-        .as_deref()
-        .unwrap_or(&fore.faktura_inledning);
-    let faktura_avslut = andring.faktura_avslut.as_deref().unwrap_or(&fore.faktura_avslut);
-    let offert_rubrik = andring.offert_rubrik.as_deref().unwrap_or(&fore.offert_rubrik);
-    let offert_inledning = andring.offert_inledning.as_deref().unwrap_or(&fore.offert_inledning);
-    let offert_avslut = andring.offert_avslut.as_deref().unwrap_or(&fore.offert_avslut);
-    let offert_dagar = andring.offert_dagar.unwrap_or(fore.offert_dagar);
-    let offert_underskrift = andring.offert_underskrift.unwrap_or(fore.offert_underskrift);
-    let foljesedel_rubrik = andring
-        .foljesedel_rubrik
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_rubrik);
-    let foljesedel_inledning = andring
-        .foljesedel_inledning
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_inledning);
-    let foljesedel_avslut = andring
-        .foljesedel_avslut
-        .as_deref()
-        .unwrap_or(&fore.foljesedel_avslut);
-    let foljesedel_underskrift = andring
-        .foljesedel_underskrift
-        .unwrap_or(fore.foljesedel_underskrift);
-    let visa_qr = andring.visa_qr.unwrap_or(fore.visa_qr);
-
+    let ny = andring.tillampa(&fore)?;
     sqlx::query(
         "UPDATE mall SET \
-         farg = ?, typsnitt = ?, fylld_tabell = ?, topp = ?, visa_fot = ?, \
-         var_referens = ?, fot_text = ?, faktura_inledning = ?, faktura_avslut = ?, \
+         logotyp = ?, faktura_logotyp = ?, offert_logotyp = ?, foljesedel_logotyp = ?, \
+         brevpapper = ?, logotyp_bredd = ?, farg = ?, typsnitt = ?, fylld_tabell = ?, topp = ?, \
+         visa_fot = ?, var_referens = ?, fot_text = ?, faktura_inledning = ?, faktura_avslut = ?, \
          offert_rubrik = ?, offert_inledning = ?, offert_avslut = ?, offert_dagar = ?, \
          offert_underskrift = ?, foljesedel_rubrik = ?, foljesedel_inledning = ?, \
          foljesedel_avslut = ?, foljesedel_underskrift = ?, visa_qr = ? \
          WHERE id = ?",
     )
-    .bind(farg)
-    .bind(typsnitt)
-    .bind(fylld_tabell)
-    .bind(topp)
-    .bind(visa_fot)
-    .bind(var_referens)
-    .bind(fot_text)
-    .bind(faktura_inledning)
-    .bind(faktura_avslut)
-    .bind(offert_rubrik)
-    .bind(offert_inledning)
-    .bind(offert_avslut)
-    .bind(offert_dagar)
-    .bind(offert_underskrift)
-    .bind(foljesedel_rubrik)
-    .bind(foljesedel_inledning)
-    .bind(foljesedel_avslut)
-    .bind(foljesedel_underskrift)
-    .bind(visa_qr)
+    .bind(&ny.logotyp)
+    .bind(&ny.faktura_logotyp)
+    .bind(&ny.offert_logotyp)
+    .bind(&ny.foljesedel_logotyp)
+    .bind(&ny.brevpapper)
+    .bind(ny.logotyp_bredd)
+    .bind(&ny.farg)
+    .bind(&ny.typsnitt)
+    .bind(ny.fylld_tabell)
+    .bind(ny.topp)
+    .bind(ny.visa_fot)
+    .bind(&ny.var_referens)
+    .bind(&ny.fot_text)
+    .bind(&ny.faktura_inledning)
+    .bind(&ny.faktura_avslut)
+    .bind(&ny.offert_rubrik)
+    .bind(&ny.offert_inledning)
+    .bind(&ny.offert_avslut)
+    .bind(ny.offert_dagar)
+    .bind(ny.offert_underskrift)
+    .bind(&ny.foljesedel_rubrik)
+    .bind(&ny.foljesedel_inledning)
+    .bind(&ny.foljesedel_avslut)
+    .bind(ny.foljesedel_underskrift)
+    .bind(ny.visa_qr)
     .bind(fore.id)
     .execute(&mut *tx)
     .await?;
-
-    let uppd: Mall = sqlx::query_as("SELECT * FROM mall WHERE id = ?")
-        .bind(fore.id)
-        .fetch_one(&mut *tx)
-        .await?;
     tx.commit().await?;
-    Ok(uppd)
+    Ok(ny)
 }

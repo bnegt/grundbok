@@ -37,6 +37,7 @@ Grundbok består av fyra delar i samma Rust-arbetsyta:
 Filerna byggs av GitHub Actions (`Grundbok-Setup` och `grundbok-linux-deb` under en körning av `release.yml`).
 
 - Grundbok har inget eget fönster. Det öppnas i webbläsaren, på `http://127.0.0.1:8100/`. Första gången skapar du en användare och ett företag.
+- Första gången väljer du om du ska arbeta på den här datorn eller mot en [gemensam server](#flera-datorer-mot-en-gemensam-server). Byt senare med **Byt server i Grundbok** i startmenyn på Windows, eller genom att högerklicka på Grundbok i programmenyn på Linux. Svarar inte servern får du också välja igen.
 - Stänger du fliken fortsätter programmet i bakgrunden. Starta det igen från menyn för att få tillbaka sidan.
 - **Avsluta Grundbok** uppe till höger stänger av programmet. Det som håller på att sparas blir klart först.
 - Kan Grundbok inte starta, till exempel för att ett annat program använder porten, visas orsaken i webbläsaren.
@@ -125,6 +126,34 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
 
 Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
 
+### Flera datorer mot en gemensam server
+
+Flera personer kan arbeta i samma bokföring från var sin dator. Bokföringen ligger då på en server, och de andra datorerna når den krypterat. Använd det på ett eget nät eller genom VPN. Lägg inte servern öppet på internet, eftersom Grundbok inte har tvåstegsinloggning.
+
+Grundbok lyssnar bara på den egna datorn. En proxy på samma dator sköter HTTPS och certifikatet:
+
+1. Installera servern som [Linux-tjänst](#drift-som-linux-tjänst-systemd), eller kör `grundbok-server` på annat sätt.
+2. Skapa den första användaren och företaget **innan** du ställer in namnet, i webbläsaren på serverns dator (`http://127.0.0.1:8100/`) eller med [tjänstetoken](#steg-1-skapa-användare-och-företag).
+3. Ställ in namnet som de andra datorerna använder, och starta om. Som tjänst läggs det i `/etc/grundbok/grundbok.env`:
+   ```bash
+   GRUNDBOK_SERVER_NAME=bokforing.example.se
+   ```
+   Annars startar du med `--server-name bokforing.example.se`. Flera namn skiljs med komma.
+4. Starta en proxy:
+   - **Caddy** skaffar och förnyar certifikatet själv. Lägg det här i `/etc/caddy/Caddyfile`. På ett nät som inte nås från internet behövs en [DNS-kontroll](https://caddyserver.com/docs/automatic-https#dns-challenge) för certifikatet, eller `tls internal` och att Caddys rotcertifikat installeras på varje dator.
+     ```
+     bokforing.example.se {
+         reverse_proxy 127.0.0.1:8100
+     }
+     ```
+   - **Tailscale** ger både nätet och certifikatet. Slå på HTTPS för nätet i Tailscale och kör `tailscale serve --bg 8100`. Namnet är datorns fulla namn, till exempel `kontoret.namn.ts.net`.
+5. Lägg till de andra användarna i företaget och välj vad de får göra.
+6. På varje dator startar du Grundbok, väljer **Mot en server** och skriver `https://bokforing.example.se`. Det går också att öppna adressen direkt i webbläsaren.
+
+- Andra namn än de inställda nekas, liksom anrop som proxyn har tagit emot okrypterat (`X-Forwarded-Proto: http`). Proxyn måste skicka vidare det ursprungliga `Host`-namnet, vilket Caddy gör. För nginx behövs `proxy_set_header Host $host;` och `proxy_set_header X-Forwarded-Proto $scheme;`.
+- Ett glömt lösenord återställs på serverns dator: starta tillfälligt utan servernamn och välj **Glömt lösenordet?** där.
+- Kryptera serverns disk, till exempel med LUKS eller BitLocker. HTTPS skyddar bara trafiken.
+
 ### Driftlogg och felkoder
 
 Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med `journalctl -u grundbok`.
@@ -143,7 +172,7 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 
 ## 3. Säkerhet
 
-- **Lokal isolering (`--local`):** Servern vägrar starta på annat än `127.0.0.1` / `::1` och tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker.
+- **Lokal isolering:** Servern vägrar starta på annat än `127.0.0.1` / `::1`. Den tar bara emot anrop där `Origin` och `Host` är `127.0.0.1`, `localhost` eller `[::1]`, med valfri port (annars HTTP `403 Forbidden`), vilket skyddar mot DNS-rebinding och cross-origin-attacker. Med `--server-name` godtas också de namnen, men bara över HTTPS, och sessionscookien får `Secure`.
 - **Lösenord & API-nycklar:** Användarlösenord hashas med **Argon2id**. API-nycklar lagras bara som SHA-256-hash och kopplas till ett specifikt företag samt granulära behörigheter (`las`, `forslag`, `skriv`, `admin`).
 - **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut. När lösenordet ändras slutar användarens andra sessioner att gälla.
 - **Glömt lösenord:** Den som kan läsa filerna i datakatalogen kan välja ett nytt lösenord åt en användare, och kommer ändå åt hela bokföringen där. Koden visas aldrig i svaret eller loggen. Det går bara i lokalt läge.

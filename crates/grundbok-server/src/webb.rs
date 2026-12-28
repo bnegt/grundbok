@@ -429,7 +429,7 @@ const FILER: &[(&str, &str, &str)] = &[
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'self' blob:; \
 form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-fn fil(typ: &'static str, innehall: &'static str) -> Response {
+fn fil(typ: &'static str, innehall: impl IntoResponse) -> Response {
     let huvuden = [
         (header::CONTENT_TYPE, typ),
         (header::CONTENT_SECURITY_POLICY, CSP),
@@ -441,13 +441,22 @@ fn fil(typ: &'static str, innehall: &'static str) -> Response {
     (huvuden, innehall).into_response()
 }
 
+/// En egen sida med samma skydd som webbklienten.
+pub(crate) fn sida(html: String) -> Response {
+    fil("text/html; charset=utf-8", html)
+}
+
+pub(crate) async fn stilmall() -> Response {
+    webbfil(Path("style.css".into())).await
+}
+
 pub(crate) async fn startsida() -> Response {
     fil("text/html; charset=utf-8", include_str!("../../../clients/web/index.html"))
 }
 
 pub(crate) async fn webbfil(Path(namn): Path<String>) -> Response {
     match FILER.iter().find(|(n, ..)| *n == namn) {
-        Some((_, typ, innehall)) => fil(typ, innehall),
+        Some((_, typ, innehall)) => fil(typ, *innehall),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

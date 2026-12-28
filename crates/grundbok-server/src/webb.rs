@@ -425,6 +425,7 @@ const FILER: &[(&str, &str, &str)] = &[
     ("avstamning.js", JS, include_str!("../../../clients/web/avstamning.js")),
     ("kopkvitton.js", JS, include_str!("../../../clients/web/kopkvitton.js")),
     ("rapporter.js", JS, include_str!("../../../clients/web/rapporter.js")),
+    ("reskontra.js", JS, include_str!("../../../clients/web/reskontra.js")),
     ("granskning.js", JS, include_str!("../../../clients/web/granskning.js")),
     ("dom.js", JS, include_str!("../../../clients/web/dom.js")),
     ("style.css", "text/css; charset=utf-8", include_str!("../../../clients/web/style.css")),

@@ -75,8 +75,15 @@ impl Nyckelskydd {
             return Self::avkoda_nyckelfil(&ra);
         }
         let skydd = Self::slumpad();
-        spara_nyckelfil(sokvag, &skydd.nyckel)?;
-        Ok(skydd)
+        match spara_nyckelfil(sokvag, &skydd.nyckel) {
+            Ok(()) => Ok(skydd),
+            Err(Fel::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // En annan process hann skapa nyckelfilen samtidigt
+                let ra = std::fs::read(sokvag)?;
+                Self::avkoda_nyckelfil(&ra)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn avkoda_nyckelfil(ra: &[u8]) -> Result<Self> {

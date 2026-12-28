@@ -25,6 +25,8 @@ const FLYTTAS_INTE: &[(&str, &str)] = &[
     ("foretag", "styr_hemmet"),
     // Kopplingstabellens löpnummer. Nyckeln i Grundbok är mejlet och underlaget
     ("mejl_underlag", "id"),
+    // API-nycklar krypteras lokalt och flyttas inte i klartext vid migrering
+    ("ai_installning", "api_nyckel"),
 ];
 
 /// Kolumner som pekar på en fil i mediakatalogen: (tabell, kolumn, kolumn med SHA-256).

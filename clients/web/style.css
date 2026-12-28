@@ -72,7 +72,7 @@ legend { padding: 0; font-weight: 600; }
 .val input { min-height: 0; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1.5rem; margin: 0 0 1.5rem; }
 dt { color: var(--dampad); }
-dd { margin: 0; overflow-wrap: anywhere; }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
 dd ul { margin: 0; padding: 0; list-style: none; }
 
 a.kort { color: inherit; text-decoration: none; }
@@ -100,3 +100,5 @@ summary { cursor: pointer; color: var(--accent); min-height: 2.5rem; padding: .3
 .obs { border-left: 4px solid var(--accent); background: var(--yta); padding: .6rem 1rem; }
 textarea { font: inherit; color: inherit; width: 100%; padding: .35rem .6rem; background: var(--yta); border: 1px solid var(--kant); border-radius: 6px; }
 .datum { white-space: nowrap; }
+input[type=color] { padding: .2rem; }
+.fast { position: sticky; top: 1rem; }

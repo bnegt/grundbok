@@ -100,6 +100,27 @@ function loggaUtKnapp() {
   }, "Logga ut");
 }
 
+/** Finns bara när Grundbok är startat från skrivbordet. Annars avslutas servern där den startades. */
+function avslutaKnapp() {
+  return session.kan_avslutas && el("button", {
+    class: "lank", type: "button", onclick: async () => {
+      try {
+        await skicka("/app/quit");
+      } catch (e) {
+        app.querySelector("main").prepend(el("p", { class: "fel", role: "alert" }, e.message));
+        return;
+      }
+      visning++;
+      session = { inloggad: false, avslutat: true };
+      visaAvslutat();
+    },
+  }, "Avsluta Grundbok");
+}
+
+function visaAvslutat() {
+  ruta("Grundbok är avslutat", el("p", {}, "Du kan stänga fliken. Starta Grundbok från programmenyn när du vill fortsätta."));
+}
+
 function sidhuvud(foretag, vald) {
   const val = session.foretag.map((f) => el("option", { value: f.id, selected: f.id === foretag.id }, f.namn));
   if (session.far_skapa_foretag) val.push(el("option", { value: "nytt" }, "Nytt företag …"));
@@ -108,8 +129,7 @@ function sidhuvud(foretag, vald) {
     el("select", { "aria-label": "Företag", onchange: (e) => gaTill(`#/${e.target.value}`) }, val),
     el("nav", { "aria-label": "Sidor" }, Object.entries(SIDOR).map(([sida, [namn]]) =>
       el("a", { href: `#/${foretag.id}/${sida}`, "aria-current": sida === vald && "page" }, namn))),
-    el("span", { class: "vem" }, session.anvandare.namn || session.anvandare.anvandarnamn),
-    loggaUtKnapp());
+    el("div", { class: "vem" }, session.anvandare.namn || session.anvandare.anvandarnamn, loggaUtKnapp(), avslutaKnapp()));
 }
 
 function gaTill(adress) {
@@ -119,6 +139,7 @@ function gaTill(adress) {
 
 // Adressen är #/<företag>/<sida>/<del>?ar=<räkenskapsår>, så att bakåtknappen och bokmärken fungerar.
 async function visaSida() {
+  if (session.avslutat) return visaAvslutat();
   if (!session.inloggad) return session.forsta_start ? visaForstaStart() : visaInloggning();
   const [vag, fraga] = location.hash.split("?");
   const [, foretagId, sida, del] = vag.split("/");

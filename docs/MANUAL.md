@@ -26,6 +26,34 @@ Grundbok består av fyra delar i samma Rust-arbetsyta:
 
 ## 2. Installation & Uppstart
 
+### Installera på den egna datorn
+
+| System | Gör så här |
+|---|---|
+| Windows | Kör `Grundbok-Setup-0.1.0.exe`. Starta sedan **Grundbok** från startmenyn |
+| Ubuntu, Debian och liknande | Öppna `grundbok_0.1.0_amd64.deb` i programhanteraren och installera. Starta sedan **Grundbok** från programmenyn |
+| Annan Linux | Se [Installera från källkoden](#installera-från-källkoden) |
+
+Filerna byggs av GitHub Actions (`Grundbok-Setup` och `grundbok-linux-deb` under en körning av `release.yml`).
+
+- Grundbok har inget eget fönster. Det öppnas i webbläsaren, på `http://127.0.0.1:8100/`. Första gången skapar du en användare och ett företag.
+- Stänger du fliken fortsätter programmet i bakgrunden. Starta det igen från menyn för att få tillbaka sidan.
+- **Avsluta Grundbok** uppe till höger stänger av programmet. Det som håller på att sparas blir klart först.
+- Kan Grundbok inte starta, till exempel för att ett annat program använder porten, visas orsaken i webbläsaren.
+- Bokföringen ligger i `%LOCALAPPDATA%\Grundbok` på Windows och `~/.local/share/grundbok` på Linux, och finns kvar om du avinstallerar. Där finns också loggen, `grundbok.log`. Säkerhetskopiera hela mappen när programmet är avslutat.
+- Windows kan varna för att utgivaren är okänd, eftersom installeraren inte är signerad.
+
+### Installera från källkoden
+
+```bash
+cargo build --release -p grundbok-server
+install -Dm755 target/release/grundbok ~/.local/bin/grundbok
+install -Dm644 packaging/linux/grundbok.desktop ~/.local/share/applications/grundbok.desktop
+install -Dm644 clients/web/ikon.svg ~/.local/share/icons/hicolor/scalable/apps/grundbok.svg
+```
+
+`~/.local/bin` behöver finnas i `PATH`. `grundbok --port` och `grundbok --data-dir` väljer en annan port eller mapp.
+
 ### Lokalt / utveckling (Linux, macOS, Windows med Rust)
 
 ```bash
@@ -45,7 +73,7 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 
 ### Använda Grundbok i webbläsaren
 
-Öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
+Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
 - Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
@@ -105,14 +133,10 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 - `RUST_LOG` styr hur mycket som visas: `error`, `warn`, `info` (standard), `debug` eller `trace`.
 - Nycklar, frågesträngar, belopp och anropens innehåll loggas inte. Den slumpade start-token skrivs ut vid start om `GRUNDBOK_TOKEN` inte är satt.
 
-### Fristående Windows-installation
+### Bygga installationsfilerna
 
-1. Bygg på Windows (eller ladda ner artefakten från GitHub Actions i `.github/workflows/release.yml`):
-   ```powershell
-   cargo build --release -p grundbok-server
-   ```
-2. Paketera med **Inno Setup** och skriptet `packaging/windows/installer.iss` → skapar `dist/Grundbok-Setup-0.1.0.exe`.
-3. Slutanvändaren kör installeraren (ingen Python eller Rust behövs). All bokföringsdata sparas automatiskt i `%LOCALAPPDATA%\Grundbok\` och bevaras även vid avinstallation.
+- **Windows:** `cargo build --release -p grundbok-server`, och sedan `packaging/windows/installer.iss` med Inno Setup. `packaging/windows/prov.ps1` installerar, startar, avslutar och avinstallerar.
+- **Linux:** `cargo build --release -p grundbok-server`, och sedan `packaging/linux/bygg-deb.sh` på Debian eller Ubuntu. `packaging/linux/prov.sh target/release/grundbok` provar start och avslut utan att röra din egen bokföring.
 
 ---
 

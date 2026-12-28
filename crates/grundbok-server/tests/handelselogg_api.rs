@@ -36,6 +36,7 @@ fn starta(db: &Db, dir: &tempfile::TempDir) -> axum::Router {
         service_token_hash: hash_token(TJANST),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     }))
 }
 

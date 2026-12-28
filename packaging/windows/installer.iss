@@ -12,18 +12,28 @@ OutputBaseFilename=Grundbok-Setup-0.1.0
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
-UninstallDisplayIcon={app}\grundbok-server.exe
+UninstallDisplayIcon={app}\grundbok.exe
+; Ett Grundbok som är igång stängs vid uppgradering
+CloseApplications=force
 
 [Languages]
 Name: "swedish"; MessagesFile: "compiler:Languages\Swedish.isl"
 
 [Files]
 Source: "..\..\target\release\grundbok-server.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\examples\enkel-ui\index.html"; DestDir: "{app}\ui"; Flags: ignoreversion
+Source: "..\..\target\release\grundbok.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; API-exemplet som följde med tidigare
+Type: files; Name: "{app}\ui\index.html"
+Type: dirifempty; Name: "{app}\ui"
 
 [Icons]
-Name: "{group}\Grundbok"; Filename: "{app}\grundbok-server.exe"; Parameters: "--local --data-dir ""{localappdata}\Grundbok"""
+Name: "{group}\Grundbok"; Filename: "{app}\grundbok.exe"
 Name: "{group}\Avinstallera Grundbok"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\grundbok-server.exe"; Parameters: "--local --data-dir ""{localappdata}\Grundbok"""; Description: "Starta Grundbok nu"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\grundbok.exe"; Description: "Starta Grundbok nu"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM grundbok.exe"; Flags: runhidden; RunOnceId: "StoppaGrundbok"

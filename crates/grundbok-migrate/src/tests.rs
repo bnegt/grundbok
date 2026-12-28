@@ -20,6 +20,7 @@ const NYA_KOLUMNER: &[(&str, &str)] = &[
     ("handelse", "orsakad_av_id"),
     ("andring", "handelse_id"),
     ("andring", "klass"),
+    ("ai_installning", "api_nyckel"),
 ];
 
 /// Förväntat värde i målet, som text, för varje (tabell, kolumn).

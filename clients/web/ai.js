@@ -115,20 +115,25 @@ export async function aiInstallningar({ foretag, adress, farAdministrera, gaTill
     rensaRuta.checked = false;
     const harSparad = Boolean(sparad?.har_nyckel);
     const harEnv = Boolean(sparad?.har_env_nyckel);
+    const olaslig = Boolean(sparad?.nyckel_olaslig);
     if (arMoln) {
-      nyckelStatus.textContent = harSparad
-        ? "En sparad API-nyckel finns för den här leverantören."
-        : harEnv
-          ? "En API-nyckel finns via serverns miljövariabel."
-          : "Ingen API-nyckel är sparad ännu. Ange en nyckel nedan eller via miljövariabel.";
+      nyckelStatus.textContent = olaslig
+        ? "Sparad API-nyckel kunde inte läsas (t.ex. efter flytt eller återställning). Ange API-nyckeln igen nedan."
+        : harSparad
+          ? "En sparad API-nyckel finns för den här leverantören."
+          : harEnv
+            ? "En API-nyckel finns via serverns miljövariabel."
+            : "Ingen API-nyckel är sparad ännu. Ange en nyckel nedan eller via miljövariabel.";
       nyckelFalt.hidden = false;
-      rensaVal.hidden = !harSparad;
+      rensaVal.hidden = !(harSparad || olaslig);
     } else {
-      nyckelStatus.textContent = harSparad
-        ? "En valfri åtkomstnyckel (Bearer) är sparad för den här lokala servern."
-        : "Lokala servrar kräver normalt ingen API-nyckel.";
+      nyckelStatus.textContent = olaslig
+        ? "Sparad åtkomstnyckel kunde inte läsas (t.ex. efter flytt eller återställning). Ange den igen eller ta bort den."
+        : harSparad
+          ? "En valfri åtkomstnyckel (Bearer) är sparad för den här lokala servern."
+          : "Lokala servrar kräver normalt ingen API-nyckel.";
       nyckelFalt.hidden = id === "ollama";
-      rensaVal.hidden = !harSparad;
+      rensaVal.hidden = !(harSparad || olaslig);
     }
   };
 

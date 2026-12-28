@@ -22,7 +22,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; p
   background: var(--yta); border-bottom: 1px solid var(--kant); }
 header .marke { margin: 0; }
 header select { max-width: 16rem; }
-header .vem { margin-left: auto; color: var(--dampad); }
+header .vem { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; margin-left: auto; color: var(--dampad); }
 
 input, select, button { font: inherit; color: inherit; min-height: 2.5rem; border-radius: 6px; }
 input, select { padding: .35rem .6rem; background: var(--yta); border: 1px solid var(--kant); }

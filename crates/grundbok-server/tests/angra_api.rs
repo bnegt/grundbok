@@ -56,6 +56,7 @@ async fn angra_kraver_samma_behorighet_som_kommandot() {
         service_token_hash: hash_token("tjanst"),
         local_mode: true,
         sessioner: Default::default(),
+        avslut: Default::default(),
     }));
     let senaste = async || {
         let (id,): (i64,) = sqlx::query_as("SELECT MAX(id) FROM handelse WHERE status = 'ok'").fetch_one(db.pool()).await.unwrap();

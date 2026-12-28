@@ -54,10 +54,45 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release -p grundbok-server -p grundbok-mcp -p grundbok-migrate
+      - name: Bygg installeraren
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /Q packaging\windows\installer.iss
+          exit $LASTEXITCODE
+      - name: Installera, starta, avsluta och avinstallera
+        run: packaging\windows\prov.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Grundbok-Setup
+          path: dist/Grundbok-Setup-*.exe
       - uses: actions/upload-artifact@v4
         with:
           name: grundbok-windows-x64
           path: |
+            target/release/grundbok.exe
             target/release/grundbok-server.exe
             target/release/grundbok-mcp.exe
             target/release/grundbok-migrate.exe
+
+  build-linux:
+    # Den äldsta Ubuntu som finns här, så att paketet fungerar på fler datorer
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release -p grundbok-server
+      - run: packaging/linux/bygg-deb.sh
+      - name: Installera, starta och avsluta
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/grundbok_*.deb desktop-file-utils
+          desktop-file-validate /usr/share/applications/grundbok.desktop
+          packaging/linux/prov.sh /usr/bin/grundbok
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grundbok-linux-deb
+          path: dist/grundbok_*.deb

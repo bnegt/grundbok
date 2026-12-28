@@ -2,6 +2,8 @@
 
 pub mod events;
 pub mod logg;
+pub mod skrivbord;
+pub mod start;
 pub mod webb;
 
 use std::collections::HashSet;
@@ -68,6 +70,8 @@ pub struct AppState {
     pub local_mode: bool,
     /// Inloggade webbläsare.
     pub sessioner: webb::Sessioner,
+    /// Om webbklienten får avsluta programmet.
+    pub avslut: start::Avslut,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -258,6 +262,7 @@ fn default_version() -> String {
         webb::logga_in_ep,
         webb::logga_ut_ep,
         webb::forsta_start_ep,
+        webb::avsluta_ep,
         skapa_foretag_ep,
         hamta_foretag_ep,
         lista_konton_ep,
@@ -2564,6 +2569,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
         )
         .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
+        .route("/api/v1/app/quit", post(webb::avsluta_ep))
         .route("/api/v1/companies", post(skapa_foretag_ep))
         .route("/api/v1/companies/{company_id}", get(hamta_foretag_ep))
         .route("/api/v1/companies/{company_id}/accounts", get(lista_konton_ep))

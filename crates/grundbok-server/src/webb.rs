@@ -185,6 +185,8 @@ pub struct SessionSvar {
     pub anvandare: Option<SessionAnvandare>,
     pub foretag: Vec<SessionForetag>,
     pub far_skapa_foretag: bool,
+    /// Programmet är startat från skrivbordet och kan avslutas med `POST /api/v1/app/quit`.
+    pub kan_avslutas: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -233,6 +235,7 @@ async fn sessionssvar(state: &AppState, anvandare_id: i64) -> ApiResult<SessionS
             .map(|(id, namn, admin, ratter)| SessionForetag { id, namn, ratter: tolka_ratter(admin, &ratter) })
             .collect(),
         far_skapa_foretag: far_skapa_foretag(state, anvandare_id).await?,
+        kan_avslutas: state.avslut.gar(),
     })
 }
 
@@ -253,6 +256,7 @@ pub(crate) async fn hamta_session_ep(State(state): State<Arc<AppState>>, headers
         anvandare: None,
         foretag: Vec::new(),
         far_skapa_foretag: false,
+        kan_avslutas: state.avslut.gar(),
     }))
 }
 
@@ -346,6 +350,23 @@ pub(crate) async fn forsta_start_ep(
         foretag::skapa_forsta_anvandare(&state.db, &req.anvandarnamn, &req.namn, &req.epost, &req.losenord).await?;
     tracing::info!(anvandare = id, "Första användaren skapad i webbklienten");
     logga_in(&state, id).await
+}
+
+/// Avslutar programmet när det är startat från skrivbordet. Pågående anrop får bli klara.
+#[utoipa::path(post, path = "/api/v1/app/quit", responses((status = 204), (status = 400), (status = 401)))]
+pub(crate) async fn avsluta_ep(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Response> {
+    let Some(actor) = session_actor(&state, &headers).await? else {
+        return Err(Fel::obehorig("Logga in i webbläsaren för att avsluta Grundbok").into());
+    };
+    if !samma_ursprung(&headers) {
+        return Ok(nekat_ursprung());
+    }
+    if !state.avslut.gar() {
+        return Err(Fel::regel("Den här servern avslutas där den startades").into());
+    }
+    tracing::info!(anvandare = actor.user_id, "Avslutas från webbklienten");
+    state.avslut.begar();
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 const JS: &str = "text/javascript; charset=utf-8";

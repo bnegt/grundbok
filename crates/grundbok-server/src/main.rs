@@ -2,17 +2,11 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use grundbok_core::auth::hash_token;
-use grundbok_core::modul::ModulRegistry;
-use grundbok_core::{demo, Db, FileStore};
-use grundbok_server::events::EventBus;
-use grundbok_server::{build_router, logg, AppState};
-use rand::RngCore;
+use grundbok_core::demo;
+use grundbok_server::{build_router, logg, start};
 
 #[derive(Parser)]
 #[command(name = "grundbok-server", about = "Fristående bokföringstjänst med OpenAPI 3.1",
@@ -63,48 +57,11 @@ async fn main() -> Result<()> {
     let (db, store) = if cli.demo {
         demo::oppna(&cli.demo_dir, cli.aterstall_demo).await?
     } else {
-        if demo::ar_demokatalog(&cli.data_dir) {
-            anyhow::bail!("{} innehåller demodata. Starta med --demo.", cli.data_dir.display());
-        }
-        std::fs::create_dir_all(&cli.data_dir)?;
-        let db = Db::connect_sqlite(cli.data_dir.join(demo::DATABASFIL)).await?;
-        (db, FileStore::new(cli.data_dir.join(demo::FILKATALOG))?)
+        start::oppna(&cli.data_dir).await?
     };
 
-    let token = cli.token.unwrap_or_else(|| {
-        let mut bytes = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        format!("gb_local_{}", hex::encode(bytes))
-    });
-
-    #[allow(unused_mut)]
-    let mut moduler = ModulRegistry::new();
-    #[cfg(feature = "lager")]
-    moduler.registrera(Arc::new(grundbok_mod_lager::LagerModul));
-    moduler.init_alla(&db).await?;
-
-    let logg = db.clone();
-    tokio::spawn(async move {
-        let mut dygn = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
-        loop {
-            dygn.tick().await;
-            match grundbok_core::handelselogg::rensa(&logg).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!("{n} gamla rader rensades ur händelseloggen"),
-                Err(e) => tracing::warn!("Händelseloggen kunde inte rensas: {e}"),
-            }
-        }
-    });
-
-    let state = Arc::new(AppState {
-        db,
-        store,
-        moduler,
-        events: EventBus::new(),
-        service_token_hash: hash_token(&token),
-        local_mode: cli.local,
-        sessioner: Default::default(),
-    });
+    let token = cli.token.unwrap_or_else(start::slumpad_token);
+    let state = start::tillstand(db, store, &token, cli.local, Default::default()).await?;
 
     let app = build_router(state);
     tracing::info!("Grundbok-server lyssnar på http://{}", cli.bind);

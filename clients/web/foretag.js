@@ -1,4 +1,5 @@
 import { hamta, utfor } from "./api.js";
+import { delagare } from "./delagare.js";
 import { fakturamall } from "./mall.js";
 import { el, falt, formular, idag, lista } from "./dom.js";
 
@@ -53,16 +54,18 @@ function grunderna(f, forsta, ladda) {
 }
 
 export function foretaget(sida) {
+  if (sida.del === "delagare") return delagare(sida);
   return sida.del === "mall" ? fakturamall(sida) : uppgifterna(sida);
 }
 
 async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }) {
   const [f, fakturor, ar] = await Promise.all([hamta(`/companies/${foretag.id}`), hamta(`/companies/${foretag.id}/invoices`),
     hamta(`/companies/${foretag.id}/fiscal-years`)]);
-  const rubrik = el("h1", {}, "Företaget");
+  const rubrik = [el("h1", {}, "Företaget"), (f.form === "hb" || f.form === "kb")
+    && el("p", {}, el("a", { href: `${adress}/delagare` }, "Delägare och fördelning av resultatet"))];
   if (!farAdministrera) {
     const uppgift = (namn, varde) => varde && [el("dt", {}, namn), el("dd", {}, varde)];
-    return [rubrik, el("dl", {}, uppgift("Namn", f.namn), uppgift("Organisationsnummer", f.orgnr),
+    return [...rubrik, el("dl", {}, uppgift("Namn", f.namn), uppgift("Organisationsnummer", f.orgnr),
       uppgift("Momsregistreringsnummer", f.momsregnr),
       uppgift("Adress", [f.adress, `${f.postnr} ${f.ort}`.trim()].filter(Boolean).join(", ")),
       uppgift("E-post", f.epost), uppgift("Telefon", f.telefon), uppgift("Bankgiro", f.bankgiro),
@@ -99,7 +102,7 @@ async function uppgifterna({ foretag, farAdministrera, bytNamn, adress, gaTill }
     sparat.textContent = "Uppgifterna är sparade.";
   });
   form.addEventListener("input", () => { sparat.textContent = ""; });
-  return [rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."),
+  return [...rubrik, el("p", {}, "Uppgifterna skrivs ut på dina fakturor. En faktura som redan är utfärdad behåller de gamla."),
     el("p", {}, el("a", { href: `${adress}/mall` }, "Ändra hur fakturor, offerter och följesedlar ser ut")), form, sparat,
     !fakturor.some((x) => x.nummer) && nummerserie(foretag, f.nasta_fakturanr),
     ar.every((a) => a.nasta_vernr === 1 && !a.stangt) && grunderna(f, ar[0], () => gaTill(adress))];

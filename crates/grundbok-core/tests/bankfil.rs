@@ -276,6 +276,37 @@ async fn dubbletter_med_olika_text_och_samma_saldo_kanns_igen() {
     assert_eq!(m.importera(tva_kop, Some(&[2])).await.1, 1);
 }
 
+#[tokio::test]
+async fn rader_inlasta_med_kopdag_kanns_igen_vid_granskning_med_bokforingsdag() {
+    let m = miljo().await;
+
+    // 1. Rad inläst med köpdag (2026-03-02) och saldo 1 875,00
+    assert_eq!(m.importera("2026-03-02\tExempelbutiken\t-125,00\t1 875,00", None).await.1, 1);
+
+    // 2. Samma händelse inklistrad från Swedbank med både köpdag (2026-03-02) och bokföringsdag (2026-03-03)
+    let swedbank = "Exempelbutiken\n2026-03-02\n2026-03-03\n-125,00\n1 875,00\n";
+    let g1 = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, swedbank).await.unwrap();
+    assert_eq!(g1.rader.len(), 1);
+    assert_eq!(g1.rader[0].data.datum.to_string(), "2026-03-03");
+    assert!(g1.rader[0].finns, "rad med både köpdag och bokföringsdag ska kännas igen som redan inläst");
+
+    // 3. CSV med bara bokföringsdag (2026-03-05, 3 dagar senare) men samma belopp och saldo -> räknas som inläst
+    let csv_senare = "Bokföringsdag,Beskrivning,Belopp,Bokfört saldo\n2026-03-05,\"Annan text\",-125.00,1875.00\n";
+    let g2 = m.granska(csv_senare).await;
+    assert!(g2.rader[0].finns, "samma konto, belopp och saldo inom några dagar räknas som inläst");
+
+    // 4. Utan saldo men samma belopp och text 2 dagar senare -> trolig dubblett (liknar, inte finns)
+    let utan_saldo = "2026-03-04\tExempelbutiken\t-125,00";
+    let g3 = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, utan_saldo).await.unwrap();
+    assert!(!g3.rader[0].finns);
+    assert_eq!(g3.rader[0].liknar.as_ref().map(|l| l.datum.as_str()), Some("2026-03-02"));
+
+    // 5. Månatlig betalning (en månad senare) med samma belopp och text -> INTE dubblett
+    let manatlig = "2026-04-02\tExempelbutiken\t-125,00";
+    let g4 = bankfil::granska_klistrad(&m.db, &m.ctx, 1930, manatlig).await.unwrap();
+    assert!(!g4.rader[0].finns && g4.rader[0].liknar.is_none(), "månatlig betalning ska inte flaggas som dubblett");
+}
+
 #[test]
 fn radnumren_stammer_i_filer_med_windows_radslut() {
     let kolumner = grundbok_core::bankfil::Kolumner { datum: 0, text: 1, belopp: 2, saldo: None, referens: None };

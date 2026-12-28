@@ -105,7 +105,9 @@ async function importera({ foretag, adress, farSkriva }) {
         el("tbody", {}, rader.map((r, i) => el("tr", {}, el("td", {}, r.finns ? "Finns" : rutor[i]),
           el("td", { class: "datum" }, r.datum),
           el("td", {}, r.text, r.liknar && [el("br"), el("small", {},
-            r.finns ? `Samma saldo som: ${r.liknar.text}` : `Trolig dubblett — liknar: ${r.liknar.text}`)]),
+            r.finns
+              ? `Redan inlagd (${r.liknar.datum}): ${r.liknar.text}`
+              : `Trolig dubblett — liknar (${r.liknar.datum}): ${r.liknar.text}`)]),
           el("td", { class: "tal" }, kr(r.ore))))))),
       spara,
       el("button", { type: "button", class: "lank", onclick: () => {

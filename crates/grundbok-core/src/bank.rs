@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
+use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
@@ -57,15 +57,23 @@ pub struct Avstamning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImporteradRad {
     pub datum: NaiveDate,
+    /// Valfritt extra datum (t.ex. köpdag när `datum` är bokföringsdag). Används vid dubblettkontroll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaktionsdatum: Option<NaiveDate>,
     pub text: String,
     pub ore: Ore,
     pub saldo_ore: Option<Ore>,
 }
 
+/// Högsta antal dagars skillnad mellan köpdag och bokföringsdag vid dubblettkontroll.
+/// Täcker långhelger men är långt kortare än månatliga (28–31 dagar) eller veckovisa (7 dagar) betalningar.
+const DATUM_FONSTER_DAGAR: i64 = 5;
+
 /// En befintlig bankrad som en inkommande rad matchar eller liknar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BefintligRad {
     pub id: i64,
+    pub datum: String,
     pub text: String,
     pub saldo_ore: Option<i64>,
 }
@@ -119,10 +127,13 @@ pub fn tolka_klistrad(text: &str) -> Result<Vec<ImporteradRad>> {
 
 /// Jämför en lista med inkommande rader mot redan importerade rader på samma konto.
 ///
-/// Matchning sker per `(datum, belopp)` i tre steg, där varje befintlig rad i databasen bara konsumeras en gång:
-/// 1. Exakt text (skiftlägesokänsligt) -> [`DubblettStatus::Finns(None)`].
-/// 2. Samma saldo och belopp trots annan text -> [`DubblettStatus::Finns(Some(rad))`].
-/// 3. Samma konto, datum och belopp men annan text -> [`DubblettStatus::Liknar(rad)`].
+/// Matchning sker per belopp inom datumfönstret i fem prioriterade steg, där varje befintlig rad
+/// i databasen bara konsumeras en gång:
+/// 1. Exakt datum (bokförings- eller transaktionsdag) + exakt text -> [`DubblettStatus::Finns`].
+/// 2. Exakt datum + samma saldo och belopp trots annan text -> [`DubblettStatus::Finns`].
+/// 3. Nära datum (inom [`DATUM_FONSTER_DAGAR`] dagar) + samma saldo och belopp -> [`DubblettStatus::Finns`].
+/// 4. Exakt datum + samma belopp, annan text -> [`DubblettStatus::Liknar`].
+/// 5. Nära datum (inom [`DATUM_FONSTER_DAGAR`] dagar) + samma belopp och text -> [`DubblettStatus::Liknar`].
 pub(crate) async fn klassificera_rader(
     conn: &mut sqlx::SqliteConnection,
     foretag_id: i64,
@@ -130,60 +141,134 @@ pub(crate) async fn klassificera_rader(
     rader: &[&ImporteradRad],
 ) -> Result<Vec<DubblettStatus>> {
     let mut ut = vec![DubblettStatus::Ny; rader.len()];
-    let mut grupper: HashMap<(NaiveDate, i64), Vec<usize>> = HashMap::new();
+    let mut grupper: HashMap<i64, Vec<usize>> = HashMap::new();
     for (idx, r) in rader.iter().enumerate() {
-        grupper.entry((r.datum, r.ore.raw())).or_default().push(idx);
+        grupper.entry(r.ore.raw()).or_default().push(idx);
     }
-    for ((datum, ore), index) in grupper {
-        let befintliga: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
-            "SELECT t.id, t.text, t.saldo_ore FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
-             WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ? \
-             ORDER BY t.id",
+
+    let exakt_datum = |r: &ImporteradRad, b_datum: NaiveDate| -> bool {
+        b_datum == r.datum || r.transaktionsdatum == Some(b_datum)
+    };
+    let nara_datum = |r: &ImporteradRad, b_datum: NaiveDate| -> bool {
+        (b_datum - r.datum).num_days().abs() <= DATUM_FONSTER_DAGAR
+            || r.transaktionsdatum.is_some_and(|td| (b_datum - td).num_days().abs() <= DATUM_FONSTER_DAGAR)
+    };
+
+    for (ore, index) in grupper {
+        let mut min_d = rader[index[0]].datum;
+        let mut max_d = min_d;
+        for &i in &index {
+            let r = rader[i];
+            min_d = min_d.min(r.datum);
+            max_d = max_d.max(r.datum);
+            if let Some(td) = r.transaktionsdatum {
+                min_d = min_d.min(td);
+                max_d = max_d.max(td);
+            }
+        }
+        let fran = (min_d - Duration::days(DATUM_FONSTER_DAGAR)).format("%Y-%m-%d").to_string();
+        let till = (max_d + Duration::days(DATUM_FONSTER_DAGAR)).format("%Y-%m-%d").to_string();
+
+        let ra: Vec<(i64, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT t.id, t.datum, t.text, t.saldo_ore FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+             WHERE i.foretag_id = ? AND i.konto_id = ? AND t.ore = ? AND t.datum >= ? AND t.datum <= ? \
+             ORDER BY t.datum, t.id",
         )
         .bind(foretag_id)
         .bind(i64::from(konto))
-        .bind(datum.format("%Y-%m-%d").to_string())
         .bind(ore)
+        .bind(&fran)
+        .bind(&till)
         .fetch_all(&mut *conn)
         .await?;
-        if befintliga.is_empty() {
+        if ra.is_empty() {
             continue;
         }
-        let bef_norm: Vec<String> = befintliga.iter().map(|(_, t, _)| t.trim().to_lowercase()).collect();
+        let befintliga: Vec<(i64, NaiveDate, String, String, String, Option<i64>)> = ra
+            .into_iter()
+            .filter_map(|(id, datum_s, text, saldo_ore)| {
+                let d = NaiveDate::parse_from_str(&datum_s, "%Y-%m-%d").ok()?;
+                let norm = text.trim().to_lowercase();
+                Some((id, d, datum_s, text, norm, saldo_ore))
+            })
+            .collect();
         let mut anvand = vec![false; befintliga.len()];
-        let mut kvar: Vec<usize> = Vec::new();
+        let som_bef = |pos: usize| {
+            let (id, _, ref datum, ref text, _, saldo_ore) = befintliga[pos];
+            BefintligRad { id, datum: datum.clone(), text: text.clone(), saldo_ore }
+        };
 
-        // Pass 1: exakt textmatch
+        // Pass 1: exakt datum (bokförings- eller transaktionsdag) + exakt text
+        let mut kvar: Vec<usize> = Vec::new();
         for &i in &index {
             let norm = rader[i].text.trim().to_lowercase();
-            if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b] && bef_norm[b] == norm) {
+            let pos = (0..befintliga.len())
+                .find(|&b| !anvand[b] && befintliga[b].1 == rader[i].datum && befintliga[b].4 == norm)
+                .or_else(|| {
+                    (0..befintliga.len())
+                        .find(|&b| !anvand[b] && exakt_datum(rader[i], befintliga[b].1) && befintliga[b].4 == norm)
+                });
+            if let Some(pos) = pos {
                 anvand[pos] = true;
-                ut[i] = DubblettStatus::Finns(None);
+                ut[i] = if befintliga[pos].1 == rader[i].datum {
+                    DubblettStatus::Finns(None)
+                } else {
+                    DubblettStatus::Finns(Some(som_bef(pos)))
+                };
             } else {
                 kvar.push(i);
             }
         }
 
-        // Pass 2: samma saldo och belopp (räknas som inläst även om texten skiljer sig)
+        // Pass 2: exakt datum + samma saldo och belopp (även om texten skiljer sig)
         let mut kvar2: Vec<usize> = Vec::new();
         for i in kvar {
             if let Some(saldo) = rader[i].saldo_ore.map(Ore::raw) {
-                if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b] && befintliga[b].2 == Some(saldo)) {
+                if let Some(pos) = (0..befintliga.len())
+                    .find(|&b| !anvand[b] && exakt_datum(rader[i], befintliga[b].1) && befintliga[b].5 == Some(saldo))
+                {
                     anvand[pos] = true;
-                    let (id, ref text, saldo_ore) = befintliga[pos];
-                    ut[i] = DubblettStatus::Finns(Some(BefintligRad { id, text: text.clone(), saldo_ore }));
+                    ut[i] = DubblettStatus::Finns(Some(som_bef(pos)));
                     continue;
                 }
             }
             kvar2.push(i);
         }
 
-        // Pass 3: samma konto, datum och belopp men annan text (trolig dubblett)
+        // Pass 3: nära datum (inom några dagar) + samma saldo och belopp
+        let mut kvar3: Vec<usize> = Vec::new();
         for i in kvar2 {
-            if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b]) {
+            if let Some(saldo) = rader[i].saldo_ore.map(Ore::raw) {
+                if let Some(pos) = (0..befintliga.len())
+                    .find(|&b| !anvand[b] && nara_datum(rader[i], befintliga[b].1) && befintliga[b].5 == Some(saldo))
+                {
+                    anvand[pos] = true;
+                    ut[i] = DubblettStatus::Finns(Some(som_bef(pos)));
+                    continue;
+                }
+            }
+            kvar3.push(i);
+        }
+
+        // Pass 4: exakt datum + samma belopp, annan text (trolig dubblett)
+        let mut kvar4: Vec<usize> = Vec::new();
+        for i in kvar3 {
+            if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b] && exakt_datum(rader[i], befintliga[b].1)) {
                 anvand[pos] = true;
-                let (id, ref text, saldo_ore) = befintliga[pos];
-                ut[i] = DubblettStatus::Liknar(BefintligRad { id, text: text.clone(), saldo_ore });
+                ut[i] = DubblettStatus::Liknar(som_bef(pos));
+            } else {
+                kvar4.push(i);
+            }
+        }
+
+        // Pass 5: nära datum (inom några dagar) + samma belopp och text (när saldo saknas) -> trolig dubblett
+        for i in kvar4 {
+            let norm = rader[i].text.trim().to_lowercase();
+            if let Some(pos) = (0..befintliga.len())
+                .find(|&b| !anvand[b] && nara_datum(rader[i], befintliga[b].1) && befintliga[b].4 == norm)
+            {
+                anvand[pos] = true;
+                ut[i] = DubblettStatus::Liknar(som_bef(pos));
             }
         }
     }

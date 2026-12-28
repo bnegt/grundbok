@@ -201,6 +201,7 @@ async fn bankimport_kan_angras_och_goras_om() {
     let store = FileStore::new(dir.path()).unwrap();
     let rad = |dag, text: &str, ore| ImporteradRad {
         datum: NaiveDate::from_ymd_opt(2025, 3, dag).unwrap(),
+        transaktionsdatum: None,
         text: text.into(),
         ore: Ore::new(ore),
         saldo_ore: None,

@@ -78,16 +78,19 @@ Databasen (`grundbok.sqlite3`) och alla kvitton/underlag (`filer/`) skapas autom
 Starta Grundbok från menyn, eller öppna `http://127.0.0.1:8100/` på samma dator som servern. Första gången skapar du en användare och ett företag. Sedan loggar du in med användarnamn och lösenord.
 
 - Under **Verifikationer** kan du söka, bokföra och rätta. Innan något bokförs visas exakt vad som kommer att hända, och först när du trycker på Bokför sparas det.
+- Under **Verifikationer → Mallar** sparar du konteringsmallar för sådant som återkommer, till exempel hyra. En mall har fasta belopp, andelar av totalen eller moms. Den fyller i raderna på en ny verifikation, men bokför aldrig själv. En bokförd verifikation går också att spara som mall.
 - En bokförd verifikation ändras aldrig. När du rättar den bokförs en ny med omvända belopp, och om du vill en till med rätt uppgifter.
 - Under **Kvitton** laddar du upp bilder och PDF, fyller i uppgifterna bredvid förhandsvisningen och bokför. Även här visas verifikationen först. Avtal och annat som inte ska bokföras markerar du med "Ska inte bokföras". Något som laddats upp av misstag kan tas bort innan det är bokfört.
 - En leverantörsfaktura som inte är betald väljer du "Inte betald än" för. Vid faktureringsmetoden bokförs den direkt som skuld. Vid kontantmetoden sparas den, och bokförs när du väljer vilket konto den betalades från.
-- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Deklarationen lämnar du själv hos Skatteverket.
+- Under **Rapporter** finns resultaträkning, balansräkning, huvudbok och moms, och där laddar du ner bokföringen som SIE-fil. När en momsperiod är slut bokför du momsen där, och då låses perioden. Den senaste perioden går att återkalla så länge året är öppet. Deklarationen lämnar du själv hos Skatteverket, och kan ladda ner den som en fil att ladda upp där.
 - Under **Fakturor** skriver du ett utkast, granskar det och utfärdar det. Då får det ett nummer och kan inte ändras. PDF-filen skickar du själv till kunden. När pengarna kommer registrerar du betalningen på fakturan, och där kan du också kreditera hela eller en del av den.
 - Under **Offerter** skriver du offerter och följesedlar, utfärdar dem, laddar ner PDF, registrerar kundens svar, kopierar och gör en följesedel eller faktura av en offert.
 - Under **Kunder** lägger du till och ändrar kunder. Där exporterar du dem också till en CSV-fil för Excel eller LibreOffice, och importerar från en fil. Kolumnerna gissas från rubrikerna, och du ser vilka kunder som är nya, vilka som finns och vilka rader som har fel innan något sparas. Tomma celler tar inte bort uppgifter som redan finns, och importen går att ångra. En utfärdad faktura behåller de gamla uppgifterna.
 - Under **Inventarier** lägger du in inventarier, ändrar eller tar bort dem, registrerar försäljning eller skrotning och bokför årets avskrivning (för enskild firma med huvudregel, alternativregel, full avskrivning eller utan avskrivning; för HB, KB och AB planenlig med eller utan överavskrivning). En bokförd avskrivning kan ångras och bokföras om.
 - Under **Bokslut** ser du vad som återstår innan året kan avslutas, tar upp obetalda fakturor vid årsskiftet om du har kontantmetoden och avslutar året. För aktiebolag sköter du också periodiseringsfonder, skattemässiga justeringar (INK2S), bolagsskatt, F-skattavräkning, genomgång före årsavslutet samt årsstämma med vinstdisposition och stämmoprotokoll som PDF. Under **Inkomstdeklaration 2** ser du hela blanketten ruta för ruta och fyller i det som inte går att räkna ur bokföringen, till exempel fastighetsavgift. Grundbok lämnar inte in deklarationen. När året är avslutat sparar du årsbokslut (K1) eller årsredovisning (K2) som PDF och laddar upp det undertecknade exemplaret.
 - Under **Företaget** fyller en administratör i adress, momsregistreringsnummer, bankgiro och annat som skrivs ut på fakturorna. Saknas något visas det innan fakturan utfärdas. Innan något är bokfört kan du även byta företagsform och första räkenskapsår, och innan den första fakturan är utfärdad sätta startnummer. Där finns också **Fakturamall** (logotyp, brevpapper, färg och förhandsvisning som PDF) samt **Delägare** för handels- och kommanditbolag (delägare, kapital och bekräftelse av resultatfördelning).
+- Under **Företaget → Ingående balans** för du in tillgångar, skulder och eget kapital från ett tidigare program, för det första räkenskapsåret. Det går att ändra tills året är avslutat.
+- Under **Företaget → Importera SIE 4-fil** läser du in verifikationer från ett annat program. Först visas företag, år, konton som saknas och varningar. Importen går inte att ångra.
 - Under **Bank** lägger du in en CSV-fil från banken eller klistrar in rader. Kolumnerna i filen gissas, och ditt val sparas till nästa fil med samma rubriker. Innan något läggs in ser du raderna, vilka som redan finns och om saldona inte går ihop, och väljer vilka som ska med. För varje rad visas förslag, till exempel en faktura eller ett kvitto med samma belopp, eller så väljer du konto själv. Där finns även **Avstämning** mot kontoutdraget, **Köp utan kvitto** (för att komplettera bokförda bankköp med kvitto och moms), **Regler** (egna bankregler och förslag på återkommande rader) samt **Importer** (där du kan ångra en import där inget är bokfört).
 - Klienten är inbyggd i servern och hämtar inget från internet. Koden ligger i `clients/web`, utan byggsteg.
 - Du loggas ut efter 12 timmar utan att ha gjort något, och när servern startas om.
@@ -130,7 +133,9 @@ grundbok-server --demo --aterstall-demo   # tar bort demon och skapar den på ny
    sudo systemctl enable --now grundbok.service
    ```
 
-Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`.
+Tjänsten körs sandboxad (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`), binder endast till `127.0.0.1:8100` och lagrar all data i `/var/lib/grundbok`. Krypteringsnyckeln till sparade AI-nycklar ligger för sig i `/var/lib/grundbok-nyckel`.
+
+Uppgraderar du från en tjänstefil utan `GRUNDBOK_NYCKELFIL` kopierar du in den nya och kör `daemon-reload` och `restart`. Med den gamla startar servern, men det går inte att spara någon AI-nyckel.
 
 ### Flera datorer mot en gemensam server
 
@@ -183,7 +188,7 @@ Servern skriver sin logg till standard ut. Som systemd-tjänst läser du den med
 - **Webbinloggning:** Webbläsaren får en sessionscookie (`HttpOnly`, `SameSite=Strict`) som sidans JavaScript inte kan läsa. Tjänstetoken används aldrig i webbläsaren. Användaren har bara sina egna rättigheter i de företag den hör till. Anrop som ändrar något nekas om de inte kommer från Grundboks egen sida, även när den andra sidan ligger på samma dator. Efter fem misslyckade försök måste man vänta en minut. När lösenordet ändras slutar användarens andra sessioner att gälla.
 - **Glömt lösenord:** Den som kan läsa filerna i datakatalogen kan välja ett nytt lösenord åt en användare, och kommer ändå åt hela bokföringen där. Koden visas aldrig i svaret eller loggen. Det går bara i lokalt läge.
 - **Filsäkerhet:** Uppladdade kvitton och fakturor kontrolleras mot path traversal, maxstorlek (25 MB), bilddimensioner (max 100 MP) och sparas atomiskt med SHA-256-kontrollsumma. Bara bilder och PDF visas i webbläsaren, andra filtyper laddas ner.
-- **AI-nycklar:** API-nycklar som sparas i databasen (under *Företaget → AI och kvittoavläsning*) krypteras med autentiserad kryptering (`XChaCha20-Poly1305`) där företaget och leverantören binds till chiffertexten. Huvudnyckeln sparas **utanför datakatalogen** (skyddad med Windows DPAPI i `%APPDATA%\Grundbok\ai.key` på Windows, eller i `~/.config/grundbok/ai.key` med rättigheten `0600` på Linux/macOS; kan styras med miljövariabeln `GRUNDBOK_NYCKELFIL`). En kopia av enbart databasen eller datakatalogen räcker därför inte för att läsa API-nycklarna. Skyddet gäller databasfilen och säkerhetskopior – den som har full åtkomst till användarkontots filer på samma dator kan fortfarande komma åt nyckelfilen på Linux. Vid återställning på en ny dator startar Grundbok som vanligt och bokföringen påverkas inte; du behöver bara ange API-nyckeln igen (eller använda miljövariablerna `GRUNDBOK_ANTHROPIC_KEY`, `GRUNDBOK_OPENAI_KEY` eller `GRUNDBOK_GEMINI_KEY`). Nycklar hanteras i minnet via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
+- **AI-nycklar:** API-nycklar som sparas i databasen (under *Företaget → AI och kvittoavläsning*) krypteras med autentiserad kryptering (`XChaCha20-Poly1305`) där företaget och leverantören binds till chiffertexten. Huvudnyckeln sparas **utanför datakatalogen** (skyddad med Windows DPAPI i `%APPDATA%\Grundbok\ai.key` på Windows, eller i `~/.config/grundbok/ai.key` med rättigheten `0600` på Linux/macOS; kan styras med miljövariabeln `GRUNDBOK_NYCKELFIL`). Filen skapas första gången en AI-nyckel sparas. Går det inte startar Grundbok ändå, och felet kommer när nyckeln ska sparas. **Säkerhetskopiera nyckelfilen för sig**, helst på en annan plats än databasen. En kopia av enbart databasen eller datakatalogen räcker därför inte för att läsa API-nycklarna. Skyddet gäller databasfilen och säkerhetskopior – den som har full åtkomst till användarkontots filer på samma dator kan fortfarande komma åt nyckelfilen på Linux. Vid återställning på en ny dator startar Grundbok som vanligt och bokföringen påverkas inte; du behöver bara ange API-nyckeln igen (eller använda miljövariablerna `GRUNDBOK_ANTHROPIC_KEY`, `GRUNDBOK_OPENAI_KEY` eller `GRUNDBOK_GEMINI_KEY`). Nycklar hanteras i minnet via `secrecy::SecretString` och loggas aldrig. Betalda AI-anrop körs aldrig om av sig själva.
 - **Webhooks:** Alla utgående webhooks signeras med HMAC-SHA256 i headern `X-Grundbok-Signature: sha256=<hex>`.
 
 ---
@@ -268,6 +273,7 @@ curl -s -X POST "http://127.0.0.1:8100/api/v1/companies/1/vouchers" \
 | `GET /api/v1/companies/{id}/depreciation` | Avskrivningsunderlag (EF 30%/20% eller HB/AB planenlig). `verifikation_id` är årets avskrivning om den är bokförd. `manader` anger hur länge en enskild firma har drivits under det första året, annars används räkenskapsårets längd |
 | `GET /api/v1/companies/{id}/closing/checks` | Vad som återstår innan året kan avslutas (tom lista = klart). `arsavslut` nekas av samma hinder |
 | `GET /api/v1/companies/{id}/vat-periods/available` | Årets momsperioder enligt företagets inställning, och om de har passerat och redovisats |
+| `GET /api/v1/companies/{id}/vat-periods/{pid}/eskd` | En redovisad momsperiod som fil till Skatteverkets e-tjänst |
 | `GET /api/v1/companies/{id}/closing/k1` | Förenklat årsbokslut (K1/NE-rutor B1–U4) |
 | `GET /api/v1/companies/{id}/closing/k1/pdf` | Utkast till förenklat årsbokslut som PDF |
 | `GET /api/v1/companies/{id}/closing/statements` | Sparade årsbokslut. Lägg till `/{sid}` eller `/{sid}/pdf` för ett av dem |
@@ -350,6 +356,12 @@ En fond som är sex år gammal hindrar `arsavslut` tills den är återförd. Fon
 `arsavslut` nekas tills bolaget har minst två delägare, andelarna blir en hel och fördelningen är bekräftad. Ändras resultatet efter bekräftelsen ska det bekräftas igen.
 
 `GET /api/v1/companies/{id}/partners/capital?ar_id=...` visar varje delägares kapital: vid årets början, uttag, insättningar, resultat och vid årets slut. `bekraftad: false` betyder att resultatet är fördelat preliminärt.
+
+### Konteringsmallar
+
+`skapa_konteringsmall`, `uppdatera_konteringsmall`, `ta_bort_konteringsmall` och `spara_verifikation_som_mall` sköter mallarna. `GET /api/v1/companies/{id}/voucher-templates` listar egna och färdiga, och `POST .../voucher-templates/preview` räknar ut raderna för ett belopp utan att bokföra.
+
+En rad är `fast` (`ore`), `andel` (`procent` av totalen) eller `moms` (`sats` 25, 12 eller 6, med `netto: true` för beloppet utan moms). Avrundningen hamnar på raden med `avrundningsrad`. Går raderna inte ihop nekas mallen.
 
 ### Obetalda fakturor vid årsskiftet (kontantmetoden)
 
@@ -605,6 +617,8 @@ Räkenskapsinformation ska enligt 7 kap. 2 § bokföringslagen sparas till och m
 Säkerhetskopiera regelbundet:
 1. Hela `--data-dir` (databasen `grundbok.sqlite3`, mappen `filer/` och eventuell plugin-data under `plugins/<namn>/data/`), **eller**
 2. Ladda ner allt under **Företaget → Exportera bokföringen**, eller med `GET /api/v1/companies/{id}/package`. Zip-filen innehåller `manifest.json` med SHA-256-summor, SIE 4 för alla räkenskapsår, kvitton, sparade fakturor och dokument, bankfiler, undertecknade årsbokslut och fakturamallens bilder.
+
+Nyckelfilen till sparade AI-nycklar följer inte med i någon av dem. Spara en egen kopia av `ai.key` (var den ligger står under [AI-nycklar](#3-säkerhet), på Linux-tjänsten i `/var/lib/grundbok-nyckel`), eller ange AI-nycklarna igen efter en återställning. På Windows går filen bara att läsa av samma användare på samma dator, så där behöver nycklarna anges igen på en ny dator.
 
 Zip-filen är till för arkivet, revisorn eller ett annat program, och går inte att läsa in i Grundbok igen. För att kunna återställa Grundbok behövs `--data-dir`.
 

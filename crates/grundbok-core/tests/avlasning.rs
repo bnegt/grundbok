@@ -732,6 +732,43 @@ async fn ai_nycklar_krypteras_vid_uppgradering_rensas_ur_fil_och_hanterar_ny_dat
 }
 
 #[tokio::test]
+async fn databasen_oppnas_aven_nar_nyckelfilen_inte_gar_att_skapa() {
+    use grundbok_core::nyckelskydd::Nyckelskydd;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("fil"), "x").unwrap();
+    let skydd = Nyckelskydd::fran_fil(tmp.path().join("fil").join("ai.key"));
+    let db_path = tmp.path().join("grundbok.db");
+    let db = Db::connect_sqlite_med_nyckel(&db_path, skydd.clone()).await.unwrap();
+    let uid = foretag::skapa_anvandare(&db, "u", "U", "u@example.se", "hemligt123").await.unwrap();
+    let ctx = foretag(&db, uid, "559000-0030", true).await;
+
+    // Felet kommer först när en nyckel ska sparas
+    let spara = |nyckel| grundbok_core::ai_providers::spara_installning(&db, &ctx, "claude", "claude-opus-5-6", None, nyckel, false);
+    let fel = spara(Some("sk-prov")).await.err().unwrap().to_string();
+    assert!(fel.contains("GRUNDBOK_NYCKELFIL"), "{fel}");
+    spara(None).await.unwrap();
+
+    // En nyckel i klartext från en äldre version stoppar inte heller starten
+    let mut tx = db.begin_handelse(&ctx, "valj_ai_leverantor").await.unwrap();
+    sqlx::query("INSERT OR REPLACE INTO ai_installning (foretag_id, leverantor, bas_url, modell, api_nyckel) VALUES (?, 'claude', '', '', 'sk-gammal')")
+        .bind(ctx.id())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    db.pool().close().await;
+    let db = Db::connect_sqlite_med_nyckel(&db_path, skydd).await.unwrap();
+    assert!(grundbok_core::ai_providers::anslutning_for_foretag(&db, ctx.id()).await.unwrap().nyckel.is_some());
+    db.pool().close().await;
+
+    // Den krypteras så snart det går
+    let db = Db::connect_sqlite_med_nyckel(&db_path, Nyckelskydd::fran_fil(tmp.path().join("ai.key"))).await.unwrap();
+    let (ra,): (String,) = sqlx::query_as("SELECT api_nyckel FROM ai_installning").fetch_one(db.pool()).await.unwrap();
+    assert!(ra.starts_with("enc:v1:"), "{ra}");
+}
+
+#[tokio::test]
 async fn proba_egen_lokal_server_hittar_modeller() {
     let m = miljo(true).await;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

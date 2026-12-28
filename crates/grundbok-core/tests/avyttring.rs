@@ -220,3 +220,83 @@ async fn utfardad_faktura_behaller_uppgifterna_nar_kund_och_foretag_andras() {
     .unwrap();
     assert!(logg.contains("Gamla vägen 1") && logg.contains("Nya vägen 2") && !logg.contains("epost"), "{logg}");
 }
+
+async fn last_till_arets_slut(db: &Db, ctx: &ForetagCtx) {
+    grundbok_core::moms::bokfor_period(db, ctx, dag(2025, 1, 1), dag(2025, 12, 31)).await.unwrap();
+}
+
+#[tokio::test]
+async fn avskrivningen_kan_angras_och_goras_om_aven_nar_momsen_ar_last() {
+    let (db, ctx) = miljo(Bolagsform::Ab).await;
+    let (inv, ar) = kop(&db, &ctx).await;
+    let historik = || async {
+        let (h,): (String,) =
+            sqlx::query_as("SELECT avskrivningar FROM inventarie WHERE id = ?").bind(inv.id).fetch_one(db.pool()).await.unwrap();
+        h
+    };
+    assert!(inventarier::angra_avskrivning(&db, &ctx, ar.id).await.is_err(), "inget är bokfört");
+    last_till_arets_slut(&db, &ctx).await;
+    planenlig::bokfor_ar(&db, &ctx, &ar, false).await.unwrap();
+    assert_eq!(historik().await, format!(r#"{{"{}":2000000}}"#, ar.id));
+    let vandning = inventarier::angra_avskrivning(&db, &ctx, ar.id).await.unwrap();
+    assert_eq!(vandning.verifikation.datum, "2025-12-31");
+    assert_eq!(historik().await, "{}");
+
+    let andring = inventarier::UppdateraInventarie { anvandningstid: Some(10), ..Default::default() };
+    inventarier::uppdatera_inventarie(&db, &ctx, inv.id, &andring).await.unwrap();
+    planenlig::bokfor_ar(&db, &ctx, &ar, false).await.unwrap();
+    assert_eq!(historik().await, format!(r#"{{"{}":1000000}}"#, ar.id));
+    assert!(planenlig::bokfor_ar(&db, &ctx, &ar, false).await.is_err());
+    assert!(inventarier::valj_utan_avskrivning(&db, &ctx, ar.id, true).await.is_err(), "bolag skriver av enligt plan");
+}
+
+#[tokio::test]
+async fn inventarie_kan_tas_bort_tills_det_ingar_i_en_avskrivning() {
+    let (db, ctx) = miljo(Bolagsform::Enskild).await;
+    let (inv, ar) = kop(&db, &ctx).await;
+    let ny = |namn: &'static str| {
+        inventarier::skapa_inventarie(&db, &ctx, namn, 1220, dag(2025, 2, 1), Ore(5_000_000), None, "")
+    };
+    let dubblett = ny("Dubblett").await.unwrap();
+    assert!(inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await.is_err(), "förteckningen stämmer inte");
+    inventarier::ta_bort_inventarie(&db, &ctx, dubblett.id).await.unwrap();
+    inventarier::bokfor_avskrivning(&db, &ctx, &ar, "huvud", 12).await.unwrap();
+    let fel = inventarier::ta_bort_inventarie(&db, &ctx, inv.id).await.unwrap_err().to_string();
+    assert!(fel.contains("avskrivning"), "{fel}");
+    // Ett inventarie som lades in efter avskrivningen ingår inte i den
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let sent = ny("Sent").await.unwrap();
+    inventarier::ta_bort_inventarie(&db, &ctx, sent.id).await.unwrap();
+
+    inventarier::angra_avskrivning(&db, &ctx, ar.id).await.unwrap();
+    let hinder = || async {
+        let h = grundbok_core::bokslut::arsavslut_hinder(&db, ctx.id(), ar.id).await.unwrap();
+        h.iter().any(|h| h.contains("avskrivning"))
+    };
+    assert!(hinder().await);
+    inventarier::valj_utan_avskrivning(&db, &ctx, ar.id, true).await.unwrap();
+    assert!(!hinder().await);
+    assert!(inventarier::bokfor_avskrivning(&db, &ctx, &ar, "full", 12).await.is_err());
+
+    inventarier::avyttra(&db, &ctx, inv.id, &sald(dag(2025, 6, 1), 100_000, 0)).await.unwrap();
+    assert!(inventarier::ta_bort_inventarie(&db, &ctx, inv.id).await.is_err(), "sålt");
+}
+
+#[tokio::test]
+async fn aldre_inventarie_skrivs_bara_av_med_det_som_ar_kvar() {
+    let (db, ctx) = miljo(Bolagsform::Ab).await;
+    let (_, ar) = kop(&db, &ctx).await;
+    let aldre = |avskrivet| {
+        inventarier::skapa_aldre_inventarie(&db, &ctx, "Gammal", 1220, dag(2021, 1, 1), Ore(1_000_000), Some(5), "", Ore(avskrivet))
+    };
+    assert!(aldre(1_000_001).await.is_err());
+    assert!(aldre(-1).await.is_err());
+    let inv = aldre(900_000).await.unwrap();
+    let plan = planenlig::berakna(&db, &ar).await.unwrap();
+    let rad = plan.rader.iter().find(|r| r.inventarie_id == inv.id).unwrap();
+    assert_eq!((rad.fore, rad.arets, rad.kvarvarde), (Ore(900_000), Ore(100_000), Ore(0)));
+
+    let (db, ctx) = miljo(Bolagsform::Enskild).await;
+    let fel = inventarier::skapa_aldre_inventarie(&db, &ctx, "Gammal", 1220, dag(2021, 1, 1), Ore(1_000_000), None, "", Ore(5)).await;
+    assert!(fel.unwrap_err().to_string().contains("ingående balansen"));
+}

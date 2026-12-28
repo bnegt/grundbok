@@ -279,6 +279,24 @@ pub enum Command {
         anvandningstid: Option<u16>,
         #[serde(default)]
         anteckning: String,
+        /// Det som redan är avskrivet när ett äldre inventarie läggs in (inte enskild firma)
+        #[serde(default)]
+        avskrivet_ore: Ore,
+    },
+    UppdateraInventarie {
+        inventarie_id: i64,
+        #[serde(flatten)]
+        andring: inventarier::UppdateraInventarie,
+    },
+    TaBortInventarie {
+        inventarie_id: i64,
+    },
+    ValjUtanAvskrivning {
+        ar_id: i64,
+        utan: bool,
+    },
+    AngraAvskrivning {
+        ar_id: i64,
     },
     AvyttraInventarie {
         inventarie_id: i64,
@@ -541,6 +559,10 @@ impl Command {
             Self::TaBortBankregel { .. } => "ta_bort_bankregel",
             Self::SkapaAvstamning { .. } => "skapa_avstamning",
             Self::SkapaInventarie { .. } => "skapa_inventarie",
+            Self::UppdateraInventarie { .. } => "uppdatera_inventarie",
+            Self::TaBortInventarie { .. } => "ta_bort_inventarie",
+            Self::ValjUtanAvskrivning { .. } => "valj_utan_avskrivning",
+            Self::AngraAvskrivning { .. } => "angra_avskrivning",
             Self::AvyttraInventarie { .. } => "avyttra_inventarie",
             Self::AngraAvyttring { .. } => "angra_avyttring",
             Self::BokforAvskrivningEf { .. } => "bokfor_avskrivning_ef",
@@ -640,6 +662,10 @@ impl Command {
             CommandSpec { command: "ta_bort_bankregel", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort en standardregel för bankrader" },
             CommandSpec { command: "skapa_avstamning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("En avstämning är låst. Gör en ny i stället."), beskrivning: "Registrera låst bankavstämning" },
             CommandSpec { command: "skapa_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Lägg till post i inventarieförteckningen" },
+            CommandSpec { command: "uppdatera_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ändra namn, anteckning eller användningstid på ett inventarie" },
+            CommandSpec { command: "ta_bort_inventarie", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Ta bort ett inventarie som inte ingår i en bokförd avskrivning" },
+            CommandSpec { command: "valj_utan_avskrivning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Aterstall, beskrivning: "Välj om en enskild firma ska avstå från årets avskrivning" },
+            CommandSpec { command: "angra_avskrivning", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Bokför avskrivningen igen."), beskrivning: "Vänd årets avskrivning, så att den kan bokföras om" },
             CommandSpec { command: "avyttra_inventarie", kravd_ratt: "skriv", stoder_dry_run: true, angra: Angra::Rattelse, beskrivning: "Registrera och bokför försäljning eller utrangering av ett inventarie (med provkörning)" },
             CommandSpec { command: "angra_avyttring", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Nej("Avyttringen är redan vänd i bokföringen. Registrera den igen i stället."), beskrivning: "Ångra en registrerad försäljning eller utrangering" },
             CommandSpec { command: "bokfor_avskrivning_ef", kravd_ratt: "skriv", stoder_dry_run: false, angra: Angra::Rattelse, beskrivning: "Bokför årets inventarieavskrivning (enskild firma)" },
@@ -1080,10 +1106,23 @@ async fn kor(
                 bank::skapa_avstamning(db, ctx, ar_id, konto, datum, bank_ore, bokfort_ore, &forklaring).await?,
             )?
         }
-        Command::SkapaInventarie { namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning } => {
+        Command::SkapaInventarie { namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning, avskrivet_ore } => {
             serde_json::to_value(
-                inventarier::skapa_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning).await?,
+                inventarier::skapa_aldre_inventarie(db, ctx, &namn, konto, anskaffad, anskaffning_ore, anvandningstid, &anteckning, avskrivet_ore).await?,
             )?
+        }
+        Command::UppdateraInventarie { inventarie_id, andring } => {
+            serde_json::to_value(inventarier::uppdatera_inventarie(db, ctx, inventarie_id, &andring).await?)?
+        }
+        Command::TaBortInventarie { inventarie_id } => {
+            inventarier::ta_bort_inventarie(db, ctx, inventarie_id).await?;
+            json!({ "borttaget_inventarie_id": inventarie_id })
+        }
+        Command::ValjUtanAvskrivning { ar_id, utan } => {
+            serde_json::to_value(inventarier::valj_utan_avskrivning(db, ctx, ar_id, utan).await?)?
+        }
+        Command::AngraAvskrivning { ar_id } => {
+            serde_json::to_value(inventarier::angra_avskrivning(db, ctx, ar_id).await?)?
         }
         Command::AvyttraInventarie { inventarie_id, avyttring } => {
             if dry_run {

@@ -130,6 +130,25 @@ pub async fn skapa_inventarie(
     anvandningstid: Option<u16>,
     anteckning: &str,
 ) -> Result<Inventarie> {
+    skapa_aldre_inventarie(db, ctx, namn, konto, anskaffad, anskaffning_ore, anvandningstid, anteckning, Ore::ZERO).await
+}
+
+/// Nyckeln i `avskrivningar` för det som skrevs av innan inventariet lades in. De andra nycklarna är räkenskapsår.
+const TIDIGARE: &str = "tidigare";
+
+/// Som [`skapa_inventarie`], för ett inventarie som redan delvis är avskrivet i en tidigare bokföring.
+#[allow(clippy::too_many_arguments)]
+pub async fn skapa_aldre_inventarie(
+    db: &Db,
+    ctx: &ForetagCtx,
+    namn: &str,
+    konto: u16,
+    anskaffad: NaiveDate,
+    anskaffning_ore: Ore,
+    anvandningstid: Option<u16>,
+    anteckning: &str,
+    avskrivet_ore: Ore,
+) -> Result<Inventarie> {
     if namn.trim().is_empty() {
         return Err(Fel::regel("Ange inventariets namn"));
     }
@@ -139,10 +158,22 @@ pub async fn skapa_inventarie(
     if anskaffning_ore.raw() <= 0 {
         return Err(Fel::regel("Anskaffningsvärdet måste vara större än noll"));
     }
+    if avskrivet_ore.raw() < 0 || avskrivet_ore > anskaffning_ore {
+        return Err(Fel::regel("Redan avskrivet belopp ska vara mellan noll och anskaffningsvärdet"));
+    }
     let mut tx = db.begin_handelse(ctx, "skapa_inventarie").await?;
+    let mut avskrivningar = std::collections::BTreeMap::new();
+    if !avskrivet_ore.is_zero() {
+        if !bolagsform(&mut tx, ctx.id()).await?.juridisk() {
+            return Err(Fel::regel(
+                "En enskild firma skriver av inventarierna gemensamt. Ange det som är kvar att skriva av i den ingående balansen i stället.",
+            ));
+        }
+        avskrivningar.insert(TIDIGARE, avskrivet_ore.raw());
+    }
     let res = sqlx::query(
-        "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, anvandningstid, anteckning) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO inventarie (foretag_id, namn, konto_id, anskaffad, anskaffning_ore, anvandningstid, anteckning, avskrivningar) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(ctx.id())
     .bind(namn.trim())
@@ -151,6 +182,7 @@ pub async fn skapa_inventarie(
     .bind(anskaffning_ore.raw())
     .bind(anvandningstid.map(i64::from))
     .bind(anteckning.trim())
+    .bind(serde_json::to_string(&avskrivningar)?)
     .execute(&mut *tx)
     .await?;
     let inv: Inventarie = sqlx::query_as("SELECT * FROM inventarie WHERE id = ?")
@@ -159,6 +191,145 @@ pub async fn skapa_inventarie(
         .await?;
     tx.commit().await?;
     Ok(inv)
+}
+
+async fn bolagsform(conn: &mut SqliteConnection, foretag_id: i64) -> Result<Bolagsform> {
+    let (form,): (String,) =
+        sqlx::query_as("SELECT form FROM foretag WHERE id = ?").bind(foretag_id).fetch_one(conn).await?;
+    Bolagsform::parse(&form)
+}
+
+async fn hamta(conn: &mut SqliteConnection, foretag_id: i64, inventarie_id: i64) -> Result<Inventarie> {
+    sqlx::query_as("SELECT * FROM inventarie WHERE id = ? AND foretag_id = ?")
+        .bind(inventarie_id)
+        .bind(foretag_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Fel::saknas("Inventarien finns inte"))
+}
+
+/// Ändringar av ett inventarie. Det som är `None` behålls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UppdateraInventarie {
+    pub namn: Option<String>,
+    pub anteckning: Option<String>,
+    /// Användningstid i år. Gäller avskrivningar som bokförs från och med nu.
+    pub anvandningstid: Option<u16>,
+}
+
+/// Ändrar namn, anteckning eller användningstid. Avskrivningar som redan är bokförda ändras inte.
+pub async fn uppdatera_inventarie(
+    db: &Db,
+    ctx: &ForetagCtx,
+    inventarie_id: i64,
+    andring: &UppdateraInventarie,
+) -> Result<Inventarie> {
+    if andring.namn.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(Fel::regel("Ange inventariets namn"));
+    }
+    if andring.anvandningstid == Some(0) {
+        return Err(Fel::regel("Användningstiden måste vara minst ett år"));
+    }
+    let mut tx = db.begin_handelse(ctx, "uppdatera_inventarie").await?;
+    let fore = hamta(&mut tx, ctx.id(), inventarie_id).await?;
+    sqlx::query("UPDATE inventarie SET namn = ?, anteckning = ?, anvandningstid = ? WHERE id = ?")
+        .bind(andring.namn.as_deref().map_or(fore.namn.as_str(), str::trim))
+        .bind(andring.anteckning.as_deref().map_or(fore.anteckning.as_str(), str::trim))
+        .bind(andring.anvandningstid.map(i64::from).or(fore.anvandningstid))
+        .bind(fore.id)
+        .execute(&mut *tx)
+        .await?;
+    let uppd = hamta(&mut tx, ctx.id(), inventarie_id).await?;
+    tx.commit().await?;
+    Ok(uppd)
+}
+
+/// Tar bort ett inventarie som lagts in av misstag. Nekas om en avskrivning har bokförts medan det fanns i
+/// förteckningen, eftersom det då ingår i beräkningen.
+pub async fn ta_bort_inventarie(db: &Db, ctx: &ForetagCtx, inventarie_id: i64) -> Result<()> {
+    let mut tx = db.begin_handelse(ctx, "ta_bort_inventarie").await?;
+    let inv = hamta(&mut tx, ctx.id(), inventarie_id).await?;
+    if !inv.avgang.is_empty() {
+        return Err(Fel::konflikt("Inventarien är såld eller utrangerad. Ångra det först."));
+    }
+    // Finns inte tillägget kvar i loggen räknas alla avskrivningar
+    let (avskriven,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE a.foretag_id = ?1 AND v.kalla = 'avskrivning' AND a.slut >= ?2 \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id) \
+           AND v.skapad >= COALESCE((SELECT MAX(tid) FROM andring \
+                                     WHERE foretag_id = ?1 AND slag = 'Inventarie' AND objekt = ?3 AND handling = 'ny'), ''))",
+    )
+    .bind(ctx.id())
+    .bind(&inv.anskaffad)
+    .bind(inv.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if avskriven {
+        return Err(Fel::konflikt("Inventarien ingår i en bokförd avskrivning. Ångra avskrivningen först."));
+    }
+    sqlx::query("DELETE FROM inventarie WHERE id = ?").bind(inv.id).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// En enskild firma får välja att inte skriva av ett år. Då hindrar det inte årsavslutet.
+pub async fn valj_utan_avskrivning(db: &Db, ctx: &ForetagCtx, ar_id: i64, utan: bool) -> Result<Rakenskapsar> {
+    let mut tx = db.begin_handelse(ctx, "valj_utan_avskrivning").await?;
+    let ar: Rakenskapsar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ? AND foretag_id = ?")
+        .bind(ar_id)
+        .bind(ctx.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fel::saknas("Räkenskapsåret finns inte"))?;
+    if utan && bolagsform(&mut tx, ctx.id()).await?.juridisk() {
+        return Err(Fel::regel("Bara en enskild firma kan avstå från årets avskrivning. Bolag skriver av enligt plan."));
+    }
+    krav_fore_avskrivning(&mut tx, &ar).await?;
+    sqlx::query("UPDATE rakenskapsar SET utan_avskrivning = ? WHERE id = ?")
+        .bind(utan)
+        .bind(ar.id)
+        .execute(&mut *tx)
+        .await?;
+    let ar = sqlx::query_as("SELECT * FROM rakenskapsar WHERE id = ?").bind(ar.id).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(ar)
+}
+
+/// Vänder årets avskrivning på årets sista dag, så att den kan bokföras om med en annan metod.
+pub async fn angra_avskrivning(db: &Db, ctx: &ForetagCtx, ar_id: i64) -> Result<VerifikationMedRader> {
+    let konton = crate::foretag::alla_konton(db, ctx.id()).await?;
+    let mut tx = db.begin_handelse(ctx, "angra_avskrivning").await?;
+    let (ver_id, slut): (i64, NaiveDate) = sqlx::query_as(
+        "SELECT v.id, a.slut FROM verifikation v JOIN rakenskapsar a ON a.id = v.ar_id \
+         WHERE a.id = ? AND a.foretag_id = ? AND v.kalla = 'avskrivning' \
+           AND NOT EXISTS (SELECT 1 FROM verifikation x WHERE x.rattar_id = v.id AND x.ar_id = v.ar_id) \
+         ORDER BY v.id DESC LIMIT 1",
+    )
+    .bind(ar_id)
+    .bind(ctx.id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Fel::saknas("Det finns ingen bokförd avskrivning för året"))?;
+    let (vandning, _) = tjanst::ratta_tx(&mut tx, &konton, ctx, ver_id, Some(slut), None, None).await?;
+    tx.commit().await?;
+    Ok(vandning)
+}
+
+/// När årets avskrivning vänds är inventarierna inte avskrivna det året. Anropas av `tjanst::ratta_tx()`.
+pub(crate) async fn glom_avskrivning(tx: &mut SkrivTx<'_>, ar: &Rakenskapsar, datum: NaiveDate) -> Result<()> {
+    if datum > ar.slut_date()? {
+        return Ok(());
+    }
+    let nyckel = format!("$.\"{}\"", ar.id);
+    sqlx::query(
+        "UPDATE inventarie SET avskrivningar = json_remove(avskrivningar, ?1) \
+         WHERE foretag_id = ?2 AND json_type(avskrivningar, ?1) IS NOT NULL",
+    )
+    .bind(nyckel)
+    .bind(ar.foretag_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn summa_12xx(saldon: &std::collections::BTreeMap<u16, Ore>) -> Ore {
@@ -379,6 +550,12 @@ pub async fn bokfor_avskrivning(
     let mut tx = db.begin_handelse(ctx, "bokfor_avskrivning_ef").await?;
     let underlag = berakna_fran(&mut tx, ar, ib, forsta, manader).await?;
 
+    // Läses om under skrivlåset
+    let (utan,): (bool,) =
+        sqlx::query_as("SELECT utan_avskrivning FROM rakenskapsar WHERE id = ?").bind(ar.id).fetch_one(&mut *tx).await?;
+    if utan {
+        return Err(Fel::konflikt("Året är valt utan avskrivning. Ändra det med valj_utan_avskrivning först."));
+    }
     if !underlag.bokford.is_zero() {
         return Err(Fel::konflikt("Årets inventarieavskrivning är redan bokförd."));
     }

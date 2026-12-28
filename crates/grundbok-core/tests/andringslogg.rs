@@ -303,8 +303,15 @@ impl Miljo {
         self.kor(&c, "importera_sie4", json!({ "innehall": SIE })).await;
         self.bokfor(&c, "2024-01-03", &[(1250, 2_000_000), (1910, -2_000_000)]).await;
         let inv = json!({ "namn": "Dator", "konto": 1250, "anskaffad": "2024-01-03", "anskaffning_ore": 2_000_000 });
-        self.kor(&c, "skapa_inventarie", inv).await;
+        self.kor(&c, "skapa_inventarie", inv.clone()).await;
+        let misstag = self.kor(&c, "skapa_inventarie", inv).await["id"].clone();
+        self.kor(&c, "uppdatera_inventarie", json!({ "inventarie_id": misstag, "namn": "Dubblett", "anvandningstid": 3 })).await;
+        self.kor(&c, "ta_bort_inventarie", json!({ "inventarie_id": misstag })).await;
+        self.kor(&c, "valj_utan_avskrivning", json!({ "ar_id": ar, "utan": true })).await;
+        self.kor(&c, "valj_utan_avskrivning", json!({ "ar_id": ar, "utan": false })).await;
         self.kor(&c, "bokfor_avskrivning_ef", json!({ "ar_id": ar, "metod": "huvud" })).await;
+        self.kor(&c, "angra_avskrivning", json!({ "ar_id": ar })).await;
+        self.kor(&c, "bokfor_avskrivning_ef", json!({ "ar_id": ar, "metod": "alternativ" })).await;
 
         // En faktura vid kontantmetoden ger ingen verifikation, men ska synas i loggen
         let kund = self.kor(&c, "skapa_kund", json!({ "namn": "Kund", "adress": "", "ort": "" })).await["id"].clone();

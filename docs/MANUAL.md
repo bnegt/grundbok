@@ -250,13 +250,18 @@ Du kan också öppna `examples/enkel-ui/index.html` direkt i webbläsaren för a
 
 | Kommando | Gör |
 |---|---|
+| `skapa_inventarie` | Lägger till ett inventarie. För ett äldre inventarie i HB, KB eller AB anges det som redan är avskrivet i `avskrivet_ore` |
+| `uppdatera_inventarie` | Ändrar `namn`, `anteckning` eller `anvandningstid` (år). Bokförda avskrivningar ändras inte |
+| `ta_bort_inventarie` | Tar bort ett inventarie som lagts in av misstag. Nekas om det ingår i en bokförd avskrivning |
+| `valj_utan_avskrivning` | Med `utan: true` avstår en enskild firma från årets avskrivning, och årsavslutet kräver den inte |
+| `angra_avskrivning` | Vänder årets avskrivning på årets sista dag, så att den kan bokföras om med en annan metod |
 | `avyttra_inventarie` | `slag` är `sald` (med `ersattning_ore` utan moms och `moms_ore`) eller `utrangerad`. `betalkonto` är 1930 om inget anges. Kan provköras |
 | `angra_avyttring` | Vänder verifikationen, om det finns någon, och tar tillbaka inventariet |
 
 - **Enskild firma** skriver av inventarierna gemensamt. Ersättningen minskar det gemensamma värdet och resten dras av genom årets avskrivning. En utrangering ger därför ingen egen verifikation.
 - **HB, KB och AB** bokför bort anskaffningsvärdet och avskrivningarna. Skillnaden mot ersättningen blir vinst (3973) eller förlust (7973). Förra årets avskrivning måste vara bokförd först.
 - Är försäljningen redan bokförd, till exempel från en faktura, ange `betalkonto: 3970` och ingen moms.
-- Registrera avyttringen före årets avskrivning. Är avskrivningen bokförd måste den rättas först.
+- Registrera avyttringen före årets avskrivning. Är avskrivningen bokförd måste den ångras först, med `angra_avskrivning`.
 
 ### Fakturor och kunder
 

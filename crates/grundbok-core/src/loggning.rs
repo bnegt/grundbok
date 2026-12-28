@@ -176,11 +176,20 @@ fn varde(t: &LoggTabell, r: &str, kol: &str) -> String {
 }
 
 /// SQL-uttryck för klassen. Ett fakturautkast är fritt, men en utfärdad faktura är bokförd.
+/// Bokförda underlag, bilagor, obetalda leverantörsfakturor samt numrerade dokument klassas som `regler`
+/// så att deras behandlingshistorik aldrig rensas (5 kap. 11 § & 7 kap. 2 § BFL).
 fn klass(t: &LoggTabell, r: &str, handling: &str) -> String {
     match t.tabell {
         "faktura" => format!("CASE WHEN {r}.nummer IS NULL THEN 'fritt' ELSE 'bokfort' END"),
         "fakturarad" => format!(
             "CASE WHEN (SELECT nummer FROM faktura WHERE id = {r}.faktura_id) IS NULL THEN 'fritt' ELSE 'bokfort' END"
+        ),
+        "underlag" => format!(
+            "CASE WHEN {r}.status IN ('bokford', 'bilaga', 'obetald') THEN 'regler' ELSE 'fritt' END"
+        ),
+        "dokument" => format!("CASE WHEN {r}.nummer IS NULL THEN 'fritt' ELSE 'regler' END"),
+        "dokumentrad" => format!(
+            "CASE WHEN (SELECT nummer FROM dokument WHERE id = {r}.dokument_id) IS NULL THEN 'fritt' ELSE 'regler' END"
         ),
         // Adress och telefon är vanliga uppgifter, men det här styr hur poster bokförs
         "foretag" if handling == "andrad" => {

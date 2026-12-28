@@ -6,6 +6,7 @@ const URVAL = { ny: "Att göra", bokford: "Bokförda", ignorerad: "Överhoppade"
 
 export function bank(sida) {
   if (sida.del === "importera") return importera(sida);
+  if (sida.del === "importer") return importerna(sida);
   return sida.del ? visaRad(sida) : listan(sida);
 }
 
@@ -19,6 +20,7 @@ async function listan({ foretag, fraga, adress, farSkriva }) {
   return [
     el("div", { class: "rubrikrad" }, el("h1", {}, "Bank"),
       farSkriva && el("a", { class: "knapp", href: `${adress}/importera` }, "Lägg in bankrader")),
+    el("p", {}, el("a", { href: `${adress}/importer` }, "Importer")),
     el("nav", { class: "flikar", "aria-label": "Urval" }, Object.entries(URVAL).map(([nyckel, namn]) =>
       el("a", { href: `${adress}?visa=${nyckel}`, "aria-current": nyckel === urval && "page" },
         `${namn} (${alla.filter((r) => r.status === nyckel).length})`))),
@@ -38,44 +40,138 @@ async function hamtaBankkonton(foretag) {
   return bankkonton.map((b) => [b.konto_id, `${b.konto_id} ${konton.find((k) => k.nummer === b.konto_id)?.namn ?? "Bankkonto"}`]);
 }
 
-async function importera({ foretag, adress, farSkriva, gaTill }) {
+/** Bankfiler är ofta sparade i Windows gamla teckenkodning i stället för UTF-8. */
+async function lasText(fil) {
+  const data = await fil.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    return new TextDecoder("windows-1252").decode(data);
+  }
+}
+
+async function importera({ foretag, adress, farSkriva }) {
   if (!farSkriva) throw new Error("Du får läsa men inte ändra i det här företaget");
   const bankkonton = await hamtaBankkonton(foretag);
   const granskning = el("section", { hidden: true, "aria-label": "Granska" });
-  const text = el("textarea", { id: "bankrader", name: "innehall", rows: 10, required: true, "aria-describedby": "bankrader-hjalp" });
+  const text = el("textarea", { id: "bankrader", name: "innehall", rows: 8, "aria-describedby": "bankrader-hjalp" });
   const form = formular("Granska", [
     lista("Konto", "konto", bankkonton),
-    el("div", { class: "falt" }, el("label", { for: "bankrader" }, "Rader från banken"), text,
+    falt("Fil från banken", "fil", { type: "file", accept: ".csv,.txt,text/csv,text/plain" }, "En CSV-fil som du har laddat ner från internetbanken."),
+    el("div", { class: "falt" }, el("label", { for: "bankrader" }, "Eller klistra in rader"), text,
       el("small", { id: "bankrader-hjalp" },
-        "Markera raderna i internetbanken, kopiera och klistra in dem här. Varje rad ska ha datum (ÅÅÅÅ-MM-DD), text, belopp och gärna saldo, i den ordningen.")),
+        "Varje rad ska ha datum (ÅÅÅÅ-MM-DD), text, belopp och gärna saldo, i den ordningen.")),
   ], async (data) => {
-    const uppgifter = { format: "klistrad", innehall: data.get("innehall"), konto: Number(data.get("konto")) };
-    const { rader } = await skicka(`/companies/${foretag.id}/bank/import?dry_run=true`, uppgifter);
-    const olasta = uppgifter.innehall.split("\n").filter((r) => r.trim()).length - rader.length;
-    const spara = formular("Lägg in", [], async () => {
-      const { nya, dubbletter } = await skicka(`/companies/${foretag.id}/bank/import`, uppgifter);
+    const fil = data.get("fil");
+    const harFil = fil.size > 0;
+    if (harFil && text.value.trim()) throw new Error("Välj en fil eller klistra in rader, inte båda");
+    if (!harFil && !text.value.trim()) throw new Error("Välj en fil eller klistra in rader");
+    const kalla = harFil
+      ? { format: "csv", filnamn: fil.name, innehall: await lasText(fil) } : { format: "klistrad", innehall: text.value };
+    await granska({ ...kalla, konto: Number(data.get("konto")) });
+    form.hidden = true;
+    granskning.hidden = false;
+    granskning.querySelector("h2").focus();
+  });
+
+  async function granska(kalla, kolumner) {
+    const svar = await skicka(`/companies/${foretag.id}/bank/import/preview`, {
+      format: kalla.format, innehall: kalla.innehall, konto: kalla.konto, kolumner });
+    const { fil, rader, olasta, varningar } = svar;
+    const rutor = rader.map((r) => el("input", { type: "checkbox", value: r.rad, checked: !r.finns, disabled: r.finns,
+      "aria-label": `Lägg in ${r.datum} ${r.text}` }));
+    const spara = rader.some((r) => !r.finns) && formular("Lägg in valda rader", [], async () => {
+      const valda = rutor.filter((r) => r.checked).map((r) => Number(r.value));
+      const { nya, dubbletter } = await skicka(`/companies/${foretag.id}/bank/import`, { ...kalla, valda, ...(fil && {
+        delimiter: fil.avgransare, rubrikrad: fil.rubrikrad, datum_col: fil.kolumner.datum, text_col: fil.kolumner.text,
+        belopp_col: fil.kolumner.belopp, saldo_col: fil.kolumner.saldo, spara_kolumner: true }) });
       granskning.replaceChildren(el("p", { role: "status" },
         `${nya === 1 ? "1 ny rad" : `${nya} nya rader`} lades in.${dubbletter ? ` ${dubbletter} fanns redan och hoppades över.` : ""}`),
       el("a", { class: "knapp", href: adress }, "Visa bankraderna"));
     });
-    granskning.replaceChildren(
-      el("h2", {}, `${antalRader(rader.length)} hittades`),
-      olasta > 0 && el("p", { class: "obs" },
-        `${antalRader(olasta)} kunde inte läsas och kommer inte med. Det är som det ska för rubriker. Annars behöver du rätta texten.`) || "",
-      el("div", { class: "rulla" }, el("table", {},
-        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Datum"), el("th", { scope: "col" }, "Text"),
-          el("th", { scope: "col", class: "tal" }, "Belopp"))),
-        el("tbody", {}, rader.map((r) => el("tr", {}, el("td", { class: "datum" }, r.datum), el("td", {}, r.text),
-          el("td", { class: "tal" }, kr(r.ore))))))),
-      spara, el("button", { type: "button", class: "lank", onclick: () => {
+    const finns = rader.filter((r) => r.finns).length;
+    granskning.replaceChildren(...[
+      el("h2", { tabindex: -1 }, `${antalRader(rader.length)} hittades`),
+      fil && kolumnval(fil, (nya) => granska(kalla, nya)),
+      ...varningar.map((v) => el("p", { class: "obs" }, v)),
+      finns > 0 && el("p", {}, `${antalRader(finns)} är redan inlagda och hoppas över.`),
+      olasta.length > 0 && el("details", { class: "obs" },
+        el("summary", {}, `${antalRader(olasta.length)} kunde inte läsas och kommer inte med`),
+        el("ul", {}, olasta.map((o) => el("li", {}, `Rad ${o.rad}: ${o.orsak}`, o.text && el("br"), o.text)))),
+      rader.length > 0 && el("div", { class: "rulla" }, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Lägg in"), el("th", { scope: "col" }, "Datum"),
+          el("th", { scope: "col" }, "Text"), el("th", { scope: "col", class: "tal" }, "Belopp"))),
+        el("tbody", {}, rader.map((r, i) => el("tr", {}, el("td", {}, r.finns ? "Finns" : rutor[i]),
+          el("td", { class: "datum" }, r.datum), el("td", {}, r.text), el("td", { class: "tal" }, kr(r.ore))))))),
+      spara,
+      el("button", { type: "button", class: "lank", onclick: () => {
         granskning.hidden = true;
         form.hidden = false;
-      } }, "Ändra"));
-    form.hidden = true;
-    granskning.hidden = false;
-    spara.querySelector("button").focus();
-  });
+      } }, "Ändra"),
+    ].filter(Boolean));
+  }
   return [el("p", {}, el("a", { href: adress }, "Alla bankrader")), el("h1", {}, "Lägg in bankrader"), form, granskning];
+}
+
+/** Vilken kolumn i filen som är vad. Granskningen görs om när valet ändras. */
+function kolumnval(fil, nar) {
+  const antal = Math.max(fil.rubriker.length, ...fil.prov.map((p) => p.length));
+  const kolumner = Array.from({ length: antal }, (_, i) => {
+    const exempel = fil.prov.map((p) => p[i]).find(Boolean);
+    return [i, `${fil.rubriker[i] || `Kolumn ${i + 1}`}${exempel ? ` (${exempel.slice(0, 30)})` : ""}`];
+  });
+  const val = (etikett, namn, tomt) => {
+    const nod = lista(etikett, namn, [["", tomt], ...kolumner]);
+    nod.querySelector("select").value = fil.kolumner?.[namn] ?? "";
+    return nod;
+  };
+  const fel = el("p", { class: "fel", role: "alert" });
+  const falten = el("div", { class: "faltrad" }, val("Datum", "datum", "Välj"), val("Text", "text", "Välj"),
+    val("Belopp", "belopp", "Välj"), val("Saldo", "saldo", "Finns inte"));
+  falten.addEventListener("change", async () => {
+    const valt = Object.fromEntries([...falten.querySelectorAll("select")].map((s) => [s.name, s.value === "" ? null : Number(s.value)]));
+    fel.textContent = "";
+    if ([valt.datum, valt.text, valt.belopp].includes(null)) return;
+    falten.querySelectorAll("select").forEach((s) => { s.disabled = true; });
+    try {
+      await nar(valt);
+    } catch (e) {
+      fel.textContent = e.message;
+      falten.querySelectorAll("select").forEach((s) => { s.disabled = false; });
+    }
+  });
+  return el("details", { open: fil.kalla !== "sparade" },
+    el("summary", {}, "Kolumner i filen"),
+    el("p", {}, fil.kolumner ? "Kontrollera att kolumnerna stämmer. Valet sparas till nästa fil från samma bank."
+      : "Kolumnerna gick inte att känna igen. Välj dem här."), falten, fel);
+}
+
+async function importerna({ foretag, adress, farSkriva, gaTill }) {
+  const alla = await hamta(`/companies/${foretag.id}/bank/imports`);
+  const fel = el("p", { class: "fel", role: "alert" });
+  const angra = (i) => el("button", { type: "button", class: "lank", onclick: async (e) => {
+    if (!confirm(`Ta bort ${antalRader(i.antal_nya)} från ${i.filnamn}?`)) return;
+    e.target.disabled = true;
+    try {
+      await utfor(foretag.id, "angra_bankimport", { import_id: i.id });
+      gaTill(`${adress}/importer`);
+    } catch (orsak) {
+      fel.textContent = orsak.message;
+      e.target.disabled = false;
+    }
+  } }, "Ångra");
+  return [
+    el("p", {}, el("a", { href: adress }, "Alla bankrader")), el("h1", {}, "Importer"), fel,
+    alla.length === 0 ? el("p", {}, "Inga importer än.") : el("div", { class: "rulla" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["Inlagd", "Fil", "Konto", "Period"].map((r) => el("th", { scope: "col" }, r)),
+        el("th", { scope: "col", class: "tal" }, "Rader"), el("th", { scope: "col", class: "tal" }, "Bokförda"),
+        farSkriva && el("th", { scope: "col" }, "Ångra"))),
+      el("tbody", {}, alla.map((i) => el("tr", {}, el("td", { class: "datum" }, i.skapad.slice(0, 10)),
+        el("td", {}, i.inklistrad ? "Inklistrad text" : i.filnamn), el("td", {}, i.konto_id),
+        el("td", { class: "datum" }, i.fran ? `${i.fran} till ${i.tom}` : ""), el("td", { class: "tal" }, i.antal_nya),
+        el("td", { class: "tal" }, i.antal_bokforda),
+        farSkriva && el("td", {}, i.kan_angras ? angra(i) : "Har bokförda rader")))))),
+  ];
 }
 
 const antalRader = (n) => (n === 1 ? "1 rad" : `${n} rader`);

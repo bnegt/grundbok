@@ -2319,3 +2319,49 @@ async fn ai_discover_anvander_serverns_aktuella_host_i_mcp_mallen() {
         .unwrap();
     assert_eq!(args[1], "https://bokforing.local:9200");
 }
+
+#[tokio::test]
+async fn bankfil_granskas_och_valda_rader_importeras_via_api() {
+    let (app, fid, token, _dir) = test_app().await;
+    let anropa = |metod: &'static str, vag: &'static str, data: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let svar = app
+                .oneshot(
+                    Request::builder()
+                        .method(metod)
+                        .uri(format!("/api/v1/companies/{fid}/bank/{vag}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-actor-id", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(data.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = svar.status();
+            let data = axum::body::to_bytes(svar.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&data).unwrap())
+        }
+    };
+    let innehall = "Konto;;;\nDatum;Text;Belopp;Saldo\n2025-04-10;Avgift;-50,00;950,00\n2025-04-12;Kund;1250,00;2200,00\n";
+    let (status, g) = anropa("POST", "import/preview", serde_json::json!({ "format": "csv", "innehall": innehall })).await;
+    assert_eq!(status, StatusCode::OK, "{g}");
+    assert_eq!(g["fil"]["kolumner"], serde_json::json!({ "datum": 0, "text": 1, "belopp": 2, "saldo": 3 }));
+    assert_eq!((&g["rader"][1]["rad"], &g["rader"][1]["ore"]), (&serde_json::json!(4), &serde_json::json!(125_000)));
+    assert_eq!(anropa("GET", "imports", serde_json::Value::Null).await.1, serde_json::json!([]), "inget sparas");
+
+    let import = serde_json::json!({
+        "format": "csv", "innehall": innehall, "rubrikrad": 2, "saldo_col": 3, "valda": [4], "spara_kolumner": true
+    });
+    let (status, svar) = anropa("POST", "import", import).await;
+    assert_eq!((status, &svar["nya"]), (StatusCode::OK, &serde_json::json!(1)), "{svar}");
+    let (_, g) = anropa("POST", "import/preview", serde_json::json!({ "format": "csv", "innehall": innehall })).await;
+    assert_eq!(g["fil"]["kalla"], "sparade");
+    assert_eq!((&g["rader"][0]["finns"], &g["rader"][1]["finns"]), (&serde_json::json!(false), &serde_json::json!(true)));
+    let (_, importer) = anropa("GET", "imports", serde_json::Value::Null).await;
+    assert_eq!((&importer[0]["antal_nya"], &importer[0]["kan_angras"]), (&serde_json::json!(1), &serde_json::json!(true)));
+
+    let fel = serde_json::json!({ "format": "csv", "innehall": innehall, "delimiter": "ab" });
+    assert_eq!(anropa("POST", "import/preview", fel).await.0, StatusCode::BAD_REQUEST);
+}

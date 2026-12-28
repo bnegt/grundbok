@@ -4,11 +4,11 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 
+use crate::bankfil::{self, Kolumner};
 use crate::ctx::ForetagCtx;
 use crate::db::Db;
 use crate::filstore::FileStore;
@@ -63,6 +63,13 @@ pub struct ImporteradRad {
     pub saldo_ore: Option<Ore>,
 }
 
+/// Antalet likadana rader: de som fanns före importen, de som hittills har lästs i filen och de nummer som har provats.
+struct Lika {
+    fanns: i64,
+    i_filen: i64,
+    inlagda: i64,
+}
+
 /// `forekomst` är radens ordning bland helt lika rader, så att två lika köp samma dag blir två rader.
 fn radnyckel(foretag_id: i64, konto: u16, r: &ImporteradRad, forekomst: i64) -> String {
     let mut h = Sha256::new();
@@ -75,7 +82,7 @@ fn radnyckel(foretag_id: i64, konto: u16, r: &ImporteradRad, forekomst: i64) -> 
     hex::encode(h.finalize())
 }
 
-/// Tolkar en bank-CSV med valfri avgränsare (`;` eller `,`) och angivna kolumnindex.
+/// Tolkar en bank-CSV med rubriker på första raden, valfri avgränsare och angivna kolumnindex. Alla rader måste gå att läsa.
 pub fn tolka_csv(
     data: &[u8],
     delimiter: u8,
@@ -84,62 +91,40 @@ pub fn tolka_csv(
     belopp_col: usize,
     saldo_col: Option<usize>,
 ) -> Result<Vec<ImporteradRad>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .flexible(true)
-        .from_reader(data);
-    let mut rader = Vec::new();
-    for (idx, rec) in rdr.records().enumerate() {
-        let rec = rec.map_err(|e| Fel::regel(format!("Rad {} i filen: {e}", idx + 2)))?;
-        let d_raw = rec.get(datum_col).unwrap_or("").trim();
-        let t_raw = rec.get(text_col).unwrap_or("").trim();
-        let b_raw = rec.get(belopp_col).unwrap_or("").trim();
-        if d_raw.is_empty() && b_raw.is_empty() {
-            continue;
-        }
-        let datum = NaiveDate::parse_from_str(d_raw, "%Y-%m-%d")
-            .map_err(|_| Fel::regel(format!("Rad {}: ogiltigt datum '{d_raw}'", idx + 2)))?;
-        let ore = Ore::parse_kr(b_raw)?;
-        let saldo_ore = match saldo_col.and_then(|c| rec.get(c)).map(str::trim) {
-            Some(s) if !s.is_empty() => Some(Ore::parse_kr(s)?),
-            _ => None,
-        };
-        rader.push(ImporteradRad {
-            datum,
-            text: t_raw.to_string(),
-            ore,
-            saldo_ore,
-        });
-    }
-    Ok(rader)
+    let text = std::str::from_utf8(data).map_err(|_| Fel::regel("Filen är inte i UTF-8"))?;
+    let kolumner = Kolumner { datum: datum_col, text: text_col, belopp: belopp_col, saldo: saldo_col };
+    let rader = bankfil::las_csv(text, delimiter, kolumner, 1).valj(None)?;
+    Ok(rader.into_iter().map(|(r, _)| r).collect())
 }
 
-/// Tolkar inklistrad banktext (tabb-separerade rader `ÅÅÅÅ-MM-DD \t Text \t Belopp [\t Saldo]`).
+/// Tolkar inklistrad banktext (tabb-separerade rader `ÅÅÅÅ-MM-DD \t Text \t Belopp [\t Saldo]`). Andra rader hoppas över.
 pub fn tolka_klistrad(text: &str) -> Result<Vec<ImporteradRad>> {
-    // Mellanslag skiljer tusental men aldrig tabb, annars blir "Faktura 2 <tabb> 125,00" till 2 125,00
-    let re = Regex::new(r"^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2})(?:\s+([-−+]?\d[\d\p{Zs}]*[,.]\d{2}))?$")
-        .expect("giltigt regex");
-    let mut ut = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if let Some(cap) = re.captures(l) {
-            let datum = NaiveDate::parse_from_str(&cap[1], "%Y-%m-%d")
-                .map_err(|_| Fel::regel(format!("Ogiltigt datum: {}", &cap[1])))?;
-            let beskrivning = cap[2].trim().to_string();
-            let ore = Ore::parse_kr(&cap[3])?;
-            let saldo_ore = cap.get(4).map(|m| Ore::parse_kr(m.as_str())).transpose()?;
-            ut.push(ImporteradRad {
-                datum,
-                text: beskrivning,
-                ore,
-                saldo_ore,
-            });
-        }
-    }
-    if ut.is_empty() {
+    let rader = bankfil::las_klistrad(text).rader;
+    if rader.is_empty() {
         return Err(Fel::regel("Hittade inga giltiga bankrader i den inklistrade texten"));
     }
-    Ok(ut)
+    Ok(rader.into_iter().map(|r| r.data).collect())
+}
+
+/// Hur många likadana rader som redan är importerade på kontot.
+pub(crate) async fn finns_redan(
+    conn: &mut sqlx::SqliteConnection,
+    foretag_id: i64,
+    konto: u16,
+    r: &ImporteradRad,
+) -> Result<i64> {
+    let texter: Vec<(String,)> = sqlx::query_as(
+        "SELECT t.text FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+         WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ?",
+    )
+    .bind(foretag_id)
+    .bind(i64::from(konto))
+    .bind(r.datum.format("%Y-%m-%d").to_string())
+    .bind(r.ore.raw())
+    .fetch_all(conn)
+    .await?;
+    let text = r.text.trim().to_lowercase();
+    Ok(texter.iter().filter(|(t,)| t.trim().to_lowercase() == text).count() as i64)
 }
 
 /// Sparar importerade bankrader i databasen med dubblettskydd på `nyckel`.
@@ -152,6 +137,23 @@ pub async fn spara_bankimport(
     konto: u16,
     raw_data: &[u8],
     rader: &[ImporteradRad],
+    inklistrad: bool,
+) -> Result<(i64, usize, usize)> {
+    let alla: Vec<_> = rader.iter().map(|r| (r.clone(), true)).collect();
+    spara_valda_bankrader(db, store, ctx, filnamn, konto, raw_data, &alla, inklistrad).await
+}
+
+/// Som [`spara_bankimport`], men bara raderna som är markerade med `true` läggs in. De andra behövs för att räkna
+/// dubbletter rätt när filen har flera likadana rader.
+#[allow(clippy::too_many_arguments)]
+pub async fn spara_valda_bankrader(
+    db: &Db,
+    store: &FileStore,
+    ctx: &ForetagCtx,
+    filnamn: &str,
+    konto: u16,
+    raw_data: &[u8],
+    rader: &[(ImporteradRad, bool)],
     inklistrad: bool,
 ) -> Result<(i64, usize, usize)> {
     let sha = FileStore::sha256_hex(raw_data);
@@ -181,50 +183,43 @@ pub async fn spara_bankimport(
     let mut nya = 0usize;
     let mut dubb = 0usize;
     // Samma rad i en annan fil är en dubblett, även om filen börjar på ett annat datum
-    let mut sedda: HashMap<(NaiveDate, String, i64), (i64, i64)> = HashMap::new();
-    for r in rader {
+    let mut sedda: HashMap<(NaiveDate, String, i64), Lika> = HashMap::new();
+    for (r, vald) in rader {
         let datum = r.datum.format("%Y-%m-%d").to_string();
-        let text = r.text.trim().to_lowercase();
-        let lika = match sedda.entry((r.datum, text.clone(), r.ore.raw())) {
+        let lika = match sedda.entry((r.datum, r.text.trim().to_lowercase(), r.ore.raw())) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
-                let fanns: Vec<(String,)> = sqlx::query_as(
-                    "SELECT t.text FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
-                     WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ?",
-                )
-                .bind(ctx.id())
-                .bind(i64::from(konto))
-                .bind(&datum)
-                .bind(r.ore.raw())
-                .fetch_all(&mut *tx)
-                .await?;
-                let antal = fanns.iter().filter(|(t,)| t.trim().to_lowercase() == text).count();
-                e.insert((antal as i64, 0))
+                e.insert(Lika { fanns: finns_redan(&mut tx, ctx.id(), konto, r).await?, i_filen: 0, inlagda: 0 })
             }
         };
-        lika.1 += 1;
-        if lika.1 <= lika.0 {
+        lika.i_filen += 1;
+        if !vald {
+            continue;
+        }
+        if lika.i_filen <= lika.fanns {
             dubb += 1;
             continue;
         }
-        let nyckel = radnyckel(ctx.id(), konto, r, lika.1);
-        let res = sqlx::query(
-            "INSERT OR IGNORE INTO banktransaktion (imp_id, datum, text, ore, saldo_ore, nyckel, status) \
-             VALUES (?, ?, ?, ?, ?, ?, 'ny')",
-        )
-        .bind(imp_id)
-        .bind(&datum)
-        .bind(&r.text)
-        .bind(r.ore.raw())
-        .bind(r.saldo_ore.map(|o| o.raw()))
-        .bind(&nyckel)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() > 0 {
-            nya += 1;
-        } else {
-            dubb += 1;
+        // Numret kan vara upptaget om en import med en likadan rad har ångrats
+        loop {
+            lika.inlagda += 1;
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO banktransaktion (imp_id, datum, text, ore, saldo_ore, nyckel, status) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'ny')",
+            )
+            .bind(imp_id)
+            .bind(&datum)
+            .bind(&r.text)
+            .bind(r.ore.raw())
+            .bind(r.saldo_ore.map(|o| o.raw()))
+            .bind(radnyckel(ctx.id(), konto, r, lika.fanns + lika.inlagda))
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() > 0 {
+                break;
+            }
         }
+        nya += 1;
     }
 
     sqlx::query("UPDATE bankimport SET antal_nya = ?, antal_dubbletter = ? WHERE id = ?")
@@ -499,6 +494,37 @@ pub async fn aterstall_bankrad(
         .await?;
     tx.commit().await?;
     Ok(uppd)
+}
+
+/// En import av bankrader.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Bankimport {
+    pub id: i64,
+    pub filnamn: String,
+    pub konto_id: i64,
+    pub inklistrad: bool,
+    pub antal_nya: i64,
+    pub antal_dubbletter: i64,
+    pub skapad: String,
+    pub skapad_av_id: i64,
+    pub antal_bokforda: i64,
+    pub fran: Option<String>,
+    pub tom: Option<String>,
+    /// Ingen rad är bokförd, så `angra_bankimport` går att använda.
+    pub kan_angras: bool,
+}
+
+/// Alla importer, den senaste först.
+pub async fn lista_importer(db: &Db, foretag_id: i64) -> Result<Vec<Bankimport>> {
+    Ok(sqlx::query_as(
+        "SELECT i.*, COUNT(t.verifikation_id) AS antal_bokforda, MIN(t.datum) AS fran, MAX(t.datum) AS tom, \
+                COALESCE(SUM(t.status = 'bokford' OR t.verifikation_id IS NOT NULL), 0) = 0 AS kan_angras \
+         FROM bankimport i LEFT JOIN banktransaktion t ON t.imp_id = i.id \
+         WHERE i.foretag_id = ? GROUP BY i.id ORDER BY i.id DESC",
+    )
+    .bind(foretag_id)
+    .fetch_all(db.pool())
+    .await?)
 }
 
 /// Ångrar och tar bort en hel bankimport om ingen av dess rader är bokförd.

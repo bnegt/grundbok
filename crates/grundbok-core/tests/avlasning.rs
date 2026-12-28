@@ -652,3 +652,114 @@ async fn proba_egen_lokal_server_hittar_modeller() {
     assert_eq!(res.protokoll, "openai_kompatibel");
     assert_eq!(res.modeller, vec!["qwen3-vl:8b", "mistral-small"]);
 }
+
+#[tokio::test]
+async fn moms_null_momssats_netto_retur_och_eget_foretag_varnas_ratt() {
+    let m = miljo(true).await;
+    let varningar_for = |u: &underlag::Underlag| -> Vec<(String, String)> {
+        serde_json::from_str(&u.varningar).unwrap()
+    };
+
+    // #286: moms_total: null ger varning på moms, men moms_total: 0 ger ingen varning
+    let (u_null_url, _) = server(200, ollama(&kvitto(json!({ "moms_total": null }))), DIREKT);
+    let id1 = m.ladda_upp(&bild(20, 21)).await;
+    let u1 = m.las(id1, &anslutning(Protokoll::Ollama, u_null_url)).await.unwrap().underlag;
+    assert_eq!(u1.moms_ore, 0);
+    assert!(varningar_for(&u1).iter().any(|(f, _)| f == "moms"), "null moms ska varna");
+
+    let (u_noll_url, _) = server(200, ollama(&kvitto(json!({ "moms_total": 0.0 }))), DIREKT);
+    let id2 = m.ladda_upp(&bild(20, 22)).await;
+    let u2 = m.las(id2, &anslutning(Protokoll::Ollama, u_noll_url)).await.unwrap().underlag;
+    assert_eq!(u2.moms_ore, 0);
+    assert!(varningar_for(&u2).is_empty(), "0 kr moms ska inte varna: {:?}", varningar_for(&u2));
+
+    // #287: momssatsen 25 kr på 347 kr ger varning på moms, men 25 kr på 125 kr ger ingen varning
+    let (u_sats_url, _) = server(200, ollama(&kvitto(json!({ "total": 347.0, "moms_total": 25.0 }))), DIREKT);
+    let id3 = m.ladda_upp(&bild(20, 23)).await;
+    let u3 = m.las(id3, &anslutning(Protokoll::Ollama, u_sats_url)).await.unwrap().underlag;
+    assert!(varningar_for(&u3).iter().any(|(f, msg)| f == "moms" && msg.contains("25 %")));
+
+    let (u_125_url, _) = server(200, ollama(&kvitto(json!({ "total": 125.0, "moms_total": 25.0 }))), DIREKT);
+    let id4 = m.ladda_upp(&bild(20, 24)).await;
+    let u4 = m.las(id4, &anslutning(Protokoll::Ollama, u_125_url)).await.unwrap().underlag;
+    assert!(varningar_for(&u4).is_empty(), "125 kr med 25 kr moms ska inte varna");
+
+    // #288: summa utan moms (800 kr + 200 kr moms -> 1000 kr) varnar på total och behåller momsen
+    let (u_netto_url, _) = server(200, ollama(&kvitto(json!({ "total": 800.0, "moms_total": 200.0 }))), DIREKT);
+    let id5 = m.ladda_upp(&bild(20, 25)).await;
+    let u5 = m.las(id5, &anslutning(Protokoll::Ollama, u_netto_url)).await.unwrap().underlag;
+    assert_eq!((u5.total_ore, u5.moms_ore), (Some(80_000), 20_000), "både total och moms behålls synliga");
+    assert!(varningar_for(&u5).iter().any(|(f, msg)| f == "total" && msg.contains("1000.00")));
+
+    // #289: retur/kreditfaktura (-799 kr, -159.80 kr moms) behålls och får returvarning, 0 kr varnar som oläsbar
+    let (u_ret_url, _) = server(200, ollama(&kvitto(json!({ "total": -799.0, "moms_total": -159.8 }))), DIREKT);
+    let id6 = m.ladda_upp(&bild(20, 26)).await;
+    let u6 = m.las(id6, &anslutning(Protokoll::Ollama, u_ret_url)).await.unwrap().underlag;
+    assert_eq!((u6.total_ore, u6.moms_ore), (Some(-79_900), -15_980));
+    assert!(varningar_for(&u6).iter().any(|(f, msg)| f == "total" && msg.contains("retur")));
+
+    let (u_zero_url, _) = server(200, ollama(&kvitto(json!({ "total": 0.0, "moms_total": 0.0 }))), DIREKT);
+    let id7 = m.ladda_upp(&bild(20, 27)).await;
+    let u7 = m.las(id7, &anslutning(Protokoll::Ollama, u_zero_url)).await.unwrap().underlag;
+    assert_eq!(u7.total_ore, None);
+    assert!(varningar_for(&u7).iter().any(|(f, _)| f == "total"));
+
+    // #290: mottagaren (det egna företagets namn "Snickeri Test") som leverantör ger varning
+    let (u_eget_url, _) = server(200, ollama(&kvitto(json!({ "leverantor": "Snickeri Test AB" }))), DIREKT);
+    let id8 = m.ladda_upp(&bild(20, 28)).await;
+    let u8 = m.las(id8, &anslutning(Protokoll::Ollama, u_eget_url)).await.unwrap().underlag;
+    assert!(varningar_for(&u8).iter().any(|(f, msg)| f == "leverantor" && msg.contains("eget företag")));
+}
+
+#[tokio::test]
+async fn kontoforslag_anvander_tidigare_leverantor_och_undviker_1220_under_gransen() {
+    let m = miljo(true).await;
+    let dag = types::idag();
+
+    // Bokför två kvitton från "Byggmax AB" på 4000 och ett på 5460, samt ett i ett ANNAT företag på 6110
+    for (konto, storlek) in [(4000, 31), (4000, 32), (5460, 33)] {
+        let uid = m.ladda_upp(&bild(20, storlek)).await;
+        underlag::bokfor_underlag(&m.db, &m.ctx, uid, dag, "Byggmax AB", "Virke", konto, Ore(10_000), Ore(2_000), None)
+            .await
+            .unwrap();
+    }
+    let annat = foretag(&m.db, m.uid, "559000-0099", true).await;
+    for storlek in [34, 35, 36] {
+        let uid = underlag::spara(&m.db, &m.store, &annat, "k.bin", "application/octet-stream", &bild(20, storlek))
+            .await
+            .unwrap()
+            .id;
+        underlag::bokfor_underlag(&m.db, &annat, uid, dag, "Annan Lev AB", "Papper", 6110, Ore(10_000), Ore(2_000), None)
+            .await
+            .unwrap();
+    }
+
+    // Nytt kvitto från "byggmax" (små bokstäver, utan AB): föreslår 4000 ("Som förra gången"), inte modellens 5460
+    let (url1, _) = server(200, ollama(&kvitto(json!({ "leverantor": "byggmax" }))), DIREKT);
+    let id1 = m.ladda_upp(&bild(20, 37)).await;
+    let res1 = m.las(id1, &anslutning(Protokoll::Ollama, url1)).await.unwrap();
+    assert_eq!(res1.kontoforslag, Some(4000));
+    assert_eq!(res1.kontoforslag_orsak.as_deref(), Some("Som förra gången"));
+
+    // Ett annat företags historik används aldrig ("Annan Lev" finns bara i `annat`)
+    let (url2, _) = server(200, ollama(&kvitto(json!({ "leverantor": "Annan Lev" }))), DIREKT);
+    let id2 = m.ladda_upp(&bild(20, 38)).await;
+    let res2 = m.las(id2, &anslutning(Protokoll::Ollama, url2)).await.unwrap();
+    assert_ne!(res2.kontoforslag, Some(6110));
+    assert_eq!(res2.kontoforslag_orsak.as_deref(), Some("Enligt modellens kategori"));
+
+    // 1220 föreslås inte för köp under ett halvt prisbasbelopp (t.ex. 500 kr -> blir 5410)
+    let (url3, _) = server(
+        200,
+        ollama(&kvitto(json!({
+            "leverantor": "Verktygsboden",
+            "total": 500.0,
+            "moms_total": 100.0,
+            "kategori": "Maskin eller inventarie (dyrare, skrivs av)"
+        }))),
+        DIREKT,
+    );
+    let id3 = m.ladda_upp(&bild(20, 39)).await;
+    let res3 = m.las(id3, &anslutning(Protokoll::Ollama, url3)).await.unwrap();
+    assert_eq!(res3.kontoforslag, Some(5410), "1220 får inte föreslås under gränsen för mindre värde");
+}

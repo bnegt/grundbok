@@ -1,6 +1,5 @@
 //! Bankimport (CSV och inklistrad text), standardregler, matchning och bankavstämning.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
@@ -63,11 +62,23 @@ pub struct ImporteradRad {
     pub saldo_ore: Option<Ore>,
 }
 
-/// Antalet likadana rader: de som fanns före importen, de som hittills har lästs i filen och de nummer som har provats.
-struct Lika {
-    fanns: i64,
-    i_filen: i64,
-    inlagda: i64,
+/// En befintlig bankrad som en inkommande rad matchar eller liknar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BefintligRad {
+    pub id: i64,
+    pub text: String,
+    pub saldo_ore: Option<i64>,
+}
+
+/// Resultatet av dubblettkontrollen för en enskild rad vid granskning eller import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DubblettStatus {
+    /// Ny rad utan någon liknande rad på kontot samma dag.
+    Ny,
+    /// Redan inläst (antingen exakt samma text, eller samma saldo + belopp trots annan text).
+    Finns(Option<BefintligRad>),
+    /// Samma konto, datum och belopp men annan text (och inte bekräftad via saldo). Trolig dubblett.
+    Liknar(BefintligRad),
 }
 
 /// `forekomst` är radens ordning bland helt lika rader, så att två lika köp samma dag blir två rader.
@@ -106,25 +117,77 @@ pub fn tolka_klistrad(text: &str) -> Result<Vec<ImporteradRad>> {
     Ok(rader.into_iter().map(|r| r.data).collect())
 }
 
-/// Hur många likadana rader som redan är importerade på kontot.
-pub(crate) async fn finns_redan(
+/// Jämför en lista med inkommande rader mot redan importerade rader på samma konto.
+///
+/// Matchning sker per `(datum, belopp)` i tre steg, där varje befintlig rad i databasen bara konsumeras en gång:
+/// 1. Exakt text (skiftlägesokänsligt) -> [`DubblettStatus::Finns(None)`].
+/// 2. Samma saldo och belopp trots annan text -> [`DubblettStatus::Finns(Some(rad))`].
+/// 3. Samma konto, datum och belopp men annan text -> [`DubblettStatus::Liknar(rad)`].
+pub(crate) async fn klassificera_rader(
     conn: &mut sqlx::SqliteConnection,
     foretag_id: i64,
     konto: u16,
-    r: &ImporteradRad,
-) -> Result<i64> {
-    let texter: Vec<(String,)> = sqlx::query_as(
-        "SELECT t.text FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
-         WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ?",
-    )
-    .bind(foretag_id)
-    .bind(i64::from(konto))
-    .bind(r.datum.format("%Y-%m-%d").to_string())
-    .bind(r.ore.raw())
-    .fetch_all(conn)
-    .await?;
-    let text = r.text.trim().to_lowercase();
-    Ok(texter.iter().filter(|(t,)| t.trim().to_lowercase() == text).count() as i64)
+    rader: &[&ImporteradRad],
+) -> Result<Vec<DubblettStatus>> {
+    let mut ut = vec![DubblettStatus::Ny; rader.len()];
+    let mut grupper: HashMap<(NaiveDate, i64), Vec<usize>> = HashMap::new();
+    for (idx, r) in rader.iter().enumerate() {
+        grupper.entry((r.datum, r.ore.raw())).or_default().push(idx);
+    }
+    for ((datum, ore), index) in grupper {
+        let befintliga: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+            "SELECT t.id, t.text, t.saldo_ore FROM banktransaktion t JOIN bankimport i ON i.id = t.imp_id \
+             WHERE i.foretag_id = ? AND i.konto_id = ? AND t.datum = ? AND t.ore = ? \
+             ORDER BY t.id",
+        )
+        .bind(foretag_id)
+        .bind(i64::from(konto))
+        .bind(datum.format("%Y-%m-%d").to_string())
+        .bind(ore)
+        .fetch_all(&mut *conn)
+        .await?;
+        if befintliga.is_empty() {
+            continue;
+        }
+        let bef_norm: Vec<String> = befintliga.iter().map(|(_, t, _)| t.trim().to_lowercase()).collect();
+        let mut anvand = vec![false; befintliga.len()];
+        let mut kvar: Vec<usize> = Vec::new();
+
+        // Pass 1: exakt textmatch
+        for &i in &index {
+            let norm = rader[i].text.trim().to_lowercase();
+            if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b] && bef_norm[b] == norm) {
+                anvand[pos] = true;
+                ut[i] = DubblettStatus::Finns(None);
+            } else {
+                kvar.push(i);
+            }
+        }
+
+        // Pass 2: samma saldo och belopp (räknas som inläst även om texten skiljer sig)
+        let mut kvar2: Vec<usize> = Vec::new();
+        for i in kvar {
+            if let Some(saldo) = rader[i].saldo_ore.map(Ore::raw) {
+                if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b] && befintliga[b].2 == Some(saldo)) {
+                    anvand[pos] = true;
+                    let (id, ref text, saldo_ore) = befintliga[pos];
+                    ut[i] = DubblettStatus::Finns(Some(BefintligRad { id, text: text.clone(), saldo_ore }));
+                    continue;
+                }
+            }
+            kvar2.push(i);
+        }
+
+        // Pass 3: samma konto, datum och belopp men annan text (trolig dubblett)
+        for i in kvar2 {
+            if let Some(pos) = (0..befintliga.len()).find(|&b| !anvand[b]) {
+                anvand[pos] = true;
+                let (id, ref text, saldo_ore) = befintliga[pos];
+                ut[i] = DubblettStatus::Liknar(BefintligRad { id, text: text.clone(), saldo_ore });
+            }
+        }
+    }
+    Ok(ut)
 }
 
 /// Sparar importerade bankrader i databasen med dubblettskydd på `nyckel`.
@@ -183,27 +246,22 @@ pub async fn spara_valda_bankrader(
 
     let mut nya = 0usize;
     let mut dubb = 0usize;
-    // Samma rad i en annan fil är en dubblett, även om filen börjar på ett annat datum
-    let mut sedda: HashMap<(NaiveDate, String, i64), Lika> = HashMap::new();
-    for (r, vald) in rader {
-        let datum = r.datum.format("%Y-%m-%d").to_string();
-        let lika = match sedda.entry((r.datum, r.text.trim().to_lowercase(), r.ore.raw())) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                e.insert(Lika { fanns: finns_redan(&mut tx, ctx.id(), konto, r).await?, i_filen: 0, inlagda: 0 })
-            }
-        };
-        lika.i_filen += 1;
+    let refs: Vec<&ImporteradRad> = rader.iter().map(|(r, _)| r).collect();
+    let statusar = klassificera_rader(&mut tx, ctx.id(), konto, &refs).await?;
+    let mut lopnr: HashMap<(NaiveDate, String, i64), i64> = HashMap::new();
+    for ((r, vald), status) in rader.iter().zip(statusar) {
         if !vald {
             continue;
         }
-        if lika.i_filen <= lika.fanns {
+        if matches!(status, DubblettStatus::Finns(_)) {
             dubb += 1;
             continue;
         }
-        // Numret kan vara upptaget om en import med en likadan rad har ångrats
+        let datum = r.datum.format("%Y-%m-%d").to_string();
+        let nr = lopnr.entry((r.datum, r.text.trim().to_lowercase(), r.ore.raw())).or_insert(0);
+        // Numret kan vara upptaget om en likadan rad redan finns eller om en import har ångrats
         loop {
-            lika.inlagda += 1;
+            *nr += 1;
             let res = sqlx::query(
                 "INSERT OR IGNORE INTO banktransaktion (imp_id, datum, text, ore, saldo_ore, nyckel, status) \
                  VALUES (?, ?, ?, ?, ?, ?, 'ny')",
@@ -213,7 +271,7 @@ pub async fn spara_valda_bankrader(
             .bind(&r.text)
             .bind(r.ore.raw())
             .bind(r.saldo_ore.map(|o| o.raw()))
-            .bind(radnyckel(ctx.id(), konto, r, lika.fanns + lika.inlagda))
+            .bind(radnyckel(ctx.id(), konto, r, *nr))
             .execute(&mut *tx)
             .await?;
             if res.rows_affected() > 0 {

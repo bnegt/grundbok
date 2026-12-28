@@ -919,6 +919,8 @@ pub struct VerifikationDetalj {
     pub omslutning: Ore,
     pub rader: Vec<VerifikationRadMedNamn>,
     pub underlag: Vec<crate::underlag::Underlag>,
+    #[serde(default)]
+    pub kopplingar: Vec<crate::underlag::KopplingInfo>,
     pub rattar: Option<VerifikationRef>,
     pub rattas_av: Vec<VerifikationRef>,
 }
@@ -1009,6 +1011,7 @@ pub async fn hamta_verifikation(
         .collect();
 
     let underlag = crate::underlag::for_verifikation(db, foretag_id, ver.id).await?;
+    let kopplingar = crate::underlag::kopplingar_for_verifikation(db, foretag_id, ver.id).await?;
 
     let rattar = if let Some(rid) = ver.rattar_id {
         let row: Option<(i64, String, i64, String, String, String, String)> = sqlx::query_as(
@@ -1066,6 +1069,7 @@ pub async fn hamta_verifikation(
         omslutning,
         rader,
         underlag,
+        kopplingar,
         rattar,
         rattas_av,
     })

@@ -81,7 +81,7 @@ async function visaVerifikation(sida) {
       el("summary", {}, "Lägg till underlag"),
       el("p", {},
         "Underlaget kopplas till verifikationen utan att ändra några bokföringsrader. ",
-        "Kopplingen kan inte ångras när den är sparad. ",
+        "Skulle fel fil kopplas kan kopplingen markeras som felaktig med en orsak (filen ligger kvar i historiken). ",
         "Gäller det ett köp där momsen ska dras av, använd i stället ",
         el("a", { href: `#/${foretag.id}/bank/kvitton` }, "Bank → Köp utan kvitto"),
         "."),
@@ -121,8 +121,25 @@ async function visaVerifikation(sida) {
       uppgift("Bokförd", tidpunkt(ver.skapad)),
       uppgift("Rättar", v.rattar && lank(v.rattar)),
       uppgift("Rättad av", v.rattas_av.length > 0 && el("span", {}, v.rattas_av.flatMap((r, i) => i ? [", ", lank(r)] : [lank(r)]))),
-      uppgift("Underlag", v.underlag.length > 0 && el("ul", {}, v.underlag.map((u) => el("li", {},
-        el("a", { href: `/api/v1/companies/${foretag.id}/receipts/${u.id}/download`, target: "_blank", rel: "noopener" }, u.filnamn)))))),
+      uppgift("Underlag", (v.kopplingar?.length > 0 || v.underlag.length > 0) && el("ul", {},
+        (v.kopplingar?.length > 0 ? v.kopplingar : v.underlag.map((u) => ({ underlag_id: u.id, filnamn: u.filnamn, makulerad: false }))).map((k) => {
+          const filLank = el("a", { href: `/api/v1/companies/${foretag.id}/receipts/${k.underlag_id}/download`, target: "_blank", rel: "noopener" }, k.filnamn);
+          if (k.makulerad) {
+            const vemNar = [k.makulerad_av, k.makulerad_tid && tidpunkt(k.makulerad_tid)].filter(Boolean).join(", ");
+            return el("li", {}, el("del", {}, filLank),
+              ` — Felaktig: ${k.makulerad_orsak}${vemNar ? ` (${vemNar})` : ""}`);
+          }
+          const markera = farSkriva && k.kan_makuleras && el("details", {},
+            el("summary", {}, "Markera som felaktig"),
+            formular("Markera koppling som felaktig", [
+              falt("Orsak", "orsak", { required: true, placeholder: "T.ex. fel kvitto kopplat" },
+                "Filen och kopplingen ligger kvar i historiken. Markeringen kan inte tas tillbaka."),
+            ], async (data) => {
+              await utfor(foretag.id, "makulera_koppling", { koppling_id: k.id, orsak: data.get("orsak") });
+              gaTill(`${adress}/${ver.id}`);
+            }));
+          return el("li", {}, filLank, markera);
+        })))),
     laggTillUnderlag,
     kontotabell(null, medKonto(v.rader)),
   ];

@@ -7,7 +7,7 @@ use crate::dokument::{Dokument, DokumentRad};
 use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
 use crate::foretag::Foretag;
 use crate::k2_ab::K2Arsredovisning;
-use crate::types::{avrunda_kvot, Ore, Result};
+use crate::types::{Ore, Result};
 
 /// Kodar UTF-8-text till PDF WinAnsiEncoding (ISO-8859-1 / CP1252 för svenska tecken) och escape:ar PDF-parenteser.
 fn pdf_str(s: &str) -> Vec<u8> {
@@ -28,7 +28,17 @@ fn pdf_str(s: &str) -> Vec<u8> {
                 continue;
             }
             '\u{00a0}' => b' ',
-            '–' | '—' | '−' => b'-',
+            '−' => b'-',
+            '€' => 0x80,
+            '…' => 0x85,
+            '’' => 0x92,
+            '“' => 0x93,
+            '”' => 0x94,
+            '•' => 0x95,
+            '–' => 0x96,
+            '—' => 0x97,
+            // Radbrytningar och andra styrtecken syns inte
+            c if (c as u32) < 0x20 || (0x7F..0xA0).contains(&(c as u32)) => b' ',
             c if (c as u32) <= 0xFF => c as u8,
             _ => b'?',
         };
@@ -182,197 +192,342 @@ pub(crate) fn text_pdf(rubrik: &str, rader: &[String]) -> Vec<u8> {
     build_single_page_pdf(&c.buf)
 }
 
-/// Genererar kundfaktura som PDF med rader, momssummering och valfri Swish-QR.
+/// Bredden på tecknen 0x20–0x7E i Helvetica, i tusendelar av teckenstorleken.
+const BREDDER: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+    556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+/// Textens bredd i punkter. Fet stil är lite bredare, men siffrorna är lika breda.
+fn textbredd(font: &str, size: f32, text: &str) -> f32 {
+    let summa: f32 = text
+        .chars()
+        .map(|c| {
+            let bas = match c {
+                'å' | 'ä' | 'à' | 'á' | 'â' => 'a',
+                'Å' | 'Ä' | 'À' | 'Á' => 'A',
+                'ö' | 'ó' | 'ô' => 'o',
+                'Ö' => 'O',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                'É' => 'E',
+                'ü' => 'u',
+                'Ü' => 'U',
+                '\u{00a0}' => ' ',
+                '−' => '-',
+                '–' => '0',
+                '’' => 'i',
+                '”' | '“' => 'r',
+                c => c,
+            };
+            let bredd = (bas as usize).checked_sub(32).and_then(|i| BREDDER.get(i)).copied().unwrap_or(700);
+            let fet = font == "F2" && bas.is_alphabetic();
+            f32::from(bredd) * if fet { 1.1 } else { 1.0 }
+        })
+        .sum();
+    summa * size / 1000.0
+}
+
+/// Delar text i rader som får plats på `max` punkter. Ett ord som är för långt delas.
+fn bryt_till_bredd(font: &str, size: f32, max: f32, text: &str) -> Vec<String> {
+    let mut ut = Vec::new();
+    for stycke in text.lines() {
+        let mut rad = String::new();
+        for ord in stycke.split_whitespace() {
+            if !rad.is_empty() {
+                if textbredd(font, size, &format!("{rad} {ord}")) <= max {
+                    rad.push(' ');
+                    rad.push_str(ord);
+                    continue;
+                }
+                ut.push(std::mem::take(&mut rad));
+            }
+            for tecken in ord.chars() {
+                if !rad.is_empty() && textbredd(font, size, &format!("{rad}{tecken}")) > max {
+                    ut.push(std::mem::take(&mut rad));
+                }
+                rad.push(tecken);
+            }
+        }
+        ut.push(rad);
+    }
+    ut
+}
+
+const VANSTER: f32 = 50.0;
+const HOGER: f32 = 545.0;
+/// Under den här höjden börjar sidfoten.
+const NEDRE: f32 = 112.0;
+
+/// Det som skiljer en faktura, en offert och en följesedel åt.
+struct Affarsdokument<'a> {
+    rubrik: String,
+    /// Uppgifterna under rubriken, till exempel datum.
+    uppgifter: Vec<(&'static str, String)>,
+    foretag: &'a Foretag,
+    mottagare: Vec<String>,
+    rader: &'a [FakturaRad],
+    /// Vad slutsumman heter. `None` ger ett dokument utan priser.
+    slutsumma: Option<&'static str>,
+    kredit: bool,
+    texter: Vec<String>,
+    swish: Option<String>,
+}
+
+/// Flera sidor som fylls uppifrån.
+struct Sidor<'a> {
+    dok: &'a Affarsdokument<'a>,
+    sidor: Vec<PdfCanvas>,
+    c: PdfCanvas,
+    y: f32,
+}
+
+impl Sidor<'_> {
+    /// Ser till att det finns plats för `hojd` punkter, annars börjar en ny sida.
+    fn plats(&mut self, hojd: f32) -> bool {
+        if self.y - hojd >= NEDRE {
+            return false;
+        }
+        self.sidor.push(std::mem::replace(&mut self.c, PdfCanvas::new()));
+        self.c.text("F2", 12.0, VANSTER, 790.0, &format!("{}, fortsättning", self.dok.rubrik));
+        self.y = 760.0;
+        true
+    }
+
+    fn hoger(&mut self, font: &str, size: f32, x: f32, text: &str) {
+        self.c.text(font, size, x - textbredd(font, size, text), self.y, text);
+    }
+
+    fn kolumnrubriker(&mut self, moms: bool) {
+        self.c.text("F2", 10.0, VANSTER, self.y, "Beskrivning");
+        self.hoger("F2", 10.0, if self.dok.slutsumma.is_some() { 335.0 } else { HOGER }, "Antal");
+        if self.dok.slutsumma.is_some() {
+            self.hoger("F2", 10.0, 415.0, "Pris");
+            if moms {
+                self.hoger("F2", 10.0, 460.0, "Moms");
+            }
+            self.hoger("F2", 10.0, HOGER, "Belopp (kr)");
+        }
+        self.c.hline(VANSTER, HOGER, self.y - 6.0);
+        self.y -= 22.0;
+    }
+}
+
+fn antal(r: &FakturaRad) -> String {
+    let (hela, delar) = (r.antal_tusendelar / 1000, (r.antal_tusendelar % 1000).abs());
+    let tecken = if r.antal_tusendelar < 0 && hela == 0 { "-" } else { "" };
+    let decimaler = format!("{delar:03}");
+    let decimaler = decimaler.trim_end_matches('0');
+    let komma = if decimaler.is_empty() { "" } else { "," };
+    format!("{tecken}{hela}{komma}{decimaler} {}", r.enhet).trim().to_string()
+}
+
+impl Affarsdokument<'_> {
+    fn pdf(&self) -> Vec<u8> {
+        let mut s = Sidor { dok: self, sidor: Vec::new(), c: PdfCanvas::new(), y: 790.0 };
+        for rad in bryt_till_bredd("F2", 18.0, 310.0, &self.foretag.namn) {
+            s.c.text("F2", 18.0, VANSTER, s.y, &rad);
+            s.y -= 21.0;
+        }
+        let mut hoger_y = 790.0;
+        s.c.text("F2", 16.0, 380.0, hoger_y, &self.rubrik);
+        hoger_y -= 6.0;
+        for (namn, varde) in self.uppgifter.iter().filter(|(_, v)| !v.trim().is_empty()) {
+            for rad in bryt_till_bredd("F1", 10.0, HOGER - 380.0, &format!("{namn}: {varde}")) {
+                hoger_y -= 14.0;
+                s.c.text("F1", 10.0, 380.0, hoger_y, &rad);
+            }
+        }
+        s.y = s.y.min(730.0);
+        s.c.text("F2", 10.0, VANSTER, s.y, "Kund");
+        for rad in self.mottagare.iter().filter(|r| !r.trim().is_empty()) {
+            for rad in bryt_till_bredd("F1", 10.0, 300.0, rad) {
+                s.y -= 14.0;
+                s.c.text("F1", 10.0, VANSTER, s.y, &rad);
+            }
+        }
+        s.y = s.y.min(hoger_y) - 36.0;
+
+        // Den som inte är momsregistrerad får inte skriva ut någon moms
+        let moms = self.foretag.momsregistrerad || self.rader.iter().any(|r| r.momssats > 0);
+        let textslut = if self.slutsumma.is_some() { 280.0 } else { 440.0 };
+        s.kolumnrubriker(moms);
+        for r in self.rader {
+            let beskrivning = bryt_till_bredd("F1", 10.0, textslut - VANSTER, &r.beskrivning);
+            for (i, rad) in beskrivning.iter().enumerate() {
+                if s.plats(0.0) {
+                    s.kolumnrubriker(moms);
+                }
+                s.c.text("F1", 10.0, VANSTER, s.y, rad);
+                if i == 0 {
+                    s.hoger("F1", 10.0, if self.slutsumma.is_some() { 335.0 } else { HOGER }, &antal(r));
+                    if self.slutsumma.is_some() {
+                        s.hoger("F1", 10.0, 415.0, &Ore(r.apris_ore).kr());
+                        if moms {
+                            s.hoger("F1", 10.0, 460.0, &format!("{} %", r.momssats));
+                        }
+                        s.hoger("F1", 10.0, HOGER, &r.netto().kr());
+                    }
+                }
+                s.y -= 13.0;
+            }
+            s.y -= 4.0;
+        }
+
+        if let Some(slutsumma) = self.slutsumma {
+            let summor = fakturasummor(self.rader);
+            s.plats(40.0 + 15.0 * summor.satser.len() as f32);
+            s.c.hline(280.0, HOGER, s.y + 4.0);
+            s.y -= 12.0;
+            if moms {
+                for (sats, netto, belopp) in &summor.satser {
+                    s.c.text("F1", 10.0, 280.0, s.y, &format!("Moms {sats} % på {} kr", netto.kr()));
+                    s.hoger("F1", 10.0, HOGER, &format!("{} kr", belopp.kr()));
+                    s.y -= 15.0;
+                }
+                s.c.text("F1", 10.0, 280.0, s.y, "Summa utan moms");
+                s.hoger("F1", 10.0, HOGER, &format!("{} kr", summor.netto.kr()));
+                s.y -= 17.0;
+            }
+            s.c.text("F2", 11.0, 280.0, s.y, slutsumma);
+            s.hoger("F2", 11.0, HOGER, &format!("{} kr", if self.kredit { -summor.total } else { summor.total }.kr()));
+            s.y -= 30.0;
+        }
+        for text in self.texter.iter().filter(|t| !t.trim().is_empty()) {
+            for rad in bryt_till_bredd("F1", 10.0, HOGER - VANSTER, text) {
+                s.plats(0.0);
+                s.c.text("F1", 10.0, VANSTER, s.y, &rad);
+                s.y -= 14.0;
+            }
+            s.y -= 6.0;
+        }
+        if let Some(swish) = &self.swish {
+            s.plats(98.0);
+            s.c.text("F1", 9.0, VANSTER, s.y, "Betala med Swish:");
+            let y = s.y - 90.0;
+            s.c.qr(swish, VANSTER, y, 82.0);
+        }
+
+        s.sidor.push(s.c);
+        let antal = s.sidor.len();
+        for (i, c) in s.sidor.iter_mut().enumerate() {
+            self.sidfot(c, if antal > 1 { format!("Sida {} av {antal}", i + 1) } else { String::new() });
+        }
+        build_multi_page_pdf(&s.sidor.into_iter().map(|c| c.buf).collect::<Vec<_>>())
+    }
+
+    /// Företagets uppgifter i tre spalter. Tomma uppgifter utelämnas.
+    fn sidfot(&self, c: &mut PdfCanvas, sida: String) {
+        let f = self.foretag;
+        let med = |namn: &str, varde: &str| if varde.trim().is_empty() { String::new() } else { format!("{namn}: {varde}") };
+        let ja = |villkor: bool, text: &str| if villkor { text.to_string() } else { String::new() };
+        let spalter = [
+            vec![f.namn.clone(), f.adress.clone(), format!("{} {}", f.postnr, f.ort).trim().to_string(), med("Säte", &f.sate),
+                ja(f.i_likvidation, "I likvidation")],
+            vec![med("Org.nr", &f.orgnr), med("Momsreg.nr", &f.momsregnr), ja(f.f_skatt, "Godkänd för F-skatt"),
+                f.epost.clone(), f.telefon.clone()],
+            vec![med("Bankgiro", &f.bankgiro), med("Plusgiro", &f.plusgiro), med("IBAN", &f.iban), med("Swish", &f.swish), sida],
+        ];
+        c.hline(VANSTER, HOGER, 98.0);
+        for (x, spalt) in [VANSTER, 215.0, 380.0].into_iter().zip(spalter) {
+            let rader = spalt
+                .iter()
+                .filter(|t| !t.trim().is_empty())
+                .flat_map(|t| bryt_till_bredd("F1", 8.5, 158.0, t));
+            for (i, rad) in rader.enumerate() {
+                c.text("F1", 8.5, x, 85.0 - 11.0 * i as f32, &rad);
+            }
+        }
+    }
+}
+
+/// Kundens namn, adress och momsnummer. Numret krävs på en faktura där kunden ska redovisa momsen.
+fn kundens_adress(kund: &Kund) -> Vec<String> {
+    let momsregnr = if kund.momsregnr.trim().is_empty() { String::new() } else { format!("Momsreg.nr: {}", kund.momsregnr) };
+    vec![kund.namn.clone(), kund.adress.clone(), format!("{} {}", kund.postnr, kund.ort), kund.land.clone(), momsregnr]
+}
+
+/// Genererar kundfaktura som PDF, med uppgifterna som krävs enligt 17 kap. 24 § mervärdesskattelagen, och valfri Swish-QR.
 pub fn faktura_pdf(foretag: &Foretag, kund: &Kund, faktura: &Faktura, rader: &[FakturaRad]) -> Result<Vec<u8>> {
-    let mut c = PdfCanvas::new();
-    let rubrik = match (faktura.krediterar_id.is_some(), faktura.nummer) {
-        (true, Some(n)) => format!("Kreditfaktura {n}"),
-        (false, Some(n)) => format!("Faktura {n}"),
-        (true, None) => "Kreditfaktura (utkast)".to_string(),
-        (false, None) => "Faktura (utkast)".to_string(),
-    };
-
-    c.text("F2", 18.0, 50.0, 790.0, &foretag.namn);
-    c.text("F2", 16.0, 380.0, 790.0, &rubrik);
-    c.text("F1", 10.0, 380.0, 770.0, &format!("Datum: {}", faktura.datum.as_deref().unwrap_or("-")));
-    c.text(
-        "F1",
-        10.0,
-        380.0,
-        756.0,
-        &format!("Förfallodatum: {}", faktura.forfallodatum.as_deref().unwrap_or("-")),
-    );
-
-    c.text("F2", 10.0, 50.0, 730.0, "Kund");
-    c.text("F1", 10.0, 50.0, 716.0, &kund.namn);
-    c.text("F1", 10.0, 50.0, 702.0, &kund.adress);
-    c.text("F1", 10.0, 50.0, 688.0, format!("{} {}", kund.postnr, kund.ort).trim());
-
-    let mut y = 640.0;
-    c.text("F2", 10.0, 50.0, y, "Beskrivning");
-    c.text("F2", 10.0, 340.0, y, "Antal");
-    c.text("F2", 10.0, 410.0, y, "Moms");
-    c.text("F2", 10.0, 470.0, y, "Belopp (kr)");
-    y -= 6.0;
-    c.hline(50.0, 545.0, y);
-    y -= 16.0;
-
-    for r in rader {
-        c.text("F1", 10.0, 50.0, y, &r.beskrivning);
-        let antal = format!("{:.2} {}", r.antal_tusendelar as f64 / 1000.0, r.enhet);
-        c.text("F1", 10.0, 340.0, y, antal.trim());
-        c.text("F1", 10.0, 410.0, y, &format!("{} %", r.momssats));
-        c.text("F1", 10.0, 470.0, y, &r.netto().kr());
-        y -= 16.0;
-    }
-
+    let kredit = faktura.krediterar_id.is_some();
+    let slag = if kredit { "Kreditfaktura" } else { "Faktura" };
+    let rubrik = faktura.nummer.map_or_else(|| format!("{slag} (utkast)"), |n| format!("{slag} {n}"));
+    let avser = faktura
+        .kopia
+        .as_deref()
+        .and_then(|k| serde_json::from_str::<serde_json::Value>(k).ok())
+        .and_then(|k| k["krediterar_nummer"].as_i64())
+        .map(|n| format!("faktura {n}"))
+        .unwrap_or_default();
     let summor = fakturasummor(rader);
-    y -= 6.0;
-    c.hline(340.0, 545.0, y);
-    y -= 16.0;
-    c.text("F1", 10.0, 340.0, y, "Netto:");
-    c.text("F1", 10.0, 470.0, y, &format!("{} kr", summor.netto.kr()));
-    y -= 15.0;
-    c.text("F1", 10.0, 340.0, y, "Moms:");
-    c.text("F1", 10.0, 470.0, y, &format!("{} kr", summor.moms.kr()));
-    y -= 17.0;
-    c.text("F2", 11.0, 340.0, y, "Att betala:");
-    c.text("F2", 11.0, 470.0, y, &format!("{} kr", summor.total.kr()));
-
-    // Valfri Swish-QR (endast för 123-företagsnummer)
-    if let Some(payload) = swish_payload(&foretag.swish, summor.total, &rubrik) {
-        c.text("F1", 9.0, 50.0, 165.0, "Betala med Swish:");
-        c.qr(&payload, 50.0, 75.0, 82.0);
+    // Ett utkast eller en kreditfaktura ska inte betalas
+    let swish = (faktura.nummer.is_some() && !kredit).then(|| swish_payload(&foretag.swish, summor.total, &rubrik)).flatten();
+    let datum = |d: &Option<String>| d.clone().unwrap_or_default();
+    Ok(Affarsdokument {
+        uppgifter: vec![
+            ("Datum", datum(&faktura.datum)),
+            ("Leveransdatum", datum(&faktura.leveransdatum)),
+            ("Förfallodatum", if kredit { String::new() } else { datum(&faktura.forfallodatum) }),
+            ("Avser", avser),
+            ("Er referens", faktura.er_referens.clone()),
+        ],
+        rubrik,
+        foretag,
+        mottagare: kundens_adress(kund),
+        rader,
+        slutsumma: Some(if kredit { "Att kreditera" } else { "Att betala" }),
+        kredit,
+        texter: vec![faktura.momstext.clone(), faktura.meddelande.clone()],
+        swish,
     }
-
-    // Sidfot
-    c.hline(50.0, 545.0, 60.0);
-    let fot = format!(
-        "{}  |  Org.nr: {}  |  BG: {}  |  {}",
-        foretag.namn,
-        foretag.orgnr,
-        foretag.bankgiro,
-        if foretag.f_skatt { "Godkänd för F-skatt" } else { "" }
-    );
-    c.text("F1", 8.5, 50.0, 45.0, &fot);
-
-    Ok(build_single_page_pdf(&c.buf))
+    .pdf())
 }
 
 /// Genererar offert eller följesedel som PDF.
-pub fn dokument_pdf(
-    foretag: &Foretag,
-    kund: &Kund,
-    dok: &Dokument,
-    rader: &[DokumentRad],
-) -> Result<Vec<u8>> {
-    let mut c = PdfCanvas::new();
-    let ar_offert = dok.slag == "offert";
-    let rubrik = match (ar_offert, dok.nummer) {
-        (true, Some(n)) => format!("Offert {n}"),
-        (true, None) => "Offert (utkast)".to_string(),
-        (false, Some(n)) => format!("Följesedel {n}"),
-        (false, None) => "Följesedel (utkast)".to_string(),
-    };
-
-    c.text("F2", 18.0, 50.0, 790.0, &foretag.namn);
-    c.text("F2", 16.0, 380.0, 790.0, &rubrik);
-    c.text(
-        "F1",
-        10.0,
-        380.0,
-        770.0,
-        &format!("Datum: {}", dok.datum.as_deref().unwrap_or("-")),
-    );
-    if ar_offert {
-        c.text(
-            "F1",
-            10.0,
-            380.0,
-            756.0,
-            &format!("Giltig till: {}", dok.giltig_till.as_deref().unwrap_or("-")),
-        );
-    } else if !dok.fraktsatt.is_empty() {
-        c.text("F1", 10.0, 380.0, 756.0, &format!("Fraktsätt: {}", dok.fraktsatt));
-    }
-
-    c.text("F2", 10.0, 50.0, 730.0, "Kund");
-    c.text("F1", 10.0, 50.0, 716.0, &kund.namn);
-    if !dok.leveransadress.is_empty() {
-        c.text("F1", 10.0, 50.0, 702.0, &dok.leveransadress);
+pub fn dokument_pdf(foretag: &Foretag, kund: &Kund, dok: &Dokument, rader: &[DokumentRad]) -> Result<Vec<u8>> {
+    let offert = dok.slag == "offert";
+    let slag = if offert { "Offert" } else { "Följesedel" };
+    let rader: Vec<FakturaRad> = rader
+        .iter()
+        .map(|r| FakturaRad {
+            id: r.id,
+            faktura_id: 0,
+            extern_artikel_ref: r.extern_artikel_ref.clone(),
+            article_number: r.article_number.clone(),
+            stock_location: r.stock_location.clone(),
+            beskrivning: r.beskrivning.clone(),
+            antal_tusendelar: r.antal_tusendelar,
+            enhet: r.enhet.clone(),
+            apris_ore: r.apris_ore,
+            momssats: r.momssats,
+        })
+        .collect();
+    let mottagare = if dok.leveransadress.trim().is_empty() {
+        kundens_adress(kund)
     } else {
-        c.text("F1", 10.0, 50.0, 702.0, &kund.adress);
-        c.text("F1", 10.0, 50.0, 688.0, format!("{} {}", kund.postnr, kund.ort).trim());
+        std::iter::once(kund.namn.clone()).chain(dok.leveransadress.lines().map(String::from)).collect()
+    };
+    Ok(Affarsdokument {
+        rubrik: dok.nummer.map_or_else(|| format!("{slag} (utkast)"), |n| format!("{slag} {n}")),
+        uppgifter: vec![
+            ("Datum", dok.datum.clone().unwrap_or_default()),
+            ("Giltig till", if offert { dok.giltig_till.clone().unwrap_or_default() } else { String::new() }),
+            ("Fraktsätt", dok.fraktsatt.clone()),
+            ("Kolli", dok.kolli.clone()),
+            ("Vikt", dok.vikt.clone()),
+            ("Er referens", dok.er_referens.clone()),
+            ("Märkning", dok.markning.clone()),
+        ],
+        foretag,
+        mottagare,
+        rader: &rader,
+        slutsumma: offert.then_some("Totalt"),
+        kredit: false,
+        texter: vec![dok.meddelande.clone()],
+        swish: None,
     }
-
-    let mut y = 640.0;
-    c.text("F2", 10.0, 50.0, y, "Beskrivning");
-    c.text("F2", 10.0, 340.0, y, "Antal");
-    if ar_offert {
-        c.text("F2", 10.0, 410.0, y, "Moms");
-        c.text("F2", 10.0, 470.0, y, "Belopp (kr)");
-    }
-    y -= 6.0;
-    c.hline(50.0, 545.0, y);
-    y -= 16.0;
-
-    let mut netto_sum = Ore::ZERO;
-    let mut moms_sum = Ore::ZERO;
-    for r in rader {
-        c.text("F1", 10.0, 50.0, y, &r.beskrivning);
-        let antal = format!("{:.2} {}", r.antal_tusendelar as f64 / 1000.0, r.enhet);
-        c.text("F1", 10.0, 340.0, y, antal.trim());
-        if ar_offert {
-            let rad_netto = Ore(avrunda_kvot(
-                i128::from(r.antal_tusendelar) * i128::from(r.apris_ore),
-                1000,
-            ));
-            let rad_moms = Ore(avrunda_kvot(
-                i128::from(rad_netto.raw()) * i128::from(r.momssats),
-                100,
-            ));
-            netto_sum += rad_netto;
-            moms_sum += rad_moms;
-            c.text("F1", 10.0, 410.0, y, &format!("{} %", r.momssats));
-            c.text("F1", 10.0, 470.0, y, &rad_netto.kr());
-        }
-        y -= 16.0;
-    }
-
-    if ar_offert {
-        let total = netto_sum + moms_sum;
-        y -= 6.0;
-        c.hline(340.0, 545.0, y);
-        y -= 16.0;
-        c.text("F1", 10.0, 340.0, y, "Netto:");
-        c.text("F1", 10.0, 470.0, y, &format!("{} kr", netto_sum.kr()));
-        y -= 15.0;
-        c.text("F1", 10.0, 340.0, y, "Moms:");
-        c.text("F1", 10.0, 470.0, y, &format!("{} kr", moms_sum.kr()));
-        y -= 17.0;
-        c.text("F2", 11.0, 340.0, y, "Totalt:");
-        c.text("F2", 11.0, 470.0, y, &format!("{} kr", total.kr()));
-    } else if !dok.kolli.is_empty() || !dok.vikt.is_empty() {
-        y -= 12.0;
-        c.text(
-            "F1",
-            10.0,
-            50.0,
-            y,
-            &format!("Kolli: {}   Vikt: {}", dok.kolli, dok.vikt),
-        );
-    }
-
-    c.hline(50.0, 545.0, 60.0);
-    let fot = format!(
-        "{}  |  Org.nr: {}  |  {}",
-        foretag.namn,
-        foretag.orgnr,
-        if foretag.f_skatt { "Godkänd för F-skatt" } else { "" }
-    );
-    c.text("F1", 8.5, 50.0, 45.0, &fot);
-
-    Ok(build_single_page_pdf(&c.buf))
+    .pdf())
 }
 
 /// Genererar förenklat årsbokslut (K1/NE) som PDF.

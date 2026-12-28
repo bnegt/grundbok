@@ -38,7 +38,7 @@ pub(crate) const SPARR_MINUTER: i64 = 15;
 pub const PROMPT_BAS: &str = r#"Du läser av svenska och utländska kvitton och fakturor för bokföring. Svara med JSON med fälten:
 - leverantor: butikens eller säljarens namn — den som skickat fakturan eller kvittot, aldrig mottagaren eller "fakturaadress". Använd avsändarens organisationsnummer, bankgiro eller webbadress som stöd. Lämna tomt ("") om säljaren inte går att läsa.
 - typ: "faktura" om det är en faktura, annars "kvitto".
-- datum: fakturadatum, eller köpdatum om det är ett kvitto (ÅÅÅÅ-MM-DD). Ta aldrig orderdatum, beställningsdatum eller leveransdatum när fakturadatum finns. Sex siffror i svenska dokument är ÅÅMMDD, t.ex. 251023 betyder 2025-10-23.
+- datum: fakturadatum, eller köpdatum om det är ett kvitto (ÅÅÅÅ-MM-DD). Ta aldrig orderdatum, beställningsdatum eller leveransdatum när fakturadatum finns. Sex siffror i rad i svenska dokument är ÅÅMMDD: först år, sedan månad och dag. Läs av årtalet som det står, gissa det inte.
 - forfallodatum: fakturans förfallodatum (ÅÅÅÅ-MM-DD), tomt för kvitto.
 - valuta: tre bokstäver, t.ex. SEK eller EUR.
 - total: slutsumman att betala inklusive moms (tal i kronor, eller null).

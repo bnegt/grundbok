@@ -986,7 +986,7 @@ async fn aammdd_datum_och_forfallodag_kontrolleras_mot_dokumenttext() {
     // #302 / #303 / #298: prompten har rätt formuleringar
     assert!(avlasning::PROMPT_BAS.contains("- moms_total: total moms i kronor (tal, eller null)."));
     assert!(!avlasning::PROMPT_BAS.contains("negativt vid retur"));
-    assert!(avlasning::PROMPT_BAS.contains("251023"));
+    assert!(avlasning::PROMPT_BAS.contains("ÅÅMMDD"));
 
     let faktura_pdf = bygg_test_pdf(
         "BT /F1 12 Tf 20 350 Td (Faktura 8801 Exempel Leverantor AB Datum 251023 Forfallodag 251122 Totalt 1250.00 SEK Moms 250.00 SEK) Tj ET",

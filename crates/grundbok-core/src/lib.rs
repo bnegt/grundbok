@@ -47,6 +47,7 @@ pub mod nyckelskydd;
 pub mod oversikt;
 pub mod paket;
 pub mod pdf;
+pub mod periodisering;
 pub mod planenlig;
 pub mod rapporter;
 pub mod reskontra;

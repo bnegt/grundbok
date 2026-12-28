@@ -136,6 +136,8 @@ pub const TABELLER: &[LoggTabell] = &[
     LoggTabell { stora: &["rutor"], ..LoggTabell::ny("momsperiod", "Momsperiod", Bokfort, "{r}.start || ' – ' || {r}.slut") },
     LoggTabell::ny("notis", "Notis", Fritt, "''"),
     LoggTabell::ny("notisval", "Notisval", Fritt, "''"),
+    LoggTabell::ny("periodisering", "Periodisering", Regler, "{r}.fran || ' – ' || {r}.tom"),
+    LoggTabell::ny("periodiseringsbokning", "Periodiseringsbokning", Bokfort, "'Verifikation #' || {r}.verifikation_id"),
     LoggTabell {
         raknare: &["nasta_vernr"],
         ..LoggTabell::ny("rakenskapsar", "Rakenskapsar", Regler, "{r}.start || ' – ' || {r}.slut")

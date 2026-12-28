@@ -7,15 +7,16 @@ const UPPLYSNINGAR = [["u1", "Upplysning U1"], ["u2", "Upplysning U2"], ["u3", "
 // Skatten räknas ur bokföringen och kan inte ändras här
 const BOKFORD_SKATT = "4.3a";
 
-const DELAR_AB = { skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], arsredovisning: ["Årsredovisning", arsredovisning], genomgang: ["Genomgång före årsavslutet", genomgang] };
-const DELAR_HB = { ink4: ["Inkomstdeklaration 4", ink4] };
+const PERIOD = { periodisering: ["Periodisering", periodisering] };
+const DELAR_AB = { ...PERIOD, skatt: ["Skatt och periodiseringsfonder", skatt], ink2: ["Inkomstdeklaration 2", ink2], arsredovisning: ["Årsredovisning", arsredovisning], genomgang: ["Genomgång före årsavslutet", genomgang] };
+const DELAR_HB = { ...PERIOD, ink4: ["Inkomstdeklaration 4", ink4] };
 const DELAR = { ab: DELAR_AB, hb: DELAR_HB, kb: DELAR_HB };
 
 export async function bokslut(sida) {
   const { foretag, fraga, adress, gaTill } = sida;
   const [foretaget, { ar, valt }] = await Promise.all([hamta(`/companies/${foretag.id}`), hamtaAr(foretag, fraga)]);
   if (!valt) return [el("h1", {}, "Bokslut"), el("p", {}, "Inget är bokfört än.")];
-  const delar = DELAR[foretaget.form] ?? {};
+  const delar = DELAR[foretaget.form] ?? PERIOD;
   const del = Object.hasOwn(delar, sida.del ?? "") ? sida.del : "";
   const till = (d = "") => `${adress}${d && `/${d}`}?ar=${valt.id}`;
   const s = { ...sida, foretaget, ar: valt, till, bolag: foretaget.form === "ab", handelsbolag: foretaget.form in DELAR && foretaget.form !== "ab", las: (vad) => hamta(`/companies/${foretag.id}/closing/${vad}?ar_id=${valt.id}`),
@@ -40,23 +41,28 @@ async function oversikt(s) {
 /* Före årsavslutet */
 
 async function oppet({ foretag, foretaget, ar, till, bolag, handelsbolag, las, farSkriva, igen }) {
-  const [{ hinder, kan_stangas, varningar = [] }, gjord, ink] = await Promise.all([las("checks"), bolag && las("review"), bolag && las("ink2")]);
+  const [{ hinder, kan_stangas, varningar = [] }, period, gjord, ink] = await Promise.all([
+    las("checks"), las("accruals"), bolag && las("review"), bolag && las("ink2")]);
+  const antal = (n, text) => n > 0 && `${n} ${text}`;
+  const periodlage = [antal(period.att_aterfora.length, "att återföra"), antal(period.forslag.length, "att ta ställning till"),
+    antal(period.bokforda.length, "bokförda")].filter(Boolean).join(", ");
   const lank = (sida, text) => el("a", { href: `#/${foretag.id}/${sida}` }, text);
   const utkastVag = bolag ? "k2" : foretaget.form === "enskild" ? "k1" : "hb-arsbokslut";
   const utkast = pdf(foretag, `${utkastVag}/pdf?ar_id=${ar.id}`, `Se ett utkast till ${bolag ? "årsredovisningen" : "årsbokslutet"} som PDF`);
   return [
     attKontrollera(varningar),
-    ...(bolag ? [
-      el("h2", {}, "Förbered"),
-      el("dl", {},
+    el("h2", {}, "Förbered"),
+    el("dl", {},
+      uppgift(el("a", { href: till("periodisering") }, "Periodisering"), periodlage || "Inga poster är märkta med en period"),
+      ...(bolag ? [
         uppgift(el("a", { href: till("skatt") }, "Skatt och fonder"), ink.beraknad_bolagsskatt_kr === ink.bokford_skatt_kr
           ? "Bolagsskatten stämmer med beräkningen"
           : `Beräknad skatt ${kronor(ink.beraknad_bolagsskatt_kr)}, bokförd ${kronor(ink.bokford_skatt_kr)}`),
         uppgift(el("a", { href: till("genomgang") }, "Genomgång"), gjord.genomgang
           ? `Gjord av ${gjord.genomgang.av} ${lokalDag(gjord.genomgang.tid)}` : "Inte gjord än"),
         uppgift(el("a", { href: till("arsredovisning") }, "Årsredovisning"), "Texter, noter och förslag till utdelning. Går att fylla i även efter årsavslutet"),
-        uppgift(el("a", { href: till("ink2") }, "Inkomstdeklaration 2"), "Siffrorna så här långt, ruta för ruta")),
-    ] : []),
+        uppgift(el("a", { href: till("ink2") }, "Inkomstdeklaration 2"), "Siffrorna så här långt, ruta för ruta"),
+      ] : [])),
     ...(farSkriva && foretaget.metod === "kontant" ? [el("details", {}, el("summary", {}, "Ta upp obetalda fakturor vid årets slut"),
       el("p", {}, "Med kontantmetoden bokförs fakturor som inte var betalda när året tog slut, både dina egna och leverantörernas."),
       medGranskning({
@@ -184,6 +190,58 @@ async function stamma({ foretag, ar, farSkriva, igen }) {
       },
     }) : []),
     el("p", {}, pdf(foretag, `meeting-minutes/pdf?ar_id=${ar.id}`, "Underlag till stämmoprotokollet som PDF")),
+  ];
+}
+
+/* Kostnader och intäkter som hör till ett annat år */
+
+async function periodisering({ foretag, ar, las, farSkriva, farAndra, igen }) {
+  const { grans, forslag, bokforda, att_aterfora: attAterfora } = await las("accruals");
+  const verifikation = (id, text) => el("a", { href: `#/${foretag.id}/verifikationer/${id}` }, text);
+  const slag = (f) => f.konto < 4000 || (f.konto >= 8300 && f.konto < 8400) ? "Intäkt" : "Kostnad";
+  const visaAlla = (alla) => alla.flatMap(visaEn);
+  const rubriker = (namn) => el("thead", {}, el("tr", {}, namn.map((t) => el("th", { scope: "col", class: t === "Flyttas" && "tal" }, t))));
+  const val = (f) => el("input", { type: "checkbox", name: "post", value: f.periodisering_id, checked: f.vald, "aria-label": `Periodisera ${f.nr} ${f.text}` });
+  const tabell = el("div", { class: "rulla" }, el("table", {},
+    rubriker([farAndra && "Välj", "Verifikation", "Period", "Flyttas", "Konto"].filter(Boolean)),
+    el("tbody", {}, forslag.map((f) => el("tr", {},
+      farAndra && el("td", {}, val(f)),
+      el("td", {}, verifikation(f.verifikation_id, f.nr), ` ${f.text}`, el("small", {}, el("br"), `${slag(f)}, ${f.konto} ${f.kontonamn}, ${kr(Math.abs(f.ore))} kr`)),
+      el("td", {}, `${f.fran} – ${f.tom}`),
+      el("td", { class: "tal" }, kr(Math.abs(f.periodiseras))),
+      el("td", {}, farAndra ? el("input", { name: `konto-${f.periodisering_id}`, class: "konto", value: f.interimskonto, inputmode: "numeric", pattern: "[0-9]{4}", required: true,
+        "aria-label": `Konto för ${f.nr} ${f.text}` }) : f.interimskonto))))));
+  const efter = { foretag, klar: igen, visa: visaAlla };
+  return [
+    el("p", {}, "En kostnad eller intäkt som gäller flera år kan delas upp, så att varje år får sin del. Ange perioden på verifikationen, så visas beloppet här."),
+    el("p", {}, grans.forklaring, el("small", {}, el("br"), `Källa: ${grans.kalla}. Du bestämmer själv vad som bokförs.`)),
+
+    ...(attAterfora.length > 0 ? [
+      el("h2", {}, "Återför från förra året"),
+      el("p", {}, `${attAterfora.length === 1 ? "En post" : `${attAterfora.length} poster`} från förra bokslutet ska bokföras tillbaka den ${ar.start}. Det måste göras innan året avslutas.`),
+      ...(farAndra ? medGranskning({ ...efter, kommando: "aterfor_periodisering", faltlista: [], uppgifter: () => ({ ar_id: ar.id }) }) : []),
+    ] : []),
+
+    el("h2", {}, "Poster att ta ställning till"),
+    ...(forslag.length === 0 ? [el("p", {}, "Det finns inget att periodisera.")]
+      : !farAndra ? [tabell]
+        : medGranskning({
+          ...efter, kommando: "bokfor_periodisering", faltlista: [tabell],
+          uppgifter: (data) => {
+            const poster = data.getAll("post").map((id) => ({ periodisering_id: Number(id), interimskonto: Number(data.get(`konto-${id}`)) }));
+            if (poster.length === 0) throw new Error("Välj minst en post");
+            return { ar_id: ar.id, poster };
+          },
+        })),
+
+    ...(bokforda.length > 0 ? [
+      el("h2", {}, "Bokförda"),
+      el("ul", {}, bokforda.map((b) => el("li", {},
+        verifikation(b.verifikation_id, b.text), `, ${kr(Math.abs(b.ore))} kr på ${b.interimskonto}. `,
+        b.aterforing_id ? verifikation(b.aterforing_id, "Återförd nästa år") : "Återförs nästa år",
+        farSkriva && !ar.stangt && el("details", {}, el("summary", {}, "Ångra"),
+          medGranskning({ ...efter, kommando: "angra_periodisering", faltlista: [], uppgifter: () => ({ bokning_id: b.id }) }))))),
+    ] : []),
   ];
 }
 

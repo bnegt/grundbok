@@ -348,6 +348,7 @@ fn default_version() -> String {
         k2_ep,
         k2_pdf_ep,
         periodiseringsfonder_ep,
+        periodisering_ep,
         genomgang_ep,
         stammoprotokoll_pdf_ep,
         lista_arsbokslut_ep,
@@ -1794,6 +1795,19 @@ async fn k2_pdf_ep(
         bytes,
     )
         .into_response())
+}
+
+/// Kostnader och intäkter som delvis hör till ett annat år: förslag, bokförda och att återföra.
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/accruals", responses((status = 200)))]
+async fn periodisering_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Json<grundbok_core::periodisering::Oversikt>> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    Ok(Json(grundbok_core::periodisering::oversikt(&state.db, ctx.id(), ar.id).await?))
 }
 
 /// Aktiebolagets periodiseringsfonder vid årets slut, per avsättningsår.
@@ -3693,6 +3707,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/accruals", get(periodisering_ep))
         .route("/api/v1/companies/{company_id}/closing/allocation-funds", get(periodiseringsfonder_ep))
         .route("/api/v1/companies/{company_id}/closing/review", get(genomgang_ep))
         .route("/api/v1/companies/{company_id}/closing/meeting-minutes/pdf", get(stammoprotokoll_pdf_ep))

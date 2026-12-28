@@ -30,6 +30,7 @@ const MIGRERINGAR: &[&str] = &[
     include_str!("../migrations/sqlite/0010_egen_lon.sql"),
     include_str!("../migrations/sqlite/0011_plugin_aktivering.sql"),
     include_str!("../migrations/sqlite/0012_konteringsmall.sql"),
+    include_str!("../migrations/sqlite/0013_periodisering.sql"),
 ];
 
 /// Huvudpool för Grundbok-motorn.

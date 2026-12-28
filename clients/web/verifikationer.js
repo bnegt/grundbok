@@ -168,7 +168,34 @@ async function visaVerifikation(sida) {
     laggTillUnderlag,
     sparaSomMall,
     kontotabell(null, medKonto(v.rader)),
+    perioder(sida, v),
   ];
+}
+
+/** Perioden som en kostnad eller intäkt gäller. Används vid bokslutet, och ändrar inte verifikationen. */
+function perioder({ foretag, adress, farSkriva, gaTill }, v) {
+  const rader = v.rader.filter((r) => r.konto_id >= 3000 && r.konto_id < 8800);
+  const farAndra = farSkriva && v.kan_periodiseras && rader.length > 0;
+  if (!farAndra && v.perioder.length === 0) return null;
+  const namn = (r) => `${r.konto_id} ${r.kontonamn}, ${kr(Math.abs(r.ore))} kr`;
+  const igen = () => gaTill(`${adress}/${v.verifikation.id}`);
+  return el("details", { open: v.perioder.length > 0 },
+    el("summary", {}, "Gäller en annan period"),
+    v.perioder.length > 0 && el("ul", {}, v.perioder.map((p) => el("li", {},
+      `${namn(v.rader.find((r) => r.id === p.rad_id))}: ${p.fran} – ${p.tom}`,
+      farAndra && formular("Ta bort perioden", [], async () => {
+        await utfor(foretag.id, "ta_bort_periodisering", { periodisering_id: p.id });
+        igen();
+      })))),
+    farAndra && [
+      el("p", {}, "Ange perioden om kostnaden eller intäkten gäller flera år, till exempel en försäkring eller en årsavgift. Inget bokförs nu. Uppdelningen föreslås under Bokslut."),
+      formular("Spara perioden", [
+        lista("Rad", "rad_id", rader.map((r) => [r.id, namn(r)])),
+        el("div", { class: "faltrad" }, falt("Från och med", "fran", { type: "date", required: true }), falt("Till och med", "tom", { type: "date", required: true })),
+      ], async (data) => {
+        await utfor(foretag.id, "satt_periodisering", { rad_id: Number(data.get("rad_id")), fran: data.get("fran"), tom: data.get("tom") });
+        igen();
+      })]);
 }
 
 /** Inmatning av kontorader. `rader` är { konto, ore }. Ger tillbaka rutan och en funktion som läser raderna. */

@@ -308,6 +308,25 @@ async fn rader_inlasta_med_kopdag_kanns_igen_vid_granskning_med_bokforingsdag() 
 }
 
 #[tokio::test]
+async fn binara_filer_nekas_vid_text_och_csv_granskning() {
+    let m = miljo().await;
+    for ogiltig in [
+        "%PDF-1.7\n1 0 obj",
+        "PK\x03\x04\x14\x00_rels/.rels",
+        "\u{00d0}\u{00cf}\x11\u{00e0}gammal excel",
+        "\u{0089}PNG\r\n\x1a\n",
+        "text med\0nul-byte",
+    ] {
+        let fel = bankfil::granska_csv(&m.db, &m.ctx, &fil(ogiltig)).await.unwrap_err();
+        assert!(fel.to_string().contains("CSV"), "oväntat fel för {ogiltig:?}: {fel}");
+    }
+    // Vanlig CSV med åäö, tankstreck och BOM fungerar som förut
+    let ok = "\u{feff}Datum;Text;Belopp\n2026-03-02;Åhléns – Överföring;-100,00\n";
+    let g = bankfil::granska_csv(&m.db, &m.ctx, &fil(ok)).await.unwrap();
+    assert_eq!(g.rader.len(), 1);
+}
+
+#[tokio::test]
 async fn varnar_nar_bankfil_eller_inklistrad_text_laggs_pa_fel_bankkonto() {
     let m = miljo().await;
     // Lägg in kontonummer med clearingnummer, mellanslag och bindestreck på 1930 och lägg till 1940

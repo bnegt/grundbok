@@ -2619,11 +2619,16 @@ async fn importera_bank_ep(
     let mut avgransare = b';';
     let (markerade, inklistrad) = match req.format.as_str() {
         "csv" => {
+            bankfil::kontrollera_textinnehall(&req.innehall)?;
             avgransare = avgransaren(&req.delimiter)?;
             (bankfil::las_csv(&req.innehall, avgransare, kolumner, req.rubrikrad).valj(valda)?, false)
         }
-        "klistrad" if valda.is_some() => (bankfil::las_klistrad(&req.innehall).valj(valda)?, true),
+        "klistrad" if valda.is_some() => {
+            bankfil::kontrollera_textinnehall(&req.innehall)?;
+            (bankfil::las_klistrad(&req.innehall).valj(valda)?, true)
+        }
         "klistrad" => {
+            bankfil::kontrollera_textinnehall(&req.innehall)?;
             let rader = grundbok_core::bank::tolka_klistrad(&req.innehall)?;
             (rader.into_iter().map(|r| (r, true)).collect(), true)
         }

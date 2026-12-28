@@ -45,6 +45,7 @@ export async function forhandsvisaMall(foretagId, slag, andring) {
 
 export const hamta = (adress) => anropa("GET", adress);
 export const skicka = (adress, innehall) => anropa("POST", adress, innehall);
+export const andra = (adress, innehall) => anropa("PUT", adress, innehall);
 export const taBort = (adress) => anropa("DELETE", adress);
 
 /** Visar vad ett kommando skulle göra, utan att spara något. */

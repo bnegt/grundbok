@@ -12,9 +12,8 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use grundbok_core::auth::hash_token;
+use grundbok_core::auth::{hash_token, slumpkod};
 use grundbok_core::{foretag, Fel};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -23,8 +22,6 @@ use crate::{ApiResult, AppState};
 
 const FIL: &str = "aterstall-losenord.txt";
 const GILTIGHET: Duration = Duration::from_secs(15 * 60);
-/// Utan tecken som är lätta att blanda ihop.
-const TECKEN: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Räknas ihop med inloggningsförsöken. Ett användarnamn kan inte börja så.
 const FORSOK_KOD: &str = "\0kod";
 
@@ -59,11 +56,7 @@ impl Inre {
         let mut kod = self.kod.lock().unwrap();
         let text = match kod.as_ref().filter(|k| k.skapad.elapsed() < GILTIGHET) {
             Some(k) => k.text.clone(),
-            None => {
-                let mut slump = rand::rngs::OsRng;
-                let tecken: Vec<u8> = (0..12).map(|_| TECKEN[slump.gen_range(0..TECKEN.len())]).collect();
-                tecken.chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join("-")
-            }
+            None => slumpkod(),
         };
         match std::fs::remove_file(&self.fil) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),

@@ -41,6 +41,16 @@ pub fn generate_api_key() -> (String, String, String) {
     (raw, prefix, key_hash)
 }
 
+/// En kod som är lätt att skriva av: tre grupper om fyra tecken, utan sådana som liknar varandra. 60 bitar slump.
+pub fn slumpkod() -> String {
+    const TECKEN: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    // 256 är jämnt delbart med 32, så alla tecken är lika sannolika
+    let tecken: Vec<char> = bytes.iter().map(|b| char::from(TECKEN[usize::from(b % 32)])).collect();
+    tecken.chunks(4).map(|g| g.iter().collect::<String>()).collect::<Vec<_>>().join("-")
+}
+
 /// SHA-256-hash av en token/API-nyckel för säker databaslagring.
 pub fn hash_token(token: &str) -> String {
     let mut h = Sha256::new();

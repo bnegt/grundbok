@@ -34,6 +34,7 @@ pub mod kontoplan;
 pub mod kundfil;
 pub mod loggning;
 pub mod mall;
+pub mod medlemmar;
 pub mod modul;
 pub mod moms;
 pub mod oversikt;

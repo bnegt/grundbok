@@ -95,6 +95,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
         let body = match adress.rsplit('/').next().unwrap() {
             "commands" => json!({"command": "arsavslut", "payload": {"ar_id": 1}}),
             "users" => anvandare("inkraktare"),
+            "members" => json!({"anvandarnamn": "x", "roll": "las"}),
             "password" => json!({"nuvarande": "x", "nytt": "y"}),
             "companies" => foretaget(1),
             "vouchers" => ver.clone(),
@@ -102,6 +103,7 @@ async fn alla_adresser_utom_de_oppna_kraver_token() {
             "import" | "preview" => json!({"format": "klistrad", "innehall": "x", "konto": 1930}),
             "webhooks" => json!({"url": "https://example.se/krok"}),
             "modules" => json!({"namn": "m"}),
+            _ if adress.contains("/members/") => json!({"roll": "las"}),
             _ => json!({}),
         };
         let typ = if adress.ends_with("/receipts") || adress.ends_with("/template/images") { "multipart/form-data; boundary=x" } else { "application/json" };

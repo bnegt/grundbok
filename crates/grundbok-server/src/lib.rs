@@ -303,6 +303,7 @@ fn default_version() -> String {
         oversikt_ep,
         k1_ep,
         k1_pdf_ep,
+        hb_arsbokslut_pdf_ep,
         k2_ep,
         k2_pdf_ep,
         periodiseringsfonder_ep,
@@ -1401,6 +1402,20 @@ async fn k1_pdf_ep(
     let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
     let k1 = arsbokslut::berakna(&state.db, &ar).await?;
     let bytes = pdf::arsbokslut_pdf(&foretag, &k1)?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/closing/hb-arsbokslut/pdf", responses((status = 200)))]
+async fn hb_arsbokslut_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<ArQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let hb = arsbokslut::berakna_hb(&state.db, &ctx, &ar).await?;
+    let bytes = pdf::hb_arsbokslut_pdf(&hb)?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
@@ -2754,6 +2769,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/companies/{company_id}/overview", get(oversikt_ep))
         .route("/api/v1/companies/{company_id}/closing/k1", get(k1_ep))
         .route("/api/v1/companies/{company_id}/closing/k1/pdf", get(k1_pdf_ep))
+        .route("/api/v1/companies/{company_id}/closing/hb-arsbokslut/pdf", get(hb_arsbokslut_pdf_ep))
         .route("/api/v1/companies/{company_id}/closing/checks", get(arsavslut_hinder_ep))
         .route("/api/v1/companies/{company_id}/closing/k2", get(k2_ep))
         .route("/api/v1/companies/{company_id}/closing/k2/pdf", get(k2_pdf_ep))

@@ -2,7 +2,7 @@
 
 use qrcode::QrCode;
 
-use crate::arsbokslut::ForenklatArsbokslut;
+use crate::arsbokslut::{ForenklatArsbokslut, HbArsbokslut};
 use crate::dokument::{Dokument, DokumentRad};
 use crate::faktura::{fakturasummor, swish_payload, Faktura, FakturaRad, Kund};
 use crate::foretag::Foretag;
@@ -720,6 +720,106 @@ pub fn arsbokslut_pdf(foretag: &Foretag, k1: &ForenklatArsbokslut) -> Result<Vec
             }
         }
     }
+    sidor.push(c.buf);
+    Ok(build_multi_page_pdf(&sidor))
+}
+
+/// Genererar årsbokslut enligt 6 kap. 4 § BFL för handels- och kommanditbolag (utan juridisk person som delägare).
+pub fn hb_arsbokslut_pdf(hb: &HbArsbokslut) -> Result<Vec<u8>> {
+    let mut sidor: Vec<Vec<u8>> = Vec::new();
+    let mut c = PdfCanvas::new();
+    c.text("F2", 16.0, 50.0, 790.0, &format!("Årsbokslut {}", hb.ar));
+    c.text("F1", 10.0, 50.0, 772.0, &format!("{} ({})", hb.foretag_namn, hb.orgnr));
+    c.text("F1", 9.0, 50.0, 758.0, &format!("Räkenskapsår: {} – {}  |  Upprättat enligt 6 kap. 4 § BFL", hb.start, hb.slut));
+    c.hline(50.0, 545.0, 750.0);
+
+    let mut y: f32 = 730.0;
+    let ny_sida = |c: &mut PdfCanvas, sidor: &mut Vec<Vec<u8>>, y: &mut f32| {
+        sidor.push(std::mem::replace(c, PdfCanvas::new()).buf);
+        c.text("F2", 10.0, 50.0, 810.0, &format!("{} – Årsbokslut {}", hb.foretag_namn, hb.ar));
+        c.hline(50.0, 545.0, 802.0);
+        *y = 782.0;
+    };
+    let rad = |c: &mut PdfCanvas, sidor: &mut Vec<Vec<u8>>, y: &mut f32, font: &str, text: &str, belopp: &str| {
+        if *y < 60.0 {
+            ny_sida(c, sidor, y);
+        }
+        c.text(font, 9.5, 50.0, *y, text);
+        if !belopp.is_empty() {
+            c.text(font, 9.5, 420.0, *y, belopp);
+        }
+        *y -= 14.0;
+    };
+
+    rad(&mut c, &mut sidor, &mut y, "F2", "Resultaträkning", "");
+    for r in &hb.resultat.intakter {
+        rad(&mut c, &mut sidor, &mut y, "F1", &format!("{} {}", r.konto, r.namn), &format!("{} kr", r.ore.kr()));
+    }
+    rad(&mut c, &mut sidor, &mut y, "F2", "Summa intäkter", &format!("{} kr", hb.resultat.summa_intakter.kr()));
+    for r in &hb.resultat.kostnader {
+        rad(&mut c, &mut sidor, &mut y, "F1", &format!("{} {}", r.konto, r.namn), &format!("-{} kr", r.ore.kr()));
+    }
+    rad(&mut c, &mut sidor, &mut y, "F2", "Summa kostnader", &format!("-{} kr", hb.resultat.summa_kostnader.kr()));
+    rad(&mut c, &mut sidor, &mut y, "F2", "Årets resultat", &format!("{} kr", hb.resultat.resultat.kr()));
+    y -= 10.0;
+
+    rad(&mut c, &mut sidor, &mut y, "F2", "Balansräkning – Tillgångar", "");
+    for r in &hb.balans.tillgangar {
+        rad(&mut c, &mut sidor, &mut y, "F1", &format!("{} {}", r.konto, r.namn), &format!("{} kr", r.ore.kr()));
+    }
+    rad(&mut c, &mut sidor, &mut y, "F2", "Summa tillgångar", &format!("{} kr", hb.balans.summa_tillgangar.kr()));
+    y -= 8.0;
+
+    rad(&mut c, &mut sidor, &mut y, "F2", "Balansräkning – Eget kapital och skulder", "");
+    for r in &hb.balans.eget_kapital_och_skulder {
+        rad(&mut c, &mut sidor, &mut y, "F1", &format!("{} {}", r.konto, r.namn), &format!("{} kr", r.ore.kr()));
+    }
+    rad(
+        &mut c,
+        &mut sidor,
+        &mut y,
+        "F2",
+        "Summa eget kapital och skulder",
+        &format!("{} kr", hb.balans.summa_ek_skulder.kr()),
+    );
+    y -= 10.0;
+
+    if !hb.kapital.delagare.is_empty() {
+        rad(&mut c, &mut sidor, &mut y, "F2", "Delägarnas egna kapital", "");
+        for d in &hb.kapital.delagare {
+            rad(
+                &mut c,
+                &mut sidor,
+                &mut y,
+                "F1",
+                &format!(
+                    "{}: IB {} / uttag {} / insättn. {} / res. {}",
+                    d.namn,
+                    d.borjan.kr(),
+                    d.uttag.kr(),
+                    d.insatt.kr(),
+                    d.resultat.kr()
+                ),
+                &format!("UB {} kr", d.slut.kr()),
+            );
+        }
+        y -= 14.0;
+    }
+
+    if y < 120.0 {
+        ny_sida(&mut c, &mut sidor, &mut y);
+    }
+    rad(&mut c, &mut sidor, &mut y, "F2", "Underskrifter (samtliga obegränsat ansvariga delägare, 6 kap. 5 § BFL)", "");
+    rad(&mut c, &mut sidor, &mut y, "F1", "Ort och datum: ________________________________________", "");
+    y -= 12.0;
+    for d in &hb.kapital.delagare {
+        if y < 60.0 {
+            ny_sida(&mut c, &mut sidor, &mut y);
+        }
+        rad(&mut c, &mut sidor, &mut y, "F1", &format!("____________________________________   {}", d.namn), "");
+        y -= 10.0;
+    }
+
     sidor.push(c.buf);
     Ok(build_multi_page_pdf(&sidor))
 }

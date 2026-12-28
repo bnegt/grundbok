@@ -1,5 +1,6 @@
 <h1>{{ title }}</h1>
-<nav aria-label="Rapporter">
+<nav aria-label="Bokföring">
+<a href="{% url 'grundbok:voucher_list' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Verifikationer</a>
 <a href="{% url 'grundbok:income_statement' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Resultaträkning</a>
 <a href="{% url 'grundbok:balance_sheet' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Balansräkning</a>
 <a href="{% url 'grundbok:general_ledger' %}{% if year %}?year={{ year.id|stringformat:'d' }}{% endif %}">Huvudbok</a>

@@ -68,9 +68,17 @@ class GrundbokClient:
     def accounts(self) -> list[dict[str, Any]]:
         return self._request("GET", f"/api/v1/companies/{self.company_id}/accounts")
 
-    def vouchers(self, ar_id: int | None = None) -> list[dict[str, Any]]:
-        q = f"?ar_id={ar_id}" if ar_id else ""
-        return self._request("GET", f"/api/v1/companies/{self.company_id}/vouchers{q}")
+    def vouchers(
+        self, ar_id: int | None = None, *, q: str = "", limit: int | None = None, offset: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Årets verifikationer, den senaste först. `q` söker i text, motpart, hänvisning, nummer och belopp."""
+        fields = (("ar_id", ar_id), ("q", q or None), ("limit", limit), ("offset", offset))
+        query = urllib.parse.urlencode({k: v for k, v in fields if v is not None})
+        return self._request("GET", f"/api/v1/companies/{self.company_id}/vouchers{'?' + query if query else ''}")
+
+    def voucher(self, voucher_id: int) -> dict[str, Any]:
+        """En verifikation med rader, underlag och rättelser."""
+        return self._request("GET", f"/api/v1/companies/{self.company_id}/vouchers/{voucher_id}")
 
     def commands(self) -> list[dict[str, Any]]:
         """Hämtar katalogen över alla stödda kommandon."""

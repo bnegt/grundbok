@@ -1,0 +1,20 @@
+{% extends "grundbok/base.html" %}{% load grundbok %}
+{% block content %}{% with v=voucher.verifikation %}
+<p><a href="{% url 'grundbok:voucher_list' %}?year={{ v.ar_id|stringformat:'d' }}">Alla verifikationer</a></p>
+<h1>{{ title }}</h1>
+{% if voucher.rattar %}<p>Rättar <a href="{% url 'grundbok:voucher_detail' voucher.rattar.id %}">{{ voucher.rattar.nr }}</a>.</p>{% endif %}
+{% for r in voucher.rattas_av %}<p>Rättad av <a href="{% url 'grundbok:voucher_detail' r.id %}">{{ r.nr }}</a> den {{ r.datum }}.</p>{% endfor %}
+<h2>{{ v.text }}</h2>
+<p>{{ v.datum }}{% if v.motpart %} · {{ v.motpart }}{% endif %}{% if v.hanvisning %} · {{ v.hanvisning }}{% endif %}</p>
+<table>
+<thead><tr><th scope="col">Konto</th><th scope="col">Namn</th><th scope="col" class="amount">Debet</th><th scope="col" class="amount">Kredit</th></tr></thead>
+<tbody>{% for r in rows %}
+<tr><td><a href="{% url 'grundbok:general_ledger' %}?year={{ v.ar_id|stringformat:'d' }}&amp;account={{ r.konto_id|stringformat:'d' }}">{{ r.konto_id|stringformat:'d' }}</a></td><td>{{ r.kontonamn }}</td><td class="amount">{% if r.debit %}{{ r.debit|kr }}{% endif %}</td><td class="amount">{% if r.credit %}{{ r.credit|kr }}{% endif %}</td></tr>{% endfor %}
+</tbody>
+<tfoot><tr><th scope="row" colspan="2">Summa</th><td class="amount">{{ voucher.omslutning|kr }}</td><td class="amount">{{ voucher.omslutning|kr }}</td></tr></tfoot>
+</table>
+<h2>Underlag</h2>
+{% if voucher.underlag %}<ul>{% for f in voucher.underlag %}
+<li><a href="{% url 'grundbok:voucher_file' v.id f.id %}">{{ f.filnamn }}</a></li>{% endfor %}
+</ul>{% else %}<p>Inget underlag är kopplat.</p>{% endif %}
+{% endwith %}{% endblock %}

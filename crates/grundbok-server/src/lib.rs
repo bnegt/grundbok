@@ -47,7 +47,7 @@ use grundbok_core::planenlig;
 use grundbok_core::rapporter::{self, BalansRapport, HuvudbokKonto, ResultatRapport};
 use grundbok_core::reskontra;
 use grundbok_core::sie;
-use grundbok_core::tjanst::{self, NyRad, Verifikation, VerifikationDetalj, VerifikationFilter};
+use grundbok_core::tjanst::{self, NyRad, VerifikationDetalj, VerifikationFilter, VerifikationListrad};
 use grundbok_core::underlag;
 use grundbok_core::{angra, Actor, Bolagsform, Db, Fel, FileStore, ForetagCtx, Metod, Ore};
 use serde::{Deserialize, Serialize};
@@ -707,7 +707,7 @@ async fn lista_verifikationer_ep(
     headers: HeaderMap,
     Path(company_id): Path<i64>,
     Query(q): Query<VerifikationQuery>,
-) -> ApiResult<Json<Vec<Verifikation>>> {
+) -> ApiResult<Json<Vec<VerifikationListrad>>> {
     let ctx = authenticate(&state, &headers, company_id, "las").await?;
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let fran = match q.fran.as_deref() {
@@ -1055,6 +1055,24 @@ async fn lista_underlag_ep(
     Ok(Json(serde_json::to_value(lista).map_err(Fel::Json)?))
 }
 
+/// `Content-Disposition` med filens namn. HTTP-huvuden tål bara ASCII, så å, ä och ö skickas i `filename*` (RFC 6266).
+fn content_disposition(satt: &str, filnamn: &str) -> String {
+    let namn = FileStore::sanitize_filename(filnamn);
+    let enkelt: String = namn.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    if enkelt == namn {
+        return format!("{satt}; filename=\"{namn}\"");
+    }
+    let kodat: String = namn
+        .bytes()
+        .map(|b| match b {
+            b'.' | b'-' | b'_' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{satt}; filename=\"{enkelt}\"; filename*=UTF-8''{kodat}")
+}
+
 async fn ladda_ner_underlag_ep(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1069,7 +1087,7 @@ async fn ladda_ner_underlag_ep(
         "application/pdf" | "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/heic"
     );
     let satt = if visas { "inline" } else { "attachment" };
-    let disp = format!("{satt}; filename=\"{}\"", FileStore::sanitize_filename(&u.filnamn));
+    let disp = content_disposition(satt, &u.filnamn);
     Ok((
         [
             (header::CONTENT_TYPE, u.mime),

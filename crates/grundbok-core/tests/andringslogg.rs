@@ -267,6 +267,11 @@ impl Miljo {
             let f = self.kor(&c, "foresla_verifikation", f).await["id"].clone();
             self.kor(&c, avgor, json!({ "forslag_id": f })).await;
         }
+        let u = self.ladda_upp(&c, "forslag.pdf").await;
+        let kop = json!({ "underlag_id": u, "datum": "2025-06-10", "leverantor": "Butiken", "text": "Köp", "kostnadskonto": 6110, "total_ore": 100 });
+        let f = json!({ "motivering": "Prov", "kommando": { "command": "bokfor_underlag", "payload": kop } });
+        let f = self.kor(&c, "foresla_bokforing", f).await["id"].clone();
+        self.kor(&c, "ta_tillbaka_forslag", json!({ "forslag_id": f })).await;
         self.kor(&c, "registrera_webhook", json!({ "url": "https://namn:HEMLIG1@prov.example.se/HEMLIG2?nyckel=HEMLIG3", "handelser": ["faktura.utfardad"], "hemlighet": "HEMLIG4" })).await;
         for version in ["1", "2"] {
             let modul = json!({ "namn": "prov", "version": version, "bas_url": "https://modul.example.se/HEMLIG5" });

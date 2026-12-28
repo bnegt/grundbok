@@ -346,7 +346,7 @@ async fn underlag_faktura_bank_forslag_och_hb_arsavslut() {
     .await
     .unwrap();
     let godk = forslag::godkann(&db, &ctx, f.id, "OK").await.unwrap();
-    assert!(godk.verifikation.nummer >= 3);
+    assert!(godk.ver.unwrap().verifikation.nummer >= 3);
 
     // Redovisa moms och stäm av bank per bokslutsdagen innan årsavslut
     grundbok_core::moms::bokfor_period(

@@ -320,8 +320,11 @@ fn default_version() -> String {
         bokfor_ep,
         ratta_ep,
         resultat_ep,
+        resultat_pdf_ep,
         balans_ep,
+        balans_pdf_ep,
         huvudbok_ep,
+        huvudbok_pdf_ep,
         grundbok_ep,
         grundbok_pdf_ep,
         moms_ep,
@@ -1464,6 +1467,55 @@ async fn huvudbok_ep(
     let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
     let period = Period::inom(&ar, q.fran, q.tom)?;
     Ok(Json(rapporter::huvudbok(&state.db, &ar, q.konto, period).await?))
+}
+
+fn pdf_svar(bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response()
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/income-statement/pdf", responses((status = 200)))]
+async fn resultat_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<RapportQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let rapport = rapporter::resultatrapport_period(&state.db, &ar, period, q.jamfor).await?;
+    Ok(pdf_svar(pdf::resultatrapport_pdf(&foretag, &rapport, period, grundbok_core::types::idag())?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/balance-sheet/pdf", responses((status = 200)))]
+async fn balans_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<RapportQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let rapport = rapporter::balansrapport_period(&state.db, &ar, period, q.jamfor).await?;
+    Ok(pdf_svar(pdf::balansrapport_pdf(&foretag, &rapport, period, grundbok_core::types::idag())?))
+}
+
+#[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/general-ledger/pdf", responses((status = 200)))]
+async fn huvudbok_pdf_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(company_id): Path<i64>,
+    Query(q): Query<HuvudbokQuery>,
+) -> ApiResult<Response> {
+    let ctx = authenticate(&state, &headers, company_id, "las").await?;
+    let ar = resolve_ar(&state.db, ctx.id(), q.ar_id).await?;
+    let foretag = foretag::hamta_foretag(&state.db, ctx.id()).await?;
+    let period = Period::inom(&ar, q.fran, q.tom)?;
+    let konton = rapporter::huvudbok(&state.db, &ar, q.konto, period).await?;
+    Ok(pdf_svar(pdf::huvudbok_pdf(&foretag, &konton, period, grundbok_core::types::idag())?))
 }
 
 #[utoipa::path(get, path = "/api/v1/companies/{company_id}/reports/journal", responses((status = 200)))]
@@ -3425,8 +3477,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(ladda_ner_underlag_ep),
         )
         .route("/api/v1/companies/{company_id}/reports/income-statement", get(resultat_ep))
+        .route("/api/v1/companies/{company_id}/reports/income-statement/pdf", get(resultat_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/balance-sheet", get(balans_ep))
+        .route("/api/v1/companies/{company_id}/reports/balance-sheet/pdf", get(balans_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/general-ledger", get(huvudbok_ep))
+        .route("/api/v1/companies/{company_id}/reports/general-ledger/pdf", get(huvudbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/journal", get(grundbok_ep))
         .route("/api/v1/companies/{company_id}/reports/journal/pdf", get(grundbok_pdf_ep))
         .route("/api/v1/companies/{company_id}/reports/vat", get(moms_ep))

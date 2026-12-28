@@ -6,7 +6,7 @@ use grundbok_core::rapporter::{
     balansrapport, balansrapport_period, huvudbok, resultatrapport, resultatrapport_period, BalansRapport, Period, RapportRad, ResultatRapport,
 };
 use grundbok_core::tjanst::{self, NyRad, NyVerifikation};
-use grundbok_core::{bokslut, Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
+use grundbok_core::{bokslut, pdf, Actor, Bolagsform, Db, ForetagCtx, Metod, Ore};
 
 struct Miljo {
     db: Db,
@@ -181,5 +181,54 @@ async fn period_utan_motsvarighet_i_forra_aret_jamfors_inte() {
     for (man, finns) in [(5, false), (6, true)] {
         let p = Period::inom(&ar, Some(dag(2025, man, 1)), Some(dag(2025, man, 30))).unwrap();
         assert_eq!(resultatrapport_period(&m.db, &ar, p, true).await.unwrap().foregaende.is_some(), finns, "{man}");
+    }
+}
+
+/// Belopp som det står i PDF:en, med vanliga mellanslag.
+fn kr(ore: Ore) -> String {
+    format!("({})", ore.kr().replace('\u{a0}', " "))
+}
+
+/// PDF:ens text som Latin-1. Strömmarna är inte komprimerade.
+fn text(pdf: &[u8]) -> String {
+    pdf.iter().map(|&b| char::from(b)).collect()
+}
+
+#[tokio::test]
+async fn rapporterna_som_pdf_har_sidhuvud_pa_varje_sida_och_alla_belopp() {
+    let m = miljo().await;
+    m.bokfor("2024-03-01", &[(1910, 100_000), (3004, -100_000)]).await;
+    let mut id = 0;
+    for i in 1..=120 {
+        id = m.bokfor(&format!("2025-03-{:02}", i % 28 + 1), &[(1910, 100 + i), (3004, -100 - i)]).await;
+    }
+    let ar = m.ar(id).await;
+    let foretag = foretag::hamta_foretag(&m.db, m.ctx.id()).await.unwrap();
+    let utskriven = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+    let mars = Period::inom(&ar, NaiveDate::from_ymd_opt(2025, 3, 1), NaiveDate::from_ymd_opt(2025, 3, 31)).unwrap();
+
+    let konton = huvudbok(&m.db, &ar, None, mars).await.unwrap();
+    let t = text(&pdf::huvudbok_pdf(&foretag, &konton, mars, utskriven).unwrap());
+    let sidor = t.matches("/Type /Page ").count();
+    assert!(sidor > 3, "{sidor} sidor");
+    for sidhuvud in ["(Huvudbok)", "(P\u{e5}hittad Firma)", "(2025-03-01 \u{96} 2025-03-31)", "(Utskriven 2026-01-15)", "(Saldo)", &format!(" av {sidor})")] {
+        assert_eq!(t.matches(sidhuvud).count(), sidor, "{sidhuvud}");
+    }
+    assert!(t.contains("forts\u{e4}ttning)"));
+    for k in &konton {
+        for p in &k.poster {
+            assert!(t.contains(&kr(p.saldo)), "{}", p.saldo.kr());
+        }
+    }
+
+    let r = resultatrapport_period(&m.db, &ar, mars, true).await.unwrap();
+    let t = text(&pdf::resultatrapport_pdf(&foretag, &r, mars, utskriven).unwrap());
+    for ord in ["(2024)", "(Skillnad)", &kr(r.resultat), "(1 000,00)", "(Sida 1 av 1)"] {
+        assert!(t.contains(ord), "{ord}");
+    }
+    let b = balansrapport_period(&m.db, &ar, mars, false).await.unwrap();
+    let t = text(&pdf::balansrapport_pdf(&foretag, &b, mars, utskriven).unwrap());
+    for ord in ["(Per 2025-03-31)", "(Kronor)", &kr(b.summa_tillgangar), "inte bokf\u{f6}rt p\u{e5} eget kapital"] {
+        assert!(t.contains(ord), "{ord}");
     }
 }

@@ -11,6 +11,9 @@ use crate::mall::{Bild, Utseende};
 use crate::rapporter::GrundbokRapport;
 use crate::types::{Ore, Result};
 
+mod rapporter;
+pub use rapporter::{balansrapport_pdf, huvudbok_pdf, resultatrapport_pdf};
+
 /// Kodar UTF-8-text till PDF WinAnsiEncoding (ISO-8859-1 / CP1252 för svenska tecken) och escape:ar PDF-parenteser.
 fn pdf_str(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() + 2);

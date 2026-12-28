@@ -113,6 +113,9 @@ function periodval(ar, period, rapport, nar) {
 
 const belopp = (ore) => el("td", { class: "tal" }, kr(ore));
 
+const somPdf = (vag, ar, period, val = "") => el("p", {},
+  el("a", { href: `/api/v1${vag}/pdf?ar_id=${ar.id}&${period}${val}`, target: "_blank", rel: "noopener" }, "Visa som PDF"));
+
 /* Beloppet i år och, om det finns ett år att jämföra med, förra årets belopp och skillnaden. */
 const kolumner = (ore, fore) => [belopp(ore), fore !== undefined && [belopp(fore), belopp(ore - fore)]];
 
@@ -139,28 +142,31 @@ const jamforelse = (rapport, ...delar) => {
 };
 
 async function resultat({ foretag, ar, till, period }) {
-  const r = await hamta(`/companies/${foretag.id}/reports/income-statement?ar_id=${ar.id}&jamfor=true&${period}`);
+  const vag = `/companies/${foretag.id}/reports/income-statement`;
+  const r = await hamta(`${vag}?ar_id=${ar.id}&jamfor=true&${period}`);
   const f = r.foregaende;
-  return jamforelse(r,
+  return [...jamforelse(r,
     grupp("Intäkter", r.intakter, "Summa intäkter", r.summa_intakter, f, f?.summa_intakter, till),
     grupp("Kostnader", r.kostnader, "Summa kostnader", r.summa_kostnader, f, f?.summa_kostnader, till),
-    slutrad("Resultat", r.resultat, f?.resultat));
+    slutrad("Resultat", r.resultat, f?.resultat)), somPdf(vag, ar, period, "&jamfor=true")];
 }
 
 async function balans({ foretag, ar, till, period }) {
-  const b = await hamta(`/companies/${foretag.id}/reports/balance-sheet?ar_id=${ar.id}&jamfor=true&${period}`);
+  const vag = `/companies/${foretag.id}/reports/balance-sheet`;
+  const b = await hamta(`${vag}?ar_id=${ar.id}&jamfor=true&${period}`);
   const f = b.foregaende;
   // Efter årsavslutet ligger resultatet redan på eget kapital
   const inteBokfort = (x) => x && x.summa_tillgangar - x.summa_ek_skulder;
-  return jamforelse(b,
+  return [...jamforelse(b,
     grupp("Tillgångar", b.tillgangar, "Summa tillgångar", b.summa_tillgangar, f, f?.summa_tillgangar, till),
     grupp("Eget kapital och skulder", b.eget_kapital_och_skulder, "Summa eget kapital och skulder", b.summa_ek_skulder, f, f?.summa_ek_skulder, till),
-    Boolean(inteBokfort(b) || inteBokfort(f)) && slutrad("Årets resultat, inte bokfört på eget kapital än", inteBokfort(b), inteBokfort(f)));
+    Boolean(inteBokfort(b) || inteBokfort(f)) && slutrad("Årets resultat, inte bokfört på eget kapital än", inteBokfort(b), inteBokfort(f))), somPdf(vag, ar, period, "&jamfor=true")];
 }
 
 async function huvudbok({ foretag, ar, fraga, till, gaTill, period }) {
   const konto = /^\d{4}$/.test(fraga.get("konto") ?? "") ? fraga.get("konto") : "";
-  const konton = await hamta(`/companies/${foretag.id}/reports/general-ledger?ar_id=${ar.id}&${period}${konto && `&konto=${konto}`}`);
+  const vag = `/companies/${foretag.id}/reports/general-ledger`;
+  const konton = await hamta(`${vag}?ar_id=${ar.id}&${period}${konto && `&konto=${konto}`}`);
   const sokfalt = el("input", { type: "search", inputmode: "numeric", maxlength: 4, value: konto, "aria-label": "Konto",
     placeholder: "Kontonummer, tomt för alla" });
   return [
@@ -180,6 +186,7 @@ async function huvudbok({ foretag, ar, fraga, till, gaTill, period }) {
           el("td", {}, el("a", { href: `#/${foretag.id}/verifikationer/${r.verifikation_id}` }, r.nr)),
           el("td", {}, r.text), belopp(r.ore), belopp(r.saldo)))),
       el("tfoot", {}, el("tr", {}, el("th", { scope: "row", colspan: 4 }, "Utgående saldo"), belopp(k.utgaende)))))),
+    konton.length > 0 && somPdf(vag, ar, period, konto && `&konto=${konto}`),
   ];
 }
 

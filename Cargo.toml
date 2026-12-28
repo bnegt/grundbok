@@ -22,10 +22,12 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
 flate2 = "1"
+hayro = "0.10"
 hex = "0.4"
 http = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 num-rational = "0.4"
+pdf-extract = "0.12"
 qrcode = "0.14"
 rand = "0.8"
 regex = "1"

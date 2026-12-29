@@ -57,6 +57,7 @@ pub mod sru;
 pub mod tjanst;
 pub mod types;
 pub mod underlag;
+pub mod uppgradering;
 pub mod webhooks;
 
 pub use ctx::{Actor, ForetagCtx};

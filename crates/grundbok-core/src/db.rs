@@ -1,19 +1,22 @@
 //! Databaslager för Grundbok (SQLite inbäddad med WAL & foreign_keys, samt förberett för PostgreSQL).
 
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::ctx::{Actor, ForetagCtx, Kommando};
+use crate::demo;
 use crate::kontoplan::KONTON;
 use crate::loggning;
 use crate::nyckelskydd::Nyckelskydd;
 use crate::types::{Fel, Result};
+use crate::uppgradering::{self, BokforingsAvtryck, UppgraderingsInfo};
 
 /// Schemats versioner i ordning. `PRAGMA user_version` anger hur många som har körts.
 /// En migrering som har släppts ändras aldrig. Lägg till en ny sist i stället.
@@ -38,6 +41,8 @@ const MIGRERINGAR: &[&str] = &[
 pub struct Db {
     pool: SqlitePool,
     nyckelskydd: Arc<Nyckelskydd>,
+    db_path: Option<PathBuf>,
+    uppgraderingsnotis: Arc<Mutex<Option<UppgraderingsInfo>>>,
 }
 
 impl Db {
@@ -68,6 +73,8 @@ impl Db {
         let db = Self {
             pool,
             nyckelskydd: Arc::new(nyckelskydd),
+            db_path: Some(path.to_path_buf()),
+            uppgraderingsnotis: Arc::new(Mutex::new(None)),
         };
         db.init_schema().await?;
         Ok(db)
@@ -85,6 +92,8 @@ impl Db {
         let db = Self {
             pool,
             nyckelskydd: Arc::new(Nyckelskydd::slumpad()),
+            db_path: None,
+            uppgraderingsnotis: Arc::new(Mutex::new(None)),
         };
         db.init_schema().await?;
         Ok(db)
@@ -97,6 +106,23 @@ impl Db {
     /// Nyckelskyddet som används för krypterade API-nycklar till AI-tjänster.
     pub fn nyckelskydd(&self) -> &Nyckelskydd {
         &self.nyckelskydd
+    }
+
+    /// Information om databasen uppgraderades vid denna start (visas en gång i webbklienten).
+    pub fn uppgraderingsnotis(&self) -> Option<UppgraderingsInfo> {
+        self.uppgraderingsnotis.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Kvitterar uppgraderingsnotisen så att den inte visas igen.
+    pub fn kvittera_uppgraderingsnotis(&self) {
+        if let Ok(mut g) = self.uppgraderingsnotis.lock() {
+            *g = None;
+        }
+    }
+
+    /// Nuvarande schemaversion som den här binären stöder.
+    pub fn aktuell_schemaversion() -> usize {
+        MIGRERINGAR.len()
     }
 
     /// Skapar eller uppgraderar schemat och fyller på BAS-kontoplanen (idempotent).
@@ -149,10 +175,51 @@ impl Db {
         Ok(())
     }
 
-    /// Kör de migreringar som saknas. Går något fel är databasen orörd.
+    /// Kör de migreringar som saknas med säkerhetskopia och bokföringskontroll före och efter.
+    /// Går något fel rullas allt tillbaka och databasen är orörd.
     async fn uppgradera_schema(&self) -> Result<()> {
+        self.uppgradera_schema_med(MIGRERINGAR).await
+    }
+
+    /// Intern och testbar version som tar en egen migreringslista (t.ex. för fel- och rullningstester).
+    #[doc(hidden)]
+    pub async fn uppgradera_schema_med(&self, migreringar: &[&str]) -> Result<()> {
+        let mal_version = migreringar.len();
+        // Läs aktuell version innan skrivlåset för att avgöra om en säkerhetskopia behövs.
+        let for_version = self.las_schemaversion().await?;
+        if for_version > mal_version as i64 {
+            return Err(Fel::regel(format!(
+                "Databasen har schemaversion {for_version}, men det här programmet känner bara till {mal_version}. Uppgradera Grundbok."
+            )));
+        }
+        if for_version as usize == mal_version {
+            return Ok(());
+        }
+
+        // Skapa en kontrollerad säkerhetskopia före uppgradering av en befintlig, icke-demo databas.
+        let behov_kopia = for_version > 0
+            && self
+                .db_path
+                .as_deref()
+                .is_some_and(|p| !p.parent().is_some_and(demo::ar_demokatalog));
+
+        let skapad_kopia = if behov_kopia {
+            let db_path = self.db_path.as_deref().unwrap();
+            Some(
+                uppgradering::skapa_och_kontrollera_kopia(
+                    &self.pool,
+                    db_path,
+                    for_version as usize,
+                    mal_version,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let mut tx = self.begin_write().await?;
-        // Läses om under skrivlåset, ifall en annan process hann före
+        // Läs om versionen under skrivlåset ifall en annan process redan hann uppgradera.
         let (mut version,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(&mut *tx).await?;
         if version == 0 {
             // Databaser från tiden före versionsnumret har redan det första schemat
@@ -163,23 +230,73 @@ impl Db {
             .await?;
             version = i64::from(finns);
         }
-        let korda = usize::try_from(version).ok().filter(|v| *v <= MIGRERINGAR.len()).ok_or_else(|| {
+        let korda = usize::try_from(version).ok().filter(|v| *v <= mal_version).ok_or_else(|| {
             Fel::regel(format!(
-                "Databasen har schemaversion {version}, men det här programmet känner bara till {}. Uppgradera Grundbok.",
-                MIGRERINGAR.len()
+                "Databasen har schemaversion {version}, men det här programmet känner bara till {mal_version}. Uppgradera Grundbok."
             ))
         })?;
+        if korda == mal_version {
+            tx.rollback().await?;
+            // En annan process hann före – ta bort den överflödiga kopia som just denna process skapade.
+            if let Some(kopia) = skapad_kopia {
+                let _ = std::fs::remove_file(kopia);
+            }
+            return Ok(());
+        }
+
+        let avtryck_fore = if korda > 0 {
+            Some(BokforingsAvtryck::las(&mut tx).await?)
+        } else {
+            None
+        };
+
         loggning::avinstallera(&mut tx).await?;
-        for sql in &MIGRERINGAR[korda..] {
+        for sql in &migreringar[korda..] {
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
         }
-        sqlx::raw_sql(&format!("PRAGMA user_version = {}", MIGRERINGAR.len())).execute(&mut *tx).await?;
+        sqlx::raw_sql(&format!("PRAGMA user_version = {mal_version}")).execute(&mut *tx).await?;
         loggning::installera(&mut tx, loggning::TABELLER).await?;
+
+        if let Some(fore) = avtryck_fore {
+            let efter = BokforingsAvtryck::las(&mut tx).await?;
+            fore.jamfor(&efter)?;
+            uppgradering::kontrollera_integritet(&mut tx).await?;
+        }
+
         tx.commit().await?;
-        if korda > 0 && korda < MIGRERINGAR.len() {
-            tracing::info!("Databasens schema uppgraderat från version {korda} till {}", MIGRERINGAR.len());
+
+        if korda > 0 && korda < mal_version {
+            if let Some(kopia) = skapad_kopia {
+                let sokvag = kopia.display().to_string();
+                tracing::info!(
+                    "Databasens schema uppgraderat från version {korda} till {mal_version}. Säkerhetskopia: {sokvag}"
+                );
+                if let Ok(mut g) = self.uppgraderingsnotis.lock() {
+                    *g = Some(UppgraderingsInfo {
+                        fran_version: korda,
+                        till_version: mal_version,
+                        kopia_sokvag: sokvag,
+                        tid: Utc::now().to_rfc3339(),
+                    });
+                }
+            } else {
+                tracing::info!("Databasens schema uppgraderat från version {korda} till {mal_version}");
+            }
         }
         Ok(())
+    }
+
+    async fn las_schemaversion(&self) -> Result<i64> {
+        let (mut version,): (i64,) = sqlx::query_as("PRAGMA user_version").fetch_one(&self.pool).await?;
+        if version == 0 {
+            let (finns,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verifikation')",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+            version = i64::from(finns);
+        }
+        Ok(version)
     }
 
     /// Lägger in BAS-kontoplanen om den saknas.

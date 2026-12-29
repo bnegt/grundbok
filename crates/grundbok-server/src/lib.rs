@@ -3653,6 +3653,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(webb::hamta_session_ep).post(webb::logga_in_ep).delete(webb::logga_ut_ep),
         )
         .route("/api/v1/auth/setup", post(webb::forsta_start_ep))
+        .route("/api/v1/auth/upgrade-notice/dismiss", post(webb::kvittera_uppgradering_ep))
         .route("/api/v1/auth/password", post(losenord::byt_losenord_ep))
         .route("/api/v1/auth/recovery", post(losenord::begar_kod_ep))
         .route("/api/v1/auth/recovery/password", post(losenord::aterstall_losenord_ep))

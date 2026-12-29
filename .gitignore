@@ -4,6 +4,7 @@
 
 # Lokala data, databaser, kvitton och hemligheter
 *.sqlite3
+!crates/grundbok-core/tests/fixtures/uppgradering/*.sqlite3
 *.sqlite3-*
 *.db
 *.db-*

@@ -215,6 +215,17 @@ pub struct SessionSvar {
     pub kan_avslutas: bool,
     /// Ett glömt lösenord kan återställas med `POST /api/v1/auth/recovery`.
     pub kan_aterstalla: bool,
+    /// Visas en gång efter att databasen har uppgraderats vid start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uppgradering: Option<SessionUppgradering>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionUppgradering {
+    pub fran_version: usize,
+    pub till_version: usize,
+    pub kopia_sokvag: String,
+    pub tid: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -265,6 +276,12 @@ async fn sessionssvar(state: &AppState, anvandare_id: i64) -> ApiResult<SessionS
         far_skapa_foretag: far_skapa_foretag(state, anvandare_id).await?,
         kan_avslutas: state.avslut.gar(),
         kan_aterstalla: state.local_mode && state.aterstallning.gar(),
+        uppgradering: state.db.uppgraderingsnotis().map(|u| SessionUppgradering {
+            fran_version: u.fran_version,
+            till_version: u.till_version,
+            kopia_sokvag: u.kopia_sokvag,
+            tid: u.tid,
+        }),
     })
 }
 
@@ -304,7 +321,21 @@ pub(crate) async fn hamta_session_ep(State(state): State<Arc<AppState>>, headers
         far_skapa_foretag: false,
         kan_avslutas: state.avslut.gar(),
         kan_aterstalla: state.local_mode && state.aterstallning.gar(),
+        uppgradering: None,
     }))
+}
+
+/// Kvitterar uppgraderingsnotisen så att den inte visas igen i webbklienten.
+#[utoipa::path(post, path = "/api/v1/auth/upgrade-notice/dismiss", responses((status = 204)))]
+pub(crate) async fn kvittera_uppgradering_ep(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    if session_actor(&state, &headers).await?.is_none() {
+        return Err(Fel::obehorig("Logga in först").into());
+    }
+    state.db.kvittera_uppgraderingsnotis();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, ToSchema)]

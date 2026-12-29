@@ -207,6 +207,28 @@ function gaTill(adress) {
   else location.hash = adress;
 }
 
+function uppgraderingsNotis() {
+  const u = session.uppgradering;
+  if (!u) return null;
+  const rutan = el("section", { class: "kort", role: "status" },
+    el("p", {},
+      `Bokföringen har uppgraderats (databasversion ${u.fran_version} till ${u.till_version}). `,
+      "En kontrollerad säkerhetskopia sparades före uppgraderingen här:"),
+    el("p", {}, el("code", { class: "sokvag" }, u.kopia_sokvag)),
+    el("p", {}, el("button", {
+      type: "button",
+      onclick: async () => {
+        try {
+          await skicka("/auth/upgrade-notice/dismiss");
+        } finally {
+          session.uppgradering = null;
+          rutan.remove();
+        }
+      },
+    }, "Jag förstår")));
+  return rutan;
+}
+
 // Adressen är #/<företag>/<sida>/<del>?ar=<räkenskapsår>, så att bakåtknappen och bokmärken fungerar.
 async function visaSida() {
   if (session.avslutat) return visaAvslutat();
@@ -259,7 +281,7 @@ async function visaSida() {
   // Har användaren hunnit byta sida gäller det nyare valet
   if (denna !== visning || !session.inloggad) return;
   document.title = `${namn} – ${foretag.namn} – Grundbok`;
-  visa(sidhuvud(foretag, vald, aktivaPlugin, arPlugin ? del : null), el("main", {}, innehall));
+  visa(sidhuvud(foretag, vald, aktivaPlugin, arPlugin ? del : null), el("main", {}, uppgraderingsNotis(), innehall));
   scrollTo(0, 0);
 }
 

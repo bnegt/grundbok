@@ -659,8 +659,28 @@ Saknas en fil eller stämmer den inte med sin kontrollsumma nekas exporten med `
 
 Kontrollera filerna då och då med `GET /api/v1/companies/{id}/files/check`. Svaret har antalet kontrollerade filer och en lista på dem som saknas eller är skadade. Bankfiler, sparade dokument och fakturamallens bilder har ingen kontrollsumma, så för dem märks bara om filen saknas.
 
-### Nya versioner av Grundbok
-En ny version uppgraderar databasens schema själv när den startar. Går något fel ändras ingenting. Säkerhetskopiera ändå `--data-dir` först, eftersom en äldre version inte ska användas på en uppgraderad databas.
+### Nya versioner av Grundbok och att gå tillbaka
+
+När en ny version av Grundbok startar på en befintlig databas uppgraderas schemat automatiskt i tre steg:
+
+1. **Säkerhetskopia före uppgradering:** Innan första migreringen körs skapar Grundbok en fristående kopia av databasen i `--data-dir` (med `VACUUM INTO`, så att även data i WAL-filen kommer med), t.ex. `grundbok-fore-uppgradering-v8-till-v13-20261229-094500.sqlite3`. Eventuella äldre AI-nycklar i klartext rensas ur kopian och kopian kontrolleras med `PRAGMA integrity_check`. Går kopian inte att skapa (t.ex. full disk eller bristande skrivrättigheter) startar inte uppgraderingen och databasen förblir orörd. En helt ny databas eller demokatalog skapar ingen kopia.
+2. **Bokföringskontroll före och efter:** Alla migreringar körs i en och samma transaktion. Före och efter kontrolleras antal verifikationer och rader, summor per konto och räkenskapsår, nummerserier, stängda år samt `PRAGMA foreign_key_check` och `PRAGMA integrity_check`. Skiljer något rullas allt tillbaka.
+3. **Meddelande i webbklienten:** När uppgraderingen är klar visar webbklienten en gång vilka versioner som uppgraderades och sökvägen till säkerhetskopian.
+
+Gamla uppgraderingskopior tas aldrig bort automatiskt av Grundbok, eftersom de innehåller räkenskapsinformation. Du bestämmer själv när du vill arkivera eller radera dem. Kvitton och andra filer ligger utanför databasen (i `filer/`) och påverkas inte av databasuppgraderingar; gör ändå en egen säkerhetskopia av hela `--data-dir` vid behov.
+
+#### Gå tillbaka till föregående version
+
+> **Varning:** Om du återställer säkerhetskopian försvinner allt som har bokförts **efter** uppgraderingen.
+
+1. **Avsluta Grundbok** helt (både skrivbordsprogrammet och eventuell `grundbok-server`-tjänst).
+2. **Öppna datakatalogen** (`--data-dir`) och leta upp filen `grundbok-fore-uppgradering-v…sqlite3`.
+3. **Byt ut databasen:**
+   - Flytta eller byt namn på `grundbok.sqlite3` (t.ex. till `grundbok-uppgraderad.sqlite3`).
+   - Ta bort eventuella `grundbok.sqlite3-wal` och `grundbok.sqlite3-shm` om de finns kvar.
+   - Kopiera säkerhetskopian till `grundbok.sqlite3`.
+4. **Installera den tidigare versionen** av Grundbok (en äldre version vägrar annars öppna en nyare databas).
+5. **Starta Grundbok** och kontrollera att bokföringen ser rätt ut.
 
 ---
 

@@ -54,6 +54,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p grundbok-core --test uppgradering
+      - run: cargo test -p grundbok-server --test plugin_lon_e2e
       - run: cargo build --release -p grundbok-server -p grundbok-mcp -p grundbok-migrate
       - name: Bygg installeraren
         run: |

@@ -707,7 +707,7 @@ Registrera modulen via `POST /api/v1/companies/{id}/modules` och prenumerera på
 
 ### Plugin (protokoll 1)
 
-> **Status för protokoll 1:** Protokoll 1 låses först när det första officiella pluginet (`bnegt/grundbok_lon`) fungerar från början till slut på både Linux och Windows och `/checks` är grönt.
+> **Status för protokoll 1:** Låst. Verifierat från början till slut med det officiella lönepluginet (`bnegt/grundbok_lon`) på både Linux och Windows med grönt `/checks`.
 
 Ett plugin är ett eget program i valfritt språk (Rust, Go, Python, Node m.m.). Grundbok hämtar det från en publik GitHub-release, startar det som en lokal barnprocess, visar dess sidor i en isolerad ram i webbklienten och låter det bokföra genom det vanliga HTTP-API:et. Pluginet rör aldrig Grundboks databas.
 

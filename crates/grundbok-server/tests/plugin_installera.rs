@@ -97,6 +97,7 @@ fn kalla_for(bas: &str) -> GitHubKalla {
         max_uppackad_bytes: 2 * 1024 * 1024,
         grundbok_version: "0.1.2".to_string(),
         system: "linux-x86_64".to_string(),
+        github_token: None,
     }
 }
 

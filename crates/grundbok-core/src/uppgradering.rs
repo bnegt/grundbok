@@ -6,6 +6,7 @@
 //!   innan transaktionen sparas.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -141,22 +142,27 @@ pub async fn kontrollera_integritet(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-/// Väljer ett ledigt filnamn för säkerhetskopian i samma katalog som databasen.
+static KOPIA_LOPNUMMER: AtomicU64 = AtomicU64::new(1);
+
+/// Väljer ett krockfritt filnamn för säkerhetskopian i samma katalog som databasen.
+/// Process-ID och en atomisk räknare garanterar att två samtidiga starter aldrig väljer
+/// samma målfil för `VACUUM INTO`.
 fn kopia_sokvag(db_path: &Path, fran_version: usize, till_version: usize) -> PathBuf {
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     let tid = Utc::now().format("%Y%m%d-%H%M%S");
+    let pid = std::process::id();
     let bas = format!("grundbok-fore-uppgradering-v{fran_version}-till-v{till_version}-{tid}");
-    let forsta = parent.join(format!("{bas}.sqlite3"));
-    if !forsta.exists() {
-        return forsta;
-    }
-    for n in 1..1000 {
-        let kandidat = parent.join(format!("{bas}-{n}.sqlite3"));
+    for _ in 0..1000 {
+        let nr = KOPIA_LOPNUMMER.fetch_add(1, Ordering::Relaxed);
+        let kandidat = parent.join(format!("{bas}-{pid}-{nr}.sqlite3"));
         if !kandidat.exists() {
             return kandidat;
         }
     }
-    parent.join(format!("{bas}-{}.sqlite3", std::process::id()))
+    parent.join(format!(
+        "{bas}-{pid}-{}.sqlite3",
+        Utc::now().timestamp_subsec_nanos()
+    ))
 }
 
 /// Skapar en kontrollerad säkerhetskopia av databasen med `VACUUM INTO` (inkl. WAL-innehåll),

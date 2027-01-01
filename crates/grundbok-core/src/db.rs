@@ -45,6 +45,15 @@ pub struct Db {
     uppgraderingsnotis: Arc<Mutex<Option<UppgraderingsInfo>>>,
 }
 
+/// Returnerar sant om ett SQLx-fel är SQLite `SQLITE_BUSY` (kod 5) eller `SQLITE_LOCKED` (kod 6).
+fn ar_sqlite_busy(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err)
+            if matches!(db_err.code().as_deref(), Some("5" | "6" | "261" | "517"))
+    )
+}
+
 impl Db {
     /// Öppnar eller skapar en SQLite-databas på fil, kör migrering och laddar BAS-kontoplanen.
     pub async fn connect_sqlite(path: impl AsRef<Path>) -> Result<Self> {
@@ -66,10 +75,23 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(10));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(opts)
-            .await?;
+        let mut forsok = 0u32;
+        let pool = loop {
+            match SqlitePoolOptions::new()
+                .max_connections(8)
+                .connect_with(opts.clone())
+                .await
+            {
+                Ok(p) => break p,
+                Err(e) if ar_sqlite_busy(&e) && forsok < 20 => {
+                    // Två processer som samtidigt byter en äldre databas från DELETE till WAL
+                    // kan få SQLITE_BUSY direkt utan att SQLite väntar på busy_timeout.
+                    forsok += 1;
+                    tokio::time::sleep(Duration::from_millis(25 * u64::from(forsok))).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let db = Self {
             pool,
             nyckelskydd: Arc::new(nyckelskydd),
@@ -131,7 +153,11 @@ impl Db {
         if version != MIGRERINGAR.len() as i64 {
             self.uppgradera_schema().await?;
         }
-        loggning::installera(&mut *self.pool.acquire().await?, loggning::TABELLER).await?;
+        {
+            let mut tx = self.begin_write().await?;
+            loggning::installera(&mut tx, loggning::TABELLER).await?;
+            tx.commit().await?;
+        }
         self.seed_kontoplan().await?;
         self.kryptera_klartext_ai_nycklar().await?;
         Ok(())
@@ -140,13 +166,13 @@ impl Db {
     /// Krypterar eventuella äldre AI-nycklar som ligger i klartext i `ai_installning` och rensar
     /// klartextspår ur databasfilen och WAL-filen via `VACUUM` + `wal_checkpoint(TRUNCATE)`.
     async fn kryptera_klartext_ai_nycklar(&self) -> Result<()> {
-        let klartext_rader: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT foretag_id, leverantor, api_nyckel FROM ai_installning \
-             WHERE api_nyckel != '' AND api_nyckel NOT LIKE 'enc:v1:%'",
+        let (finns_klartext,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM ai_installning \
+             WHERE api_nyckel != '' AND api_nyckel NOT LIKE 'enc:v1:%')",
         )
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        if klartext_rader.is_empty() {
+        if !finns_klartext {
             return Ok(());
         }
         if let Err(e) = self.nyckelskydd.forbered() {
@@ -154,8 +180,19 @@ impl Db {
             tracing::error!("Sparade AI-nycklar ligger kvar okrypterade i databasen. {e}");
             return Ok(());
         }
-        let antal = klartext_rader.len();
         let mut tx = self.begin_write().await?;
+        // Läs om under skrivlåset så att inte två samtidiga starter krypterar/kör VACUUM båda två.
+        let klartext_rader: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT foretag_id, leverantor, api_nyckel FROM ai_installning \
+             WHERE api_nyckel != '' AND api_nyckel NOT LIKE 'enc:v1:%'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if klartext_rader.is_empty() {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let antal = klartext_rader.len();
         loggning::avinstallera(&mut tx).await?;
         for (foretag_id, leverantor, klartext) in klartext_rader {
             let krypterad = self.nyckelskydd.kryptera(foretag_id, &leverantor, &klartext)?;
@@ -169,7 +206,15 @@ impl Db {
         loggning::installera(&mut tx, loggning::TABELLER).await?;
         tx.commit().await?;
         // Skriv om databasfilen och töm WAL-filen så att klartexten inte ligger kvar i gamla sidor.
-        sqlx::query("VACUUM").execute(&self.pool).await?;
+        for forsok in 0u32..20 {
+            match sqlx::query("VACUUM").execute(&self.pool).await {
+                Ok(_) => break,
+                Err(e) if ar_sqlite_busy(&e) && forsok + 1 < 20 => {
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(forsok + 1))).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&self.pool).await;
         tracing::info!("Krypterade {antal} befintliga AI-nycklar i databasen");
         Ok(())
@@ -301,7 +346,7 @@ impl Db {
 
     /// Lägger in BAS-kontoplanen om den saknas.
     pub async fn seed_kontoplan(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         for k in KONTON {
             sqlx::query(
                 "INSERT OR IGNORE INTO konto (nummer, namn, momskod, kategori, aktiv, egen) VALUES (?, ?, ?, ?, 1, ?)",

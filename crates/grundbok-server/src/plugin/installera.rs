@@ -35,6 +35,9 @@ pub struct GitHubKalla {
     pub max_uppackad_bytes: u64,
     pub grundbok_version: String,
     pub system: String,
+    /// Valfri GitHub-token som bara skickas till `api_bas` (aldrig vid omdirigering till
+    /// t.ex. `release-assets.githubusercontent.com`) för att undvika oautentiserad rate-limit.
+    pub github_token: Option<String>,
 }
 
 impl Default for GitHubKalla {
@@ -53,6 +56,10 @@ impl Default for GitHubKalla {
             max_uppackad_bytes: MAX_UPPACKAD_BYTES,
             grundbok_version: env!("CARGO_PKG_VERSION").to_string(),
             system: aktuellt_system().to_string(),
+            github_token: std::env::var("GITHUB_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -129,11 +136,24 @@ async fn hamta_begransad(
     max_bytes: u64,
     accept: &str,
 ) -> Result<Vec<u8>, Fel> {
+    let api_vard = reqwest::Url::parse(&kalla.api_bas)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
     let mut aktuell = validera_url(kalla, start_url)?;
     for _ in 0..=MAX_OMDIRIGERINGAR {
-        let resp = klient
+        let mut req = klient
             .get(aktuell.clone())
-            .header(header::ACCEPT, accept)
+            .header(header::ACCEPT, accept);
+        if let (Some(token), Some(forvantad_vard), Some(aktuell_vard)) = (
+            kalla.github_token.as_deref(),
+            api_vard.as_deref(),
+            aktuell.host_str().map(str::to_ascii_lowercase),
+        ) {
+            if aktuell_vard == forvantad_vard {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| Fel::regel(format!("Kunde inte hämta från GitHub: {e}")))?;

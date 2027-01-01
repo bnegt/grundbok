@@ -133,7 +133,8 @@ async fn post_som_anvands_kan_inte_tas_bort() {
 #[tokio::test]
 async fn bokfort_ger_forslag_som_gar_att_kora() {
     let m = Miljo::ny().await;
-    let ver = json!({ "datum": "2025-03-01", "text": "Papper", "motpart": "Butik", "rader": [{ "konto": 6110, "ore": 100 }, { "konto": 1930, "ore": -100 }] });
+    let idag = grundbok_core::types::idag().format("%Y-%m-%d").to_string();
+    let ver = json!({ "datum": idag, "text": "Papper", "motpart": "Butik", "rader": [{ "konto": 6110, "ore": 100 }, { "konto": 1930, "ore": -100 }] });
     let (svar, h) = m.kor("bokfor_verifikation", ver).await;
     let prov = m.nekas(h, "Rätta den i stället").await;
     assert_eq!(prov["satt"], "rattelse");
@@ -144,7 +145,7 @@ async fn bokfort_ger_forslag_som_gar_att_kora() {
 
     let (kund, _) = m.kund().await;
     let (f, skapat) = m.kor("skapa_faktura_utkast", json!({ "kund_id": kund, "rader": rader() })).await;
-    let (_, utfardad) = m.kor("utfarda_faktura", json!({ "faktura_id": f["id"], "datum": "2025-03-02" })).await;
+    let (_, utfardad) = m.kor("utfarda_faktura", json!({ "faktura_id": f["id"], "datum": idag })).await;
     let prov = m.nekas(utfardad, "bokförd").await;
     assert_eq!(prov["forslag"][0]["command"], "kreditera_faktura");
     // Utkastet blev en faktura och får inte försvinna den vägen. Här är det databasen som nekar.

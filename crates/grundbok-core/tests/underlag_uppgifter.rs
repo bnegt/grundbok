@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use grundbok_core::betalning::{betala_leverantorsfaktura, betala_leverantorsfaktura_fran, Betalkalla};
 use grundbok_core::reskontra;
 use grundbok_core::foretag::{self, NyttForetag};
@@ -214,12 +214,14 @@ async fn kvitto_efter_bankkopet_ger_moms() {
 #[tokio::test]
 async fn kvitto_byter_konto_och_last_period_bokfors_i_dag() {
     let m = miljo(Metod::Kontant, true).await;
-    let v = m.boka(d(2, 3), &[(6990, 125_000), (1930, -125_000)]).await;
+    let forra = types::idag().year() - 1;
+    let df = |manad, dag| NaiveDate::from_ymd_opt(forra, manad, dag).unwrap();
+    let v = m.boka(df(2, 3), &[(6990, 125_000), (1930, -125_000)]).await;
     let id = m.ladda_upp(b"%PDF-1.4 a").await;
     m.spara(id, UnderlagUppgifter { konto: Some(5460), ..kop() }).await.unwrap();
     // Redan kopplat för hand, men momsen saknas
     underlag::koppla_till_verifikation(&m.db, &m.ctx, v.verifikation.id, id).await.unwrap();
-    moms::bokfor_period(&m.db, &m.ctx, d(1, 1), d(3, 31)).await.unwrap();
+    moms::bokfor_period(&m.db, &m.ctx, df(1, 1), df(3, 31)).await.unwrap();
 
     let ny = underlag::komplettera(&m.db, &m.ctx, id, v.verifikation.id, None).await.unwrap().ny.unwrap();
     assert_eq!(ny.verifikation.datum, types::idag().format("%Y-%m-%d").to_string());
@@ -529,7 +531,7 @@ async fn utlagg_i_aktiebolag_foljs_per_person() {
     let skuld = grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap();
     assert_eq!(skuld, vec![("Karin".to_string(), Ore(12_500))]);
     assert_eq!(hamta(&m, id).await.utlagg_av_id, Some(karin));
-    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, None, None, None).await.unwrap();
+    tjanst::ratta(&m.db, &m.ctx, ver.verifikation.id, Some(d(2, 4)), None, None).await.unwrap();
     assert!(grundbok_core::ab::agarskuld_saldon(&m.db, m.ctx.id()).await.unwrap().is_empty());
 }
 

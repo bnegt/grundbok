@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grundbok-client"
-version = "0.2.0"
+version = "0.2.1"
 description = "Beroendefri HTTP-klient för Grundbok"
 requires-python = ">=3.10"
 license = { text = "MIT" }

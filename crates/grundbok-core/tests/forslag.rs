@@ -174,7 +174,8 @@ async fn bankrad_betalning_och_koppling() {
 #[tokio::test]
 async fn rattelse_behaller_datumet_fran_forslaget() {
     let m = miljo().await;
-    let ver = json!({ "datum": "2025-03-10", "text": "Köp", "motpart": "Järnia",
+    let idag = grundbok_core::types::idag().format("%Y-%m-%d").to_string();
+    let ver = json!({ "datum": idag, "text": "Köp", "motpart": "Järnia",
                       "rader": [{ "konto": 5410, "ore": 100 }, { "konto": 1930, "ore": -100 }] });
     let ver = m.kor("bokfor_verifikation", ver).await["verifikation"]["id"].clone();
     let nya = json!([{ "konto": 5460, "ore": 100 }, { "konto": 1930, "ore": -100 }]);

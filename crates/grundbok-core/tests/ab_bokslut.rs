@@ -104,36 +104,36 @@ async fn fonder_foljs_per_ar_och_maste_aterforas_efter_sex_ar() {
     let m = miljo().await;
     let vinst = [(1930, 100_000), (3004, -100_000)];
     let mut aren = Vec::new();
-    for ar in 2019..=2025 {
+    for ar in 2020..=2026 {
         aren.push(m.bokfor(ar, &vinst).await);
     }
-    let (ar19, ar24, ar25) = (&aren[0], &aren[5], &aren[6]);
-    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar19, Ore(1_000_000)).await.unwrap();
-    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar24, Ore(500_000)).await.unwrap();
+    let (ar20, ar25, ar26) = (&aren[0], &aren[5], &aren[6]);
+    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar20, Ore(1_000_000)).await.unwrap();
+    ab::bokfor_periodiseringsfond(&m.db, &m.ctx, ar25, Ore(500_000)).await.unwrap();
 
     let fonder = |ar| ab_bokslut::periodiseringsfonder(&m.db, ar);
-    assert!(fonder(ar24).await.unwrap().iter().all(|f| !f.maste_aterforas));
-    let f: Vec<_> = fonder(ar25).await.unwrap().into_iter().map(|f| (f.konto, f.avsatt_ar, f.belopp.raw() / 100, f.maste_aterforas)).collect();
-    assert_eq!(f, [(2129, Some(2019), 10_000, true), (2124, Some(2024), 5_000, false)]);
-    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar25.id).await.unwrap().join(" ");
-    assert!(hinder.contains("Periodiseringsfonden från 2019"), "{hinder}");
+    assert!(fonder(ar25).await.unwrap().iter().all(|f| !f.maste_aterforas));
+    let f: Vec<_> = fonder(ar26).await.unwrap().into_iter().map(|f| (f.konto, f.avsatt_ar, f.belopp.raw() / 100, f.maste_aterforas)).collect();
+    assert_eq!(f, [(2120, Some(2020), 10_000, true), (2125, Some(2025), 5_000, false)]);
+    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar26.id).await.unwrap().join(" ");
+    assert!(hinder.contains("Periodiseringsfonden från 2020"), "{hinder}");
 
-    // Schablonintäkt på 15 000 kr med 1,96 %
-    assert_eq!(rad(&m.ink2(ar25).await, "4.6a").kronor, 294);
+    // Schablonintäkt på 15 000 kr med 2,55 % (2026)
+    assert_eq!(rad(&m.ink2(ar26).await, "4.6a").kronor, 383);
 
-    let aterfor = |kr: i64, konto| ab::aterfor_periodiseringsfond(&m.db, &m.ctx, ar25, Ore(kr * 100), konto);
-    assert!(aterfor(5_001, Some(2124)).await.is_err());
-    aterfor(1_000, Some(2124)).await.unwrap();
+    let aterfor = |kr: i64, konto| ab::aterfor_periodiseringsfond(&m.db, &m.ctx, ar26, Ore(kr * 100), konto);
+    assert!(aterfor(5_001, Some(2125)).await.is_err());
+    aterfor(1_000, Some(2125)).await.unwrap();
     // Utan konto tas den äldsta först
     let v = aterfor(11_000, None).await.unwrap();
     let rader: Vec<_> = v.rader.iter().map(|r| (r.konto_id, r.ore / 100)).collect();
-    assert_eq!(rader, [(2129, 10_000), (2124, 1_000), (8819, -11_000)]);
+    assert_eq!(rader, [(2120, 10_000), (2125, 1_000), (8819, -11_000)]);
     assert!(aterfor(3_001, None).await.is_err());
-    assert_eq!(m.saldo(ar25, 2124).await, -3_000);
-    // Fonden från 2019 räknas upp med 4 %, den från 2024 inte
-    let u = m.ink2(ar25).await;
+    assert_eq!(m.saldo(ar26, 2125).await, -3_000);
+    // Fonden från 2020 räknas upp med 4 %, den från 2025 inte
+    let u = m.ink2(ar26).await;
     assert_eq!((rad(&u, "4.6d").kronor, u.varningar.len()), (400, 0));
-    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar25.id).await.unwrap().join(" ");
+    let hinder = bokslut::arsavslut_hinder(&m.db, m.ctx.id(), ar26.id).await.unwrap().join(" ");
     assert!(!hinder.contains("Periodiseringsfond"), "{hinder}");
 }
 
@@ -223,7 +223,7 @@ async fn genomgangen_och_protokollet() {
     }
 
     // Rättas beslutet gäller det inte längre
-    tjanst::ratta(&m.db, &m.ctx, v.verifikation.id, None, None, None).await.unwrap();
+    tjanst::ratta(&m.db, &m.ctx, v.verifikation.id, Some(stamma), None, None).await.unwrap();
     assert_eq!(protokoll().await.datum, None);
 }
 

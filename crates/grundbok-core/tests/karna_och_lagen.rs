@@ -1753,8 +1753,8 @@ async fn arsavslut_stoppas_av_hinder_och_kan_stangas_nar_allt_ar_klart() {
         &db,
         &ctx,
         &NyVerifikation {
-            datum: NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
-            text: "Start 2026".into(),
+            datum: grundbok_core::types::idag(),
+            text: "Start pågående år".into(),
             motpart: "Ägare".into(),
             hanvisning: "".into(),
             kalla: "manuell".into(),
